@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.15...3.30)
-project(Kerang LANGUAGES C)
+cmake_minimum_required(VERSION 4.0.0)
+project(SandboxShell LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -10,3 +10,4 @@ add_subdirectory(src)
 
 enable_testing()
 add_subdirectory(tests)
+find_package(cmocka REQUIRED)

@@ -1,100 +1,2141 @@
 #include "tokenizer.h"
 #include "parser.h"
+#include "cli_args.h"
+#include "sandbox.h"
+#include "container.h"
+#include "transaction.h"
+#include "autocomplete.h"
 
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/select.h>
 #include <sys/types.h>
-#include <pwd.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
 
-static char *get_prompt() {
+/* Shell globals */
+static Sandbox *g_sandbox = NULL;
+static TransactionLog *g_txlog = NULL;
+static Autocomplete *g_autocomplete = NULL;
+static Container *g_container = NULL;
+
+/* When the parent shell has cd'd into a directory that only exists in the
+ * sandbox mirror (e.g. after `git clone myrepo`), the actual process CWD
+ * is a path under sandbox_root.  This flag makes populate_sandbox_mirror
+ * and get_prompt behave correctly in that case.                           */
+static int g_in_sandbox_dir = 0;
+
+/* Persistent command history stored in ~/.sandboxshell_history */
+#define HISTORY_SIZE 500
+#define HISTORY_FILE ".sandboxshell_history"
+
+typedef struct {
+    char *entries[HISTORY_SIZE]; /* heap-allocated strings, or NULL */
+    int head;                    /* index of next write slot */
+    int count;                   /* number of valid entries */
+    int session_start;           /* count at startup = #entries from file */
+} History;
+
+static History g_history = {{NULL}, 0, 0, 0};
+
+/* Build the path to the history file. */
+static const char *history_file_path(void) {
+    static char path[4096];
+    if (path[0]) return path;
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    snprintf(path, sizeof(path), "%s/" HISTORY_FILE, home);
+    return path;
+}
+
+static void history_push(const char *line) {
+    if (!line || *line == '\0') return;
+    /* Skip blank-only lines */
+    const char *p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '\0') return;
+    /* Skip consecutive duplicate of the most recent entry */
+    if (g_history.count > 0) {
+        int prev = (g_history.head - 1 + HISTORY_SIZE) % HISTORY_SIZE;
+        if (g_history.entries[prev] && strcmp(g_history.entries[prev], line) == 0)
+            return;
+    }
+    int slot = g_history.head;
+    free(g_history.entries[slot]);
+    g_history.entries[slot] = strdup(line);
+    g_history.head = (slot + 1) % HISTORY_SIZE;
+    if (g_history.count < HISTORY_SIZE) g_history.count++;
+}
+
+/**
+ * Return the entry at position @p idx relative to the most recent
+ * (0 = most recent, 1 = one before that, ...).
+ * Returns NULL if idx is out of range.
+ */
+static const char *history_get(int idx) {
+    if (idx < 0 || idx >= g_history.count) return NULL;
+    int slot = ((g_history.head - 1 - idx) % HISTORY_SIZE + HISTORY_SIZE) % HISTORY_SIZE;
+    return g_history.entries[slot];
+}
+
+static void history_free(void) {
+    for (int i = 0; i < HISTORY_SIZE; i++) {
+        free(g_history.entries[i]);
+        g_history.entries[i] = NULL;
+    }
+}
+
+/**
+ * Load ~/.sandboxshell_history into the in-memory ring.
+ * Lines are stored oldest-first in the file; we push them in that order
+ * so the ring ends up with the newest entry at (head-1).
+ */
+static void history_load(void) {
+    FILE *f = fopen(history_file_path(), "r");
+    if (!f) return;
+
+    /* Read all lines; store temporarily so we can push oldest-first */
+    char **lines = NULL;
+    int nlines = 0, cap = 0;
+    char line[4096];
+
+    while (fgets(line, sizeof(line), f)) {
+        /* Strip newline */
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+            line[--l] = '\0';
+        if (l == 0) continue;
+
+        if (nlines >= cap) {
+            int nc = cap ? cap * 2 : 256;
+            char **tmp = realloc(lines, (size_t)nc * sizeof(char *));
+            if (!tmp) break;
+            lines = tmp;
+            cap = nc;
+        }
+        lines[nlines++] = strdup(line);
+    }
+    fclose(f);
+
+    /* If the file has more lines than HISTORY_SIZE, only load the newest */
+    int start = (nlines > HISTORY_SIZE) ? nlines - HISTORY_SIZE : 0;
+    for (int i = start; i < nlines; i++)
+        history_push(lines[i]);
+
+    for (int i = 0; i < nlines; i++)
+        free(lines[i]);
+    free(lines);
+
+    /* Remember how many entries came from the file */
+    g_history.session_start = g_history.count;
+}
+
+/**
+ * Append commands added in this session to ~/.sandboxshell_history.
+ * We append (not rewrite) so concurrent sessions don't collide.
+ * Consecutive duplicates are skipped.
+ */
+static void history_save(void) {
+    int new_count = g_history.count - g_history.session_start;
+    if (new_count <= 0) return;
+
+    FILE *f = fopen(history_file_path(), "a");
+    if (!f) return;
+
+    /* new entries are at positions [session_start .. count-1] newest-last */
+    /* The ring stores newest at (head-1), so the oldest new entry is at  */
+    /* index (count-1) in history_get() terms and the newest at index 0.  */
+    for (int i = new_count - 1; i >= 0; i--) {
+        const char *e = history_get(i);
+        if (e) fprintf(f, "%s\n", e);
+    }
+    fclose(f);
+}
+
+/**
+ * Seed the autocomplete trie with commands extracted from the system
+ * shell histories (zsh, bash, fish).  These are NOT pushed into the
+ * up-arrow ring; they only make Tab-completion smarter.
+ */
+static void history_load_system(struct Autocomplete *ac) {
+    if (!ac) return;
+
+    const char *home = getenv("HOME");
+    if (!home) return;
+
+    /* Candidate history files */
+    char paths[6][4096];
+    snprintf(paths[0], sizeof(paths[0]), "%s/.bash_history", home);
+    snprintf(paths[1], sizeof(paths[1]), "%s/.zsh_history", home);
+    snprintf(paths[2], sizeof(paths[2]), "%s/.local/share/fish/fish_history", home);
+    snprintf(paths[3], sizeof(paths[3]), "%s/.config/fish/fish_history", home);
+    snprintf(paths[4], sizeof(paths[4]), "%s/.history", home);
+    snprintf(paths[5], sizeof(paths[5]), "%s/.sh_history", home);
+
+    for (int fi = 0; fi < 6; fi++) {
+        FILE *f = fopen(paths[fi], "r");
+        if (!f) continue;
+
+        char line[4096];
+        while (fgets(line, sizeof(line), f)) {
+            /* Strip newline */
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+                line[--l] = '\0';
+            if (l == 0) continue;
+
+            /* zsh extended history format: ": <timestamp>:<elapsed>;<cmd>" */
+            char *cmd = line;
+            if (line[0] == ':' && line[1] == ' ') {
+                char *sc = strchr(line, ';');
+                if (sc) cmd = sc + 1;
+            }
+            /* fish history format: "- cmd: <cmd>" */
+            if (strncmp(line, "- cmd: ", 7) == 0) cmd = line + 7;
+
+            /* Extract only the first token (the command name) */
+            char tok[256];
+            if (sscanf(cmd, "%255s", tok) == 1 && tok[0] != '\0') {
+                /* Skip obviously non-command lines (paths, comments, etc.) */
+                if (tok[0] == '#' || tok[0] == '/') continue;
+                Autocomplete_add(ac, tok);
+            }
+        }
+        fclose(f);
+    }
+}
+
+static int mkdir_p(const char *path) {
+    char tmp[4096];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+
+    size_t len = strlen(tmp);
+    if (len > 0 && tmp[len - 1] == '/') tmp[len - 1] = '\0';
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+/**
+ * Populate the sandbox mirror for the current real CWD.
+ *
+ * Strategy (copy-on-cd):
+ *  - For every entry in the real CWD:
+ *      directory  -> create an empty stub in the mirror (no recursion)
+ *      regular file -> copy into mirror, preserving mtime (no-clobber)
+ *      symlink    -> recreate symlink in mirror (no-clobber)
+ *  - Called at startup and after every successful cd.
+ *
+ * Because file mtimes are preserved, Sandbox_commit() can later detect
+ * which files were actually modified inside the sandbox session.
+ *
+ * Storage impact: only the regular files in the visited directory are
+ * copied; subdirectory contents are NOT pre-populated until the user cds
+ * into them.
+ */
+static void populate_sandbox_mirror(void) {
+    if (!g_sandbox) return;
+
+    char real_cwd[4096];
+    if (getcwd(real_cwd, sizeof(real_cwd)) == NULL) return;
+
+    /* When g_in_sandbox_dir is set the process CWD is already inside the
+     * sandbox mirror (e.g. /tmp/sandbox_xxx/mnt/d/.../myrepo).  Just ensure
+     * the mirror directory exists; there's nothing to copy from the real FS
+     * because this directory doesn't exist on the real FS yet.            */
+    if (g_in_sandbox_dir) {
+        /* real_cwd is the mirror path — nothing more to do */
+        return;
+    }
+
+    /* For Linux filesystem paths (non-DrvFS), overlayfs provides isolation
+     * natively — the child sees the real files through the overlayfs lowerdir
+     * and writes land in the upper layer.  No mirroring needed; just ensure
+     * a stub mirror directory exists for commit tracking purposes.
+     *
+     * Only DrvFS paths (/mnt/c, /mnt/d, …) need actual file copying because
+     * overlayfs cannot use DrvFS as a lowerdir, so the bind-mount strategy
+     * requires the sandbox mirror to be pre-populated.                     */
+    int is_drvfs = (strncmp(real_cwd, "/mnt/", 5) == 0);
+
+    /* Ensure mirror directory exists */
+    char mirror[8192];
+    snprintf(mirror, sizeof(mirror), "%s%s", Sandbox_get_root(g_sandbox), real_cwd);
+    mkdir_p(mirror);
+
+    if (!is_drvfs) {
+        /* Non-DrvFS: overlayfs handles isolation; no file copying needed.
+         * Create directory stubs for subdirs so 'ls' works from the mirror,
+         * but skip copying file contents (which caused 45s cd on /usr/bin). */
+        DIR *dp = opendir(real_cwd);
+        if (!dp) return;
+        struct dirent *ent;
+        while ((ent = readdir(dp)) != NULL) {
+            if (ent->d_name[0] == '.' &&
+                (ent->d_name[1] == '\0' ||
+                 (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) continue;
+            /* Only create directory stubs, skip file copying entirely */
+            if (ent->d_type == DT_DIR || ent->d_type == DT_UNKNOWN) {
+                char dst[8448];
+                snprintf(dst, sizeof(dst), "%s/%s", mirror, ent->d_name);
+                struct stat dst_st;
+                if (lstat(dst, &dst_st) != 0) {
+                    char src[8448];
+                    snprintf(src, sizeof(src), "%s/%s", real_cwd, ent->d_name);
+                    struct stat st;
+                    if (lstat(src, &st) == 0 && S_ISDIR(st.st_mode))
+                        mkdir(dst, st.st_mode & 0755);
+                }
+            }
+        }
+        closedir(dp);
+        return;
+    }
+
+    DIR *dp = opendir(real_cwd);
+    if (!dp) return;
+
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+
+        char src[8448], dst[8448]; /* 8192 (mirror) + NAME_MAX(255) + 2 */
+        snprintf(src, sizeof(src), "%s/%s", real_cwd, ent->d_name);
+        snprintf(dst, sizeof(dst), "%s/%s", mirror, ent->d_name);
+
+        struct stat st;
+        if (lstat(src, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            /* Directory: create an empty stub so it appears in ls output */
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) != 0)
+                mkdir(dst, st.st_mode & 0755);
+
+        } else if (S_ISLNK(st.st_mode)) {
+            /* Symlink: recreate in sandbox (no-clobber) */
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) == 0) continue;
+            char target[4096];
+            ssize_t n = readlink(src, target, sizeof(target) - 1);
+            if (n > 0) {
+                target[n] = '\0';
+                symlink(target, dst);
+            }
+
+        } else if (S_ISREG(st.st_mode)) {
+            /* Regular file: copy content (no-clobber) and preserve mtime */
+            struct stat dst_st;
+            if (lstat(dst, &dst_st) == 0) continue; /* already in sandbox */
+
+            FILE *fsrc = fopen(src, "rb");
+            if (!fsrc) continue;
+            FILE *fdst = fopen(dst, "wb");
+            if (!fdst) {
+                fclose(fsrc);
+                continue;
+            }
+
+            char buf[65536];
+            size_t n;
+            int ok = 1;
+            while ((n = fread(buf, 1, sizeof(buf), fsrc)) > 0)
+                if (fwrite(buf, 1, n, fdst) != n) {
+                    ok = 0;
+                    break;
+                }
+
+            fclose(fsrc);
+            fclose(fdst);
+
+            if (ok) {
+                /* Preserve mode and mtime */
+                chmod(dst, st.st_mode & 0777);
+                struct timespec ts[2] = {
+                    {st.st_atim.tv_sec, st.st_atim.tv_nsec},
+                    {st.st_mtim.tv_sec, st.st_mtim.tv_nsec}
+                };
+                utimensat(AT_FDCWD, dst, ts, 0);
+
+                /* Record hash of real file as the mirror baseline */
+                Sandbox_write_mirror_hash(g_sandbox, src);
+            } else {
+                remove(dst); /* discard incomplete copy */
+            }
+        }
+    }
+    closedir(dp);
+}
+
+/* Format shell prompt string using current working directory */
+static char *get_prompt(void) {
     static char prompt[2048];
     char username[512];
     char hostname[512];
     char cwd[512];
 
-    // if (getlogin_r(username, sizeof(username)) != 0) {
-    //     strncpy(username, "<unknown>", sizeof(username));
-    //     // perror("getlogin_r() error");
-    //     // exit(EXIT_FAILURE);
-    // }
     struct passwd *pw = getpwuid(getuid());
     if (pw) {
-        strncpy(username, pw->pw_name, sizeof(username));
+        strncpy(username, pw->pw_name, sizeof(username) - 1);
+        username[sizeof(username) - 1] = '\0';
     } else {
-        strncpy(username, "<unknown>", sizeof(username));
+        strncpy(username, "<unknown>", sizeof(username) - 1);
+        username[sizeof(username) - 1] = '\0';
     }
 
     if (gethostname(hostname, sizeof(hostname)) != 0) {
-        perror("gethostname() error");
-        exit(EXIT_FAILURE);
+        strncpy(hostname, "localhost", sizeof(hostname) - 1);
+        hostname[sizeof(hostname) - 1] = '\0';
     }
 
-    if (getcwd(cwd, sizeof(cwd)) == 0) {
-        perror("getcwd() error");
-        exit(EXIT_FAILURE);
+    if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        strncpy(cwd, "?", sizeof(cwd) - 1);
+        cwd[sizeof(cwd) - 1] = '\0';
+    } else if (g_in_sandbox_dir && g_sandbox) {
+        /* Strip the sandbox_root prefix to show the virtual (real-FS) path */
+        const char *root = Sandbox_get_root(g_sandbox);
+        size_t rlen = strlen(root);
+        if (strncmp(cwd, root, rlen) == 0) {
+            const char *virt = cwd + rlen; /* e.g. /mnt/d/.../myrepo */
+            strncpy(cwd, *virt ? virt : "/", sizeof(cwd) - 1);
+            cwd[sizeof(cwd) - 1] = '\0';
+        }
     }
 
     snprintf(prompt, sizeof(prompt), "[%s@%s %s]> ", username, hostname, cwd);
-
     return prompt;
 }
 
 static void handle_sigint(int sig) {
-    printf("\nUse 'exit' or Ctrl+D to quit the shell.\n%s", get_prompt());
+    (void)sig;
+    static const char msg[] = "\nUse 'exit' or Ctrl+D to quit the shell.\n";
+    write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+}
+
+/* Interactive line editor supporting cursor navigation, history, and completion */
+#define RL_BUF_SIZE 4096
+#define RL_UNDO_DEPTH 64
+#define RL_KILL_SIZE 4096
+
+/* Cursor navigation helpers */
+static inline void rl_cursor_fwd(int n) {
+    if (n <= 0) return;
+    char seq[16];
+    write(STDOUT_FILENO, seq, (size_t)snprintf(seq, sizeof(seq), "\x1b[%dC", n));
+}
+static inline void rl_cursor_back(int n) {
+    if (n <= 0) return;
+    char seq[16];
+    write(STDOUT_FILENO, seq, (size_t)snprintf(seq, sizeof(seq), "\x1b[%dD", n));
+}
+
+/* Repaint buf[cur..len-1], blank one extra cell (post-delete), move back. */
+static void rl_repaint_tail(const char *buf, int len, int cur) {
+    if (len > cur) write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+    write(STDOUT_FILENO, " ", 1);
+    rl_cursor_back(len - cur + 1);
+}
+
+/* Redraw entire prompt + buffer in place; leave cursor at `cur`. */
+static void rl_repaint_full(const char *prompt, const char *buf, int len, int cur) {
+    printf("\r%s%.*s\x1b[K", prompt, len, buf); /* \x1b[K = erase to EOL */
+    if (len > cur) rl_cursor_back(len - cur);
     fflush(stdout);
 }
 
-int main() {
-    signal(SIGINT, handle_sigint);
+/* Timed read of a single byte */
+static int rl_read_timed(unsigned char *out, int ms) {
+    struct timeval tv = {0, (suseconds_t)(ms * 1000L)};
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(STDIN_FILENO, &fds);
+    if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0)
+        return read(STDIN_FILENO, out, 1) == 1;
+    return 0;
+}
 
-    char input[1024];
-    pid_t pid;
+static int rl_word_fwd(const char *buf, int len, int cur) {
+    while (cur < len && !isspace((unsigned char)buf[cur]))
+        cur++;
+    while (cur < len && isspace((unsigned char)buf[cur]))
+        cur++;
+    return cur;
+}
+static int rl_word_back(const char *buf, int cur) {
+    while (cur > 0 && isspace((unsigned char)buf[cur - 1]))
+        cur--;
+    while (cur > 0 && !isspace((unsigned char)buf[cur - 1]))
+        cur--;
+    return cur;
+}
 
-    while (1) {
-        printf("%s", get_prompt());
+typedef struct {
+    char buf[RL_BUF_SIZE];
+    int cur;
+} RLSnap;
+static RLSnap rl_undo[RL_UNDO_DEPTH], rl_redo_s[RL_UNDO_DEPTH];
+static int rl_undo_top = 0, rl_redo_top = 0;
 
-        if (fgets(input, sizeof(input), stdin) == NULL) {
+/* Push current state as an undo snapshot; clears redo stack. */
+static void rl_push_snap(const char *buf, int cur) {
+    if (rl_undo_top >= RL_UNDO_DEPTH) {
+        memmove(rl_undo, rl_undo + 1, (size_t)(RL_UNDO_DEPTH - 1) * sizeof(RLSnap));
+        rl_undo_top = RL_UNDO_DEPTH - 1;
+    }
+    strncpy(rl_undo[rl_undo_top].buf, buf, RL_BUF_SIZE - 1);
+    rl_undo[rl_undo_top].buf[RL_BUF_SIZE - 1] = '\0';
+    rl_undo[rl_undo_top].cur = cur;
+    rl_undo_top++;
+    rl_redo_top = 0; /* new edit clears redo */
+}
+static int rl_undo_step(char *buf, int *len, int *cur) {
+    if (!rl_undo_top) return 0;
+    if (rl_redo_top < RL_UNDO_DEPTH) {
+        strncpy(rl_redo_s[rl_redo_top].buf, buf, RL_BUF_SIZE - 1);
+        rl_redo_s[rl_redo_top].cur = *cur;
+        rl_redo_top++;
+    }
+    rl_undo_top--;
+    strncpy(buf, rl_undo[rl_undo_top].buf, RL_BUF_SIZE - 1);
+    *cur = rl_undo[rl_undo_top].cur;
+    *len = (int)strlen(buf);
+    return 1;
+}
+static int rl_redo_step(char *buf, int *len, int *cur) {
+    if (!rl_redo_top) return 0;
+    if (rl_undo_top < RL_UNDO_DEPTH) {
+        strncpy(rl_undo[rl_undo_top].buf, buf, RL_BUF_SIZE - 1);
+        rl_undo[rl_undo_top].cur = *cur;
+        rl_undo_top++;
+    }
+    rl_redo_top--;
+    strncpy(buf, rl_redo_s[rl_redo_top].buf, RL_BUF_SIZE - 1);
+    *cur = rl_redo_s[rl_redo_top].cur;
+    *len = (int)strlen(buf);
+    return 1;
+}
+
+static char rl_kill[RL_KILL_SIZE];
+static void rl_kill_save(const char *s, int n) {
+    int nc = (n < RL_KILL_SIZE - 1) ? n : RL_KILL_SIZE - 1;
+    if (nc > 0) {
+        memcpy(rl_kill, s, (size_t)nc);
+        rl_kill[nc] = '\0';
+    }
+}
+
+typedef enum {
+    KEY_NONE = 0,
+    KEY_UP,
+    KEY_DOWN,
+    KEY_LEFT,
+    KEY_RIGHT,
+    KEY_HOME,
+    KEY_END,
+    KEY_DEL,
+    KEY_PGUP,
+    KEY_PGDN,
+    KEY_CTRL_LEFT,
+    KEY_CTRL_RIGHT,
+    KEY_ALT_LEFT,
+    KEY_ALT_RIGHT,
+    KEY_ALT_D,
+    KEY_ALT_BACKSPACE,
+    KEY_BARE_ESC
+} RLKey;
+
+static RLKey rl_parse_escape(void) {
+    unsigned char b;
+    if (!rl_read_timed(&b, 50)) return KEY_BARE_ESC;
+
+    /* ESC O <x>  — xterm SS3 */
+    if (b == 'O') {
+        if (!rl_read_timed(&b, 50)) return KEY_BARE_ESC;
+        switch (b) {
+        case 'A':
+            return KEY_UP;
+        case 'B':
+            return KEY_DOWN;
+        case 'C':
+            return KEY_RIGHT;
+        case 'D':
+            return KEY_LEFT;
+        case 'H':
+            return KEY_HOME;
+        case 'F':
+            return KEY_END;
+        default:
+            return KEY_BARE_ESC;
+        }
+    }
+
+    /* ESC [ ...  — CSI */
+    if (b == '[') {
+        char param[16] = {0};
+        int pi = 0;
+        unsigned char fin = 0;
+        while (pi < 15) {
+            if (!rl_read_timed(&b, 50)) break;
+            if (b >= 0x40 && b <= 0x7E) {
+                fin = b;
+                break;
+            }
+            param[pi++] = (char)b;
+        }
+        if (!fin) return KEY_BARE_ESC;
+
+        /* ESC [ <letter> — no parameters */
+        if (!pi) {
+            switch (fin) {
+            case 'A':
+                return KEY_UP;
+            case 'B':
+                return KEY_DOWN;
+            case 'C':
+                return KEY_RIGHT;
+            case 'D':
+                return KEY_LEFT;
+            case 'H':
+                return KEY_HOME;
+            case 'F':
+                return KEY_END;
+            case 'Z':
+                return KEY_BARE_ESC; /* Shift+Tab — ignore */
+            }
+        }
+
+        /* ESC [ <n> ~ */
+        if (fin == '~') {
+            int n = atoi(param);
+            switch (n) {
+            case 1:
+            case 7:
+                return KEY_HOME;
+            case 3:
+                return KEY_DEL;
+            case 4:
+            case 8:
+                return KEY_END;
+            case 5:
+                return KEY_PGUP;
+            case 6:
+                return KEY_PGDN;
+            }
+        }
+
+        /* ESC [ 1 ; <mod> <letter>  — modified keys */
+        if (fin == 'C' || fin == 'D' || fin == 'A' || fin == 'B') {
+            char *sc = strchr(param, ';');
+            if (sc) {
+                int mod = atoi(sc + 1);
+                /* mod: 2=Shift 3=Alt 5=Ctrl 6=Shift+Ctrl 7=Alt+Ctrl */
+                if (mod == 5 || mod == 6 || mod == 7) {
+                    if (fin == 'C') return KEY_CTRL_RIGHT;
+                    if (fin == 'D') return KEY_CTRL_LEFT;
+                } else if (mod == 3) {
+                    if (fin == 'C') return KEY_ALT_RIGHT;
+                    if (fin == 'D') return KEY_ALT_LEFT;
+                }
+            }
+        }
+        return KEY_BARE_ESC;
+    }
+
+    /* ESC <letter>  — Alt/Meta sequences */
+    switch (b) {
+    case 'b':
+    case 'B':
+        return KEY_ALT_LEFT;
+    case 'f':
+    case 'F':
+        return KEY_ALT_RIGHT;
+    case 'd':
+    case 'D':
+        return KEY_ALT_D;
+    case 127:
+    case '\b':
+        return KEY_ALT_BACKSPACE;
+    }
+    return KEY_BARE_ESC;
+}
+
+/* readline_with_completion — main entry */
+static char *readline_with_completion(const char *prompt) {
+    static char buf[RL_BUF_SIZE];
+    int len = 0;
+    int cur = 0;
+    int tab_cnt = 0;
+    int hist_idx = -1;
+    char saved_line[RL_BUF_SIZE] = {0}; /* partial line saved before Up */
+
+    /* Undo state tracking: batch consecutive same-type edits */
+    typedef enum {
+        EDIT_NONE,
+        EDIT_INSERT,
+        EDIT_DELETE,
+        EDIT_KILL
+    } EditType;
+    EditType last_edit = EDIT_NONE;
+
+    /* Reset undo/redo stacks for each new command */
+    rl_undo_top = 0;
+    rl_redo_top = 0;
+
+    buf[0] = '\0';
+    printf("%s", prompt);
+    fflush(stdout);
+
+    struct termios old_term, raw;
+    int have_term = (tcgetattr(STDIN_FILENO, &old_term) == 0);
+
+    if (!have_term) {
+        /* Non-interactive (pipe / script) */
+        if (fgets(buf, sizeof(buf), stdin) == NULL) return NULL;
+        buf[strcspn(buf, "\n")] = '\0';
+        return buf;
+    }
+
+    raw = old_term;
+    raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+
+/* Snapshot before a destructive edit — batch by edit type so consecutive
+ * inserts of the same type are one undo step (word-level granularity). */
+#define SNAP_IF_NEW(et)             \
+    do {                            \
+        if (last_edit != (et)) {    \
+            rl_push_snap(buf, cur); \
+            last_edit = (et);       \
+        }                           \
+    } while (0)
+/* Always snapshot (kills, pastes, history) */
+#define SNAP()                  \
+    do {                        \
+        rl_push_snap(buf, cur); \
+        last_edit = EDIT_KILL;  \
+    } while (0)
+/* Word-boundary insert: force a snapshot at space so each word is one step */
+#define SNAP_INSERT(ch)                              \
+    do {                                             \
+        if (last_edit != EDIT_INSERT || (ch) == ' ') \
+            rl_push_snap(buf, cur);                  \
+        last_edit = EDIT_INSERT;                     \
+    } while (0)
+
+    for (;;) {
+        unsigned char c;
+        ssize_t nr = read(STDIN_FILENO, &c, 1);
+
+        /* SIGINT — clear line, redraw */
+        if (nr < 0 && errno == EINTR) {
+            write(STDOUT_FILENO, "^C\n", 3);
+            len = cur = 0;
+            buf[0] = '\0';
+            tab_cnt = 0;
+            hist_idx = -1;
+            rl_undo_top = 0;
+            rl_redo_top = 0;
+            last_edit = EDIT_NONE;
+            printf("%s", prompt);
+            fflush(stdout);
+            continue;
+        }
+        if (nr <= 0) { /* true EOF */
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
+            if (len > 0) {
+                buf[len] = '\0';
+                printf("\n");
+                fflush(stdout);
+                return buf;
+            }
+            printf("\n");
+            fflush(stdout);
+            return NULL;
+        }
+
+        /* Enter */
+        if (c == '\n' || c == '\r') {
+            buf[len] = '\0';
+            printf("\n");
+            fflush(stdout);
             break;
         }
-        input[strcspn(input, "\n")] = '\0';
+
+        /* Escape sequences */
+        if (c == '\x1b') {
+            tab_cnt = 0;
+            RLKey key = rl_parse_escape();
+            switch (key) {
+
+            case KEY_UP: { /* older history */
+                int nidx = hist_idx + 1;
+                const char *entry = history_get(nidx);
+                if (entry) {
+                    if (hist_idx == -1)
+                        strncpy(saved_line, buf, RL_BUF_SIZE - 1);
+                    hist_idx = nidx;
+                    strncpy(buf, entry, RL_BUF_SIZE - 1);
+                    buf[RL_BUF_SIZE - 1] = '\0';
+                    len = cur = (int)strlen(buf);
+                    rl_repaint_full(prompt, buf, len, cur);
+                }
+                break;
+            }
+            case KEY_DOWN: { /* newer history */
+                if (hist_idx < 0) break;
+                hist_idx--;
+                const char *src = (hist_idx < 0) ? saved_line : history_get(hist_idx);
+                strncpy(buf, src ? src : "", RL_BUF_SIZE - 1);
+                buf[RL_BUF_SIZE - 1] = '\0';
+                len = cur = (int)strlen(buf);
+                rl_repaint_full(prompt, buf, len, cur);
+                break;
+            }
+            case KEY_LEFT:
+                if (cur > 0) {
+                    cur--;
+                    rl_cursor_back(1);
+                }
+                break;
+            case KEY_RIGHT:
+                if (cur < len) {
+                    cur++;
+                    rl_cursor_fwd(1);
+                }
+                break;
+            case KEY_CTRL_LEFT:
+            case KEY_ALT_LEFT: {
+                int nc = rl_word_back(buf, cur);
+                rl_cursor_back(cur - nc);
+                cur = nc;
+                break;
+            }
+            case KEY_CTRL_RIGHT:
+            case KEY_ALT_RIGHT: {
+                int nc = rl_word_fwd(buf, len, cur);
+                rl_cursor_fwd(nc - cur);
+                cur = nc;
+                break;
+            }
+            case KEY_HOME:
+                rl_cursor_back(cur);
+                cur = 0;
+                break;
+            case KEY_END:
+                rl_cursor_fwd(len - cur);
+                cur = len;
+                break;
+            case KEY_DEL: /* Delete — forward delete */
+                if (cur < len) {
+                    SNAP_IF_NEW(EDIT_DELETE);
+                    memmove(buf + cur, buf + cur + 1, (size_t)(len - cur));
+                    len--;
+                    buf[len] = '\0';
+                    rl_repaint_tail(buf, len, cur);
+                }
+                break;
+            case KEY_PGUP:
+            case KEY_PGDN:
+                break;        /* ignore */
+            case KEY_ALT_D: { /* kill word forward */
+                int nc = rl_word_fwd(buf, len, cur);
+                if (nc > cur) {
+                    SNAP();
+                    rl_kill_save(buf + cur, nc - cur);
+                    memmove(buf + cur, buf + nc, (size_t)(len - nc));
+                    len -= (nc - cur);
+                    buf[len] = '\0';
+                    rl_repaint_tail(buf, len, cur);
+                }
+                break;
+            }
+            case KEY_ALT_BACKSPACE: { /* kill word backward */
+                int nc = rl_word_back(buf, cur);
+                if (nc < cur) {
+                    SNAP();
+                    rl_kill_save(buf + nc, cur - nc);
+                    memmove(buf + nc, buf + cur, (size_t)(len - cur));
+                    len -= (cur - nc);
+                    buf[len] = '\0';
+                    rl_cursor_back(cur - nc);
+                    cur = nc;
+                    rl_repaint_tail(buf, len, cur);
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            last_edit = EDIT_NONE;
+            continue;
+        }
+
+        /* Control characters */
+
+        /* Ctrl+D: EOF on empty line; delete-forward otherwise */
+        if (c == 4) {
+            if (len == 0) {
+                tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
+                printf("\n");
+                fflush(stdout);
+                return NULL;
+            }
+            if (cur < len) {
+                SNAP_IF_NEW(EDIT_DELETE);
+                memmove(buf + cur, buf + cur + 1, (size_t)(len - cur));
+                len--;
+                buf[len] = '\0';
+                rl_repaint_tail(buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+C: cancel line */
+        if (c == 3) {
+            write(STDOUT_FILENO, "^C\n", 3);
+            len = cur = 0;
+            buf[0] = '\0';
+            tab_cnt = 0;
+            hist_idx = -1;
+            rl_undo_top = 0;
+            rl_redo_top = 0;
+            last_edit = EDIT_NONE;
+            printf("%s", prompt);
+            fflush(stdout);
+            continue;
+        }
+
+        /* Backspace / Ctrl+H */
+        if (c == 127 || c == 8) {
+            if (cur > 0) {
+                SNAP_IF_NEW(EDIT_DELETE);
+                memmove(buf + cur - 1, buf + cur, (size_t)(len - cur));
+                cur--;
+                len--;
+                buf[len] = '\0';
+                rl_cursor_back(1);
+                rl_repaint_tail(buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+A — BOL */
+        if (c == 1) {
+            rl_cursor_back(cur);
+            cur = 0;
+            tab_cnt = 0;
+            continue;
+        }
+        /* Ctrl+B — char back */
+        if (c == 2) {
+            if (cur > 0) {
+                cur--;
+                rl_cursor_back(1);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+        /* Ctrl+E — EOL */
+        if (c == 5) {
+            rl_cursor_fwd(len - cur);
+            cur = len;
+            tab_cnt = 0;
+            continue;
+        }
+        /* Ctrl+F — char forward */
+        if (c == 6) {
+            if (cur < len) {
+                cur++;
+                rl_cursor_fwd(1);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+K — kill to end of line */
+        if (c == 11) {
+            if (cur < len) {
+                SNAP();
+                rl_kill_save(buf + cur, len - cur);
+                len = cur;
+                buf[len] = '\0';
+                write(STDOUT_FILENO, "\x1b[K", 3);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+L — clear screen, redraw */
+        if (c == 12) {
+            write(STDOUT_FILENO, "\x1b[H\x1b[2J", 7); /* cursor home + clear */
+            printf("%s%.*s", prompt, len, buf);
+            if (len > cur) rl_cursor_back(len - cur);
+            fflush(stdout);
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+N — next history */
+        if (c == 14) {
+            if (hist_idx >= 0) {
+                hist_idx--;
+                const char *src = (hist_idx < 0) ? saved_line
+                                                 : history_get(hist_idx);
+                strncpy(buf, src ? src : "", RL_BUF_SIZE - 1);
+                buf[RL_BUF_SIZE - 1] = '\0';
+                len = cur = (int)strlen(buf);
+                rl_repaint_full(prompt, buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+P — previous history */
+        if (c == 16) {
+            int nidx = hist_idx + 1;
+            const char *entry = history_get(nidx);
+            if (entry) {
+                if (hist_idx == -1) strncpy(saved_line, buf, RL_BUF_SIZE - 1);
+                hist_idx = nidx;
+                strncpy(buf, entry, RL_BUF_SIZE - 1);
+                buf[RL_BUF_SIZE - 1] = '\0';
+                len = cur = (int)strlen(buf);
+                rl_repaint_full(prompt, buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+U — kill to beginning of line */
+        if (c == 21) {
+            if (cur > 0) {
+                SNAP();
+                rl_kill_save(buf, cur);
+                memmove(buf, buf + cur, (size_t)(len - cur));
+                len -= cur;
+                buf[len] = '\0';
+                rl_cursor_back(cur);
+                cur = 0;
+                rl_repaint_tail(buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+W — kill word to the left */
+        if (c == 23) {
+            int nc = rl_word_back(buf, cur);
+            if (nc < cur) {
+                SNAP();
+                rl_kill_save(buf + nc, cur - nc);
+                memmove(buf + nc, buf + cur, (size_t)(len - cur));
+                len -= (cur - nc);
+                buf[len] = '\0';
+                rl_cursor_back(cur - nc);
+                cur = nc;
+                rl_repaint_tail(buf, len, cur);
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+Y — yank (paste kill ring) */
+        if (c == 25) {
+            int kl = (int)strlen(rl_kill);
+            if (kl > 0 && len + kl < RL_BUF_SIZE - 1) {
+                SNAP();
+                memmove(buf + cur + kl, buf + cur, (size_t)(len - cur));
+                memcpy(buf + cur, rl_kill, (size_t)kl);
+                len += kl;
+                buf[len] = '\0';
+                write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+                rl_cursor_back(len - cur - kl);
+                cur += kl;
+            }
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+Z — undo */
+        if (c == 26) {
+            if (rl_undo_step(buf, &len, &cur))
+                rl_repaint_full(prompt, buf, len, cur);
+            last_edit = EDIT_NONE;
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Ctrl+G — redo */
+        if (c == 7) {
+            if (rl_redo_step(buf, &len, &cur))
+                rl_repaint_full(prompt, buf, len, cur);
+            last_edit = EDIT_NONE;
+            tab_cnt = 0;
+            continue;
+        }
+
+        /* Tab completion: path completion or command/history completion */
+        if (c == '\t') {
+            buf[cur] = '\0';
+
+            int ws = cur;
+            while (ws > 0 && buf[ws - 1] != ' ')
+                ws--;
+            const char *prefix = buf + ws;
+            int is_first_word = (ws == 0);
+            char saved_ch = buf[cur];
+
+            /* Path completion */
+            int is_path = (strchr(prefix, '/') != NULL || prefix[0] == '~' || (prefix[0] == '.' && prefix[1] == '/'));
+
+            if (is_path) {
+                /* Expand leading ~ to $HOME */
+                char expanded[RL_BUF_SIZE];
+                const char *pfx = prefix;
+                if (pfx[0] == '~') {
+                    const char *home = getenv("HOME");
+                    if (home) {
+                        snprintf(expanded, sizeof(expanded), "%s%s", home, pfx + 1);
+                        pfx = expanded;
+                    }
+                }
+
+                /* Split into dir + basename */
+                char dir_part[RL_BUF_SIZE] = ".";
+                char base_part[RL_BUF_SIZE] = "";
+                const char *slash = strrchr(pfx, '/');
+                if (slash) {
+                    size_t dl = (size_t)(slash - pfx);
+                    if (dl == 0) dl = 1; /* root "/" */
+                    memcpy(dir_part, pfx, dl);
+                    dir_part[dl] = '\0';
+                    strncpy(base_part, slash + 1, RL_BUF_SIZE - 1);
+                } else {
+                    strncpy(base_part, pfx, RL_BUF_SIZE - 1);
+                }
+
+                /* Collect matching directory entries */
+                char **matches = NULL;
+                int nmatch = 0, mcap = 0;
+                size_t blen = strlen(base_part);
+                DIR *dp = opendir(dir_part);
+                if (dp) {
+                    struct dirent *ent;
+                    while ((ent = readdir(dp)) != NULL) {
+                        if (ent->d_name[0] == '.' && base_part[0] != '.')
+                            continue; /* hide dot-files unless asked */
+                        if (strncmp(ent->d_name, base_part, blen) != 0)
+                            continue;
+                        /* Build the full candidate (as typed, not expanded) */
+                        char cand[RL_BUF_SIZE];
+                        if (slash) {
+                            /* Reconstruct using the original (non-expanded) dir */
+                            size_t orig_dl = (size_t)(strrchr(prefix, '/') - prefix);
+                            if (orig_dl == 0) orig_dl = 1;
+                            snprintf(cand, sizeof(cand), "%.*s/%s", (int)orig_dl, prefix, ent->d_name);
+                        } else {
+                            strncpy(cand, ent->d_name, RL_BUF_SIZE - 1);
+                            cand[RL_BUF_SIZE - 1] = '\0';
+                        }
+                        /* Append '/' for directories */
+                        char full[RL_BUF_SIZE];
+                        snprintf(full, sizeof(full), "%s/%s", dir_part, ent->d_name);
+                        struct stat st;
+                        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                            size_t cl = strlen(cand);
+                            if (cl + 1 < RL_BUF_SIZE - 1) {
+                                cand[cl] = '/';
+                                cand[cl + 1] = '\0';
+                            }
+                        }
+                        if (nmatch >= mcap) {
+                            int nc = mcap ? mcap * 2 : 16;
+                            char **t = realloc(matches, (size_t)nc * sizeof(char *));
+                            if (!t) break;
+                            matches = t;
+                            mcap = nc;
+                        }
+                        matches[nmatch++] = strdup(cand);
+                    }
+                    closedir(dp);
+                }
+
+                buf[cur] = saved_ch;
+
+                if (nmatch == 0) {
+                    /* No matches — just ring the bell */
+                    write(STDOUT_FILENO, "\a", 1);
+                    tab_cnt = 0;
+                    continue;
+                }
+
+                if (nmatch == 1 || tab_cnt == 0) {
+                    /* Compute LCP of all matches */
+                    int lcp = (int)strlen(matches[0]);
+                    for (int i = 1; i < nmatch && lcp > 0; i++) {
+                        int j = 0;
+                        while (j < lcp && matches[i][j] == matches[0][j])
+                            j++;
+                        lcp = j;
+                    }
+                    char *best_path = strndup(matches[0], (size_t)lcp);
+
+                    if (best_path && strcmp(best_path, prefix) != 0) {
+                        /* Insert the LCP */
+                        SNAP();
+                        int bl = (int)strlen(best_path);
+                        int suffix = len - cur;
+                        int new_len = ws + bl + suffix;
+                        if (new_len < RL_BUF_SIZE - 1) {
+                            memmove(buf + ws + bl, buf + cur, (size_t)suffix);
+                            memcpy(buf + ws, best_path, (size_t)bl);
+                            len = new_len;
+                            buf[len] = '\0';
+                            int nc2 = ws + bl;
+                            rl_cursor_back(cur - ws);
+                            write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
+                            rl_cursor_back(len - nc2);
+                            cur = nc2;
+                        }
+                        tab_cnt = (nmatch > 1) ? 1 : 0;
+                    } else {
+                        /* Already at LCP — bump counter for listing */
+                        tab_cnt++;
+                    }
+                    free(best_path);
+                } else {
+                    /* Second Tab — list candidates in columns */
+                    const char *cols_env = getenv("COLUMNS");
+                    int term_w = cols_env ? atoi(cols_env) : 80;
+                    if (term_w <= 0) term_w = 80;
+
+                    /* Find the longest match for column width */
+                    int max_w = 0;
+                    for (int i = 0; i < nmatch; i++) {
+                        int l = (int)strlen(matches[i]);
+                        if (l > max_w) max_w = l;
+                    }
+                    int col_w = max_w + 2;
+                    int ncols = term_w / col_w;
+                    if (ncols < 1) ncols = 1;
+
+                    printf("\n");
+                    for (int i = 0; i < nmatch; i++) {
+                        printf("  %-*s", col_w - 2, matches[i]);
+                        if ((i + 1) % ncols == 0 || i == nmatch - 1)
+                            printf("\n");
+                    }
+                    printf("%s%.*s", prompt, len, buf);
+                    if (len > cur) rl_cursor_back(len - cur);
+                    fflush(stdout);
+                    tab_cnt = 0;
+                }
+
+                for (int i = 0; i < nmatch; i++)
+                    free(matches[i]);
+                free(matches);
+                continue;
+            } /* end TIER 1 */
+
+            /* Command and history completion */
+            {
+                /* Build a combined candidate set:
+                 *   - History ring matches (most-recent first)
+                 *   - Trie matches (de-duplicated against history set)     */
+                char **cands = NULL;
+                int ncands = 0, ccap = 0;
+
+                /* Helper to append (owns the string) */
+#define PUSH_CAND(s)                                                  \
+    do {                                                              \
+        if (ncands >= ccap) {                                         \
+            int _nc = ccap ? ccap * 2 : 32;                           \
+            char **_t = realloc(cands, (size_t)_nc * sizeof(char *)); \
+            if (_t) {                                                 \
+                cands = _t;                                           \
+                ccap = _nc;                                           \
+            }                                                         \
+        }                                                             \
+        if (ncands < ccap) cands[ncands++] = (s);                     \
+    } while (0)
+
+                size_t pfxlen = strlen(prefix);
+
+                /* Deduplicate helper: O(n) linear scan is fine for ≤500 */
+#define ALREADY_HAVE(s) ({                                              \
+    int _found = 0;                                                     \
+    for (int _i = 0; _i < ncands && !_found; _i++)                     \
+        if (strcmp(cands[_i], (s)) == 0) _found = 1;                   \
+    _found; })
+
+                /* history ring scan */
+                for (int hi = 0; hi < g_history.count; hi++) {
+                    const char *hcmd = history_get(hi);
+                    if (!hcmd) continue;
+
+                    if (is_first_word) {
+                        /* Extract first token */
+                        char tok[256];
+                        if (sscanf(hcmd, "%255s", tok) != 1) continue;
+                        if (strncmp(tok, prefix, pfxlen) != 0) continue;
+                        if (!ALREADY_HAVE(tok)) PUSH_CAND(strdup(tok));
+                    } else {
+                        /* Look at the argument in the same position as cursor */
+                        /* Simple heuristic: match ANY token in the cmd line  */
+                        char line_copy[RL_BUF_SIZE];
+                        strncpy(line_copy, hcmd, RL_BUF_SIZE - 1);
+                        char *sp = NULL;
+                        char *tok = strtok_r(line_copy, " \t", &sp);
+                        tok = strtok_r(NULL, " \t", &sp); /* skip cmd */
+                        while (tok) {
+                            if (strncmp(tok, prefix, pfxlen) == 0 && !ALREADY_HAVE(tok))
+                                PUSH_CAND(strdup(tok));
+                            tok = strtok_r(NULL, " \t", &sp);
+                        }
+                    }
+                }
+
+                /* trie candidates */
+                if (g_autocomplete) {
+                    int tcount = 0;
+                    char **tresults = Autocomplete_query(
+                        g_autocomplete,
+                        prefix,
+                        &tcount
+                    );
+                    for (int ti = 0; ti < tcount; ti++) {
+                        if (!ALREADY_HAVE(tresults[ti]))
+                            PUSH_CAND(strdup(tresults[ti]));
+                        free(tresults[ti]);
+                    }
+                    free(tresults);
+                }
+
+#undef PUSH_CAND
+#undef ALREADY_HAVE
+
+                buf[cur] = saved_ch;
+
+                if (ncands == 0) {
+                    write(STDOUT_FILENO, "\a", 1); /* bell — no match */
+                    tab_cnt = 0;
+                    continue;
+                }
+
+                /* Compute LCP across all candidates */
+                int lcp = (int)strlen(cands[0]);
+                for (int i = 1; i < ncands && lcp > 0; i++) {
+                    int j = 0;
+                    while (j < lcp && cands[i][j] == cands[0][j])
+                        j++;
+                    lcp = j;
+                }
+                char *best = strndup(cands[0], (size_t)lcp);
+
+                if (best && strcmp(best, prefix) != 0) {
+                    /* Expand to LCP */
+                    SNAP();
+                    int bl = (int)strlen(best);
+                    int suffix = len - cur;
+                    int new_len = ws + bl + suffix;
+                    if (new_len < RL_BUF_SIZE - 1) {
+                        memmove(buf + ws + bl, buf + cur, (size_t)suffix);
+                        memcpy(buf + ws, best, (size_t)bl);
+                        len = new_len;
+                        buf[len] = '\0';
+                        int new_cur = ws + bl;
+                        rl_cursor_back(cur - ws);
+                        write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
+                        rl_cursor_back(len - new_cur);
+                        cur = new_cur;
+                    }
+                    tab_cnt = (ncands > 1) ? 1 : 0;
+                } else {
+                    /* Already at LCP or single exact match */
+                    tab_cnt++;
+                    if (tab_cnt >= 2) {
+                        /* List candidates in columns */
+                        const char *cols_env = getenv("COLUMNS");
+                        int term_w = cols_env ? atoi(cols_env) : 80;
+                        if (term_w <= 0) term_w = 80;
+                        int max_w = 0;
+                        for (int i = 0; i < ncands; i++) {
+                            int l = (int)strlen(cands[i]);
+                            if (l > max_w) max_w = l;
+                        }
+                        int col_w = max_w + 2;
+                        int ncols = term_w / col_w;
+                        if (ncols < 1) ncols = 1;
+
+                        printf("\n");
+                        for (int i = 0; i < ncands; i++) {
+                            /* Dim history-only entries slightly */
+                            printf("  %-*s", col_w - 2, cands[i]);
+                            if ((i + 1) % ncols == 0 || i == ncands - 1)
+                                printf("\n");
+                        }
+                        printf("%s%.*s", prompt, len, buf);
+                        if (len > cur) rl_cursor_back(len - cur);
+                        fflush(stdout);
+                        tab_cnt = 0;
+                    }
+                }
+                free(best);
+                for (int i = 0; i < ncands; i++)
+                    free(cands[i]);
+                free(cands);
+                continue;
+            } /* end TIER 2/3 */
+        } /* end Tab */
+
+        /* Printable character — insert */
+        if (isprint((unsigned char)c) && len < RL_BUF_SIZE - 1) {
+            SNAP_INSERT(c);
+            if (cur < len)
+                memmove(buf + cur + 1, buf + cur, (size_t)(len - cur));
+            buf[cur] = (char)c;
+            len++;
+            buf[len] = '\0';
+            write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+            rl_cursor_back(len - cur - 1);
+            cur++;
+            tab_cnt = 0;
+            hist_idx = -1;
+        }
+    }
+
+#undef SNAP_IF_NEW
+#undef SNAP
+#undef SNAP_INSERT
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
+    return buf;
+}
+
+/* Built-in: commit staged changes with interactive file selection and authentication */
+
+/* Toggle entries according to a single "3" or "2-5" token.
+ * sel[] is 1/0 per entry, n is the total count.  Returns 0 on bad input. */
+static int parse_selection_token(const char *tok, int *sel, int n) {
+    int a = 0, b = 0;
+    if (sscanf(tok, "%d-%d", &a, &b) == 2) {
+        if (a < 1 || b > n || a > b) return 0;
+        for (int i = a - 1; i < b; i++)
+            sel[i] = !sel[i];
+        return 1;
+    }
+    if (sscanf(tok, "%d", &a) == 1) {
+        if (a < 1 || a > n) return 0;
+        sel[a - 1] = !sel[a - 1];
+        return 1;
+    }
+    return 0;
+}
+
+static void print_pending_table(PendingList *pl, const int *sel) {
+    int n = PendingList_count(pl);
+    printf("\n  %-4s  %-8s  %s\n", "#", "Status", "File");
+    printf("  %-4s  %-8s  %s\n", "----", "--------", "------------------------------------------------------------");
+    for (int i = 0; i < n; i++) {
+        const PendingEntry *e = PendingList_get(pl, i);
+        const char *kind =
+            e->kind == SB_PENDING_NEW ? "\033[32mNEW   \033[0m" : e->kind == SB_PENDING_MODIFY ? "\033[33mMODIFY\033[0m"
+                                                                                               : "\033[31mDELETE\033[0m";
+        const char *chk = sel[i] ? "\033[32m✓\033[0m" : " ";
+        printf("  [%s] %-2d  %s  %s\n", chk, i + 1, kind, e->real_path);
+    }
+    printf("\n");
+}
+
+static void builtin_commit(void) {
+    if (!g_sandbox) {
+        fprintf(stderr, "commit: sandbox not active\n");
+        return;
+    }
+
+    struct passwd *pw = getpwuid(getuid());
+    if (!pw) {
+        fprintf(stderr, "commit: cannot determine current user\n");
+        return;
+    }
+
+    /* Collect all pending changes */
+    PendingList *pl = Sandbox_collect_pending(g_sandbox);
+    int n = PendingList_count(pl);
+
+    if (n == 0) {
+        PendingList_destroy(pl);
+        printf("Nothing to commit (sandbox is clean).\n");
+        return;
+    }
+
+    /* Selection state (default: all selected) */
+    int *sel = calloc((size_t)n, sizeof(int));
+    if (!sel) {
+        PendingList_destroy(pl);
+        return;
+    }
+    for (int i = 0; i < n; i++)
+        sel[i] = 1;
+
+    printf("Changes staged in sandbox (%d file%s):\n", n, n == 1 ? "" : "s");
+    print_pending_table(pl, sel);
+
+    if (n > 1) {
+        /* Interactive selection loop */
+        printf("Select files to commit.\n");
+        printf("  number(s)/range (e.g. 1 3, 2-4), * = all, n = none\n");
+        printf("  d/done = proceed   q/quit = cancel   <enter> = proceed\n\n");
+
+        /* Temporarily restore canonical mode so fgets works              */
+        struct termios saved_tc;
+        tcgetattr(STDIN_FILENO, &saved_tc);
+        struct termios cooked = saved_tc;
+        cooked.c_lflag |= (ICANON | ECHO);
+        tcsetattr(STDIN_FILENO, TCSANOW, &cooked);
+
+        char line[256];
+        int done = 0;
+        while (!done) {
+            int nsel = 0;
+            for (int i = 0; i < n; i++)
+                nsel += sel[i];
+            printf("  [%d/%d selected] > ", nsel, n);
+            fflush(stdout);
+
+            if (!fgets(line, sizeof(line), stdin)) break;
+            line[strcspn(line, "\n")] = '\0';
+            char *p = line;
+            while (*p == ' ' || *p == '\t')
+                p++;
+
+            if (*p == '\0') {
+                if (nsel > 0) {
+                    done = 1;
+                    break;
+                }
+                /* Nothing selected → select all */
+                for (int i = 0; i < n; i++)
+                    sel[i] = 1;
+                print_pending_table(pl, sel);
+                continue;
+            }
+            if (strcmp(p, "q") == 0 || strcmp(p, "quit") == 0) {
+                printf("Commit cancelled.\n");
+                tcsetattr(STDIN_FILENO, TCSANOW, &saved_tc);
+                free(sel);
+                PendingList_destroy(pl);
+                return;
+            }
+            if (strcmp(p, "d") == 0 || strcmp(p, "done") == 0) {
+                done = 1;
+                break;
+            }
+            if (strcmp(p, "*") == 0 || strcmp(p, "a") == 0) {
+                for (int i = 0; i < n; i++)
+                    sel[i] = 1;
+                print_pending_table(pl, sel);
+                continue;
+            }
+            if (strcmp(p, "n") == 0) {
+                for (int i = 0; i < n; i++)
+                    sel[i] = 0;
+                print_pending_table(pl, sel);
+                continue;
+            }
+
+            int any = 0;
+            char *sp = NULL;
+            char *tok = strtok_r(p, " \t,", &sp);
+            while (tok) {
+                if (!parse_selection_token(tok, sel, n))
+                    printf("  ! invalid: '%s' (use 1-%d or ranges)\n", tok, n);
+                else
+                    any = 1;
+                tok = strtok_r(NULL, " \t,", &sp);
+            }
+            if (any) print_pending_table(pl, sel);
+        }
+
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved_tc);
+
+        int nsel = 0;
+        for (int i = 0; i < n; i++)
+            nsel += sel[i];
+        if (nsel == 0) {
+            printf("No files selected. Commit cancelled.\n");
+            free(sel);
+            PendingList_destroy(pl);
+            return;
+        }
+        printf("About to commit %d/%d file(s).\n", nsel, n);
+    }
+
+    /* Confirmation and authentication */
+    /* Restore canonical mode for the y/N prompt */
+    struct termios saved2;
+    tcgetattr(STDIN_FILENO, &saved2);
+    struct termios cooked2 = saved2;
+    cooked2.c_lflag |= (ICANON | ECHO);
+    tcsetattr(STDIN_FILENO, TCSANOW, &cooked2);
+
+    printf("Proceed? (y/N): ");
+    fflush(stdout);
+    char confirm[16];
+    int ok = (fgets(confirm, sizeof(confirm), stdin) != NULL);
+    tcsetattr(STDIN_FILENO, TCSANOW, &saved2);
+
+    if (!ok || (confirm[strcspn(confirm, "\n")] = '\0',
+                strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
+        printf("Commit cancelled.\n");
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    char *pwd = getpass("Enter your password: ");
+    if (!pwd || *pwd == '\0') {
+        fprintf(stderr, "commit: no password provided\n");
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    /* Build index array from selection */
+    int *indices = malloc((size_t)n * sizeof(int));
+    int nidx = 0;
+    if (indices) {
+        for (int i = 0; i < n; i++)
+            if (sel[i]) indices[nidx++] = i;
+    }
+
+    int fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, pwd, pl, indices, nidx);
+    memset(pwd, 0, strlen(pwd));
+    free(indices);
+    free(sel);
+    PendingList_destroy(pl);
+
+    if (fs_result < 0)
+        fprintf(stderr, "commit: authentication failed\n");
+    else if (fs_result == 0)
+        printf("Nothing was committed.\n");
+    else
+        printf("Committed %d file(s) to the real filesystem.\n", fs_result);
+}
+
+/* Built-in: rollback — discard all pending sandbox changes */
+static void builtin_rollback(void) {
+    if (!g_txlog) {
+        fprintf(stderr, "rollback: transaction log not active\n");
+        return;
+    }
+    TransactionLog_rollback(g_txlog);
+}
+
+/* Built-in: savepoint — create a rollback marker */
+static void builtin_savepoint(void) {
+    if (!g_txlog) {
+        fprintf(stderr, "savepoint: transaction log not active\n");
+        return;
+    }
+    int sp = TransactionLog_savepoint(g_txlog);
+    printf("Savepoint %d created.  Use 'rollback %d' to return to this point.\n", sp, sp);
+}
+
+/* Execute pipeline of commands connected by pipes */
+static void execute_pipeline(Command *first) {
+    /* Count commands in the pipeline */
+    int n = 0;
+    for (Command *c = first; c && c->argc > 0; c = c->next)
+        n++;
+    if (n == 0) return;
+
+    /* Allocate storage for pipe file-descriptor pairs:
+     *   pipes[i][0] = read end of pipe between cmd i and cmd i+1
+     *   pipes[i][1] = write end
+     * We need (n-1) pipes for n commands. */
+    int (*pipes)[2] = NULL;
+    if (n > 1) {
+        pipes = malloc(sizeof(int[2]) * (size_t)(n - 1));
+        if (!pipes) {
+            perror("malloc");
+            return;
+        }
+        for (int i = 0; i < n - 1; i++) {
+            if (pipe(pipes[i]) != 0) {
+                perror("pipe");
+                /* Close any pipes already opened */
+                for (int j = 0; j < i; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
+                free(pipes);
+                return;
+            }
+        }
+    }
+
+    pid_t *pids = malloc(sizeof(pid_t) * (size_t)n);
+    if (!pids) {
+        perror("malloc");
+        free(pipes);
+        return;
+    }
+
+    Command *cmd = first;
+    for (int idx = 0; idx < n && cmd && cmd->argc > 0; idx++, cmd = cmd->next) {
+        pids[idx] = fork();
+        if (pids[idx] < 0) {
+            perror("fork");
+            pids[idx] = -1;
+            continue;
+        }
+
+        if (pids[idx] == 0) {
+            /* Child process */
+
+            /* Container namespace isolation */
+            /* Place every child in its own set of Linux namespaces:       *
+             *   user  — unprivileged UID/GID remapping                    *
+             *   mnt   — sandbox filesystem bind-mounted over CWD          *
+             *   uts   — hostname set to "sandbox"                         *
+             *   net   — inherited from parent (real network stack)        *
+             *                                                              *
+             * Container_enter() must be called BEFORE any chdir() that    *
+             * targets the mirror directory, because bind_mount_sandbox()  *
+             * reads getcwd() to find the real CWD to mount over.  After   *
+             * Container_enter() the child's view of the CWD is already    *
+             * redirected to the mirror via the bind mount — no explicit   *
+             * chdir into the mirror is needed.                            */
+            if (g_container) {
+                Container_enter(g_container);
+            } else if (g_sandbox) {
+                char cwd[4096];
+                if (getcwd(cwd, sizeof(cwd)) != NULL) {
+                    char mirror_cwd[8192];
+                    snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", Sandbox_get_root(g_sandbox), cwd);
+                    chdir(mirror_cwd);
+                }
+            }
+
+            /* Connect pipe: stdin from previous pipe's read end */
+            if (pipes && idx > 0) {
+                dup2(pipes[idx - 1][0], STDIN_FILENO);
+            }
+
+            /* Connect pipe: stdout to next pipe's write end */
+            if (pipes && idx < n - 1) {
+                dup2(pipes[idx][1], STDOUT_FILENO);
+            }
+
+            /* Close all pipe ends in the child — we've dup'd what we need */
+            if (pipes) {
+                for (int j = 0; j < n - 1; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
+            }
+
+            /* Set up explicit I/O redirections */
+            /* Note: explicit redirections override pipe connections.     */
+            if (cmd->redir_in) {
+                int fd = open(cmd->redir_in, O_RDONLY);
+                if (fd == -1) {
+                    perror(cmd->redir_in);
+                    exit(EXIT_FAILURE);
+                }
+                dup2(fd, STDIN_FILENO);
+                close(fd);
+            }
+            if (cmd->redir_append) {
+                int fd = open(cmd->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
+                if (fd == -1) {
+                    perror(cmd->redir_append);
+                    exit(EXIT_FAILURE);
+                }
+                dup2(fd, STDOUT_FILENO);
+                close(fd);
+            } else if (cmd->redir_out) {
+                int fd = open(cmd->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd == -1) {
+                    perror(cmd->redir_out);
+                    exit(EXIT_FAILURE);
+                }
+                dup2(fd, STDOUT_FILENO);
+                close(fd);
+            }
+
+            execvp(cmd->args[0], (char *const *)cmd->args);
+            perror("execvp");
+            exit(EXIT_FAILURE);
+        }
+        /* Parent */
+    }
+
+    /* Parent: close all pipe ends so children can detect EOF */
+    if (pipes) {
+        for (int i = 0; i < n - 1; i++) {
+            close(pipes[i][0]);
+            close(pipes[i][1]);
+        }
+        free(pipes);
+    }
+
+    /* Wait for all children in the pipeline */
+    for (int i = 0; i < n; i++) {
+        if (pids[i] > 0) waitpid(pids[i], NULL, 0);
+    }
+    free(pids);
+}
+
+int main(int argc, char **argv) {
+    CliArgs args = cli_args_parse(argc, argv);
+    if (args.show_help) {
+        cli_args_print_usage(argv[0]);
+        return 0;
+    }
+
+    /* Apply --workspace if given */
+    if (args.workspace_path) {
+        if (chdir(args.workspace_path) != 0) {
+            fprintf(stderr, "sandboxshell: --workspace %s: %s\n", args.workspace_path, strerror(errno));
+            return EXIT_FAILURE;
+        }
+    }
+
+    /* Sandbox */
+    g_sandbox = Sandbox_create();
+    if (!g_sandbox) {
+        fprintf(stderr, "sandboxshell: failed to create sandbox\n");
+        return EXIT_FAILURE;
+    }
+
+    for (int i = 0; i < args.allowed_write_count; i++) {
+        SandboxError serr = Sandbox_allow_write(g_sandbox, args.allowed_write_paths[i]);
+        if (serr != SANDBOX_SUCCESS) {
+            fprintf(stderr, "sandboxshell: --allow-write %s: %s\n", args.allowed_write_paths[i], Sandbox_strerror(serr));
+        }
+    }
+
+    /* Create sandbox mirror for the starting CWD and populate it with
+     * the real directory contents (shallow copy-on-cd).                   */
+    populate_sandbox_mirror();
+
+    /* Container namespace isolation */
+    /* Probes which Linux namespaces the kernel permits and prepares a     *
+     * Container struct.  Container_enter() is called inside each child   *
+     * fork() to apply the isolation.  Never returns NULL.                */
+    g_container = Container_create(Sandbox_get_root(g_sandbox));
+
+    /* Transaction log */
+    g_txlog = TransactionLog_create(1024);
+    if (!g_txlog) {
+        fprintf(stderr, "sandboxshell: failed to create transaction log\n");
+        Sandbox_destroy(g_sandbox);
+        return EXIT_FAILURE;
+    }
+    if (args.auto_commit) {
+        TransactionLog_set_auto_commit(g_txlog, 1);
+        printf("sandboxshell: auto-commit enabled\n");
+    }
+
+    /* Autocomplete */
+    g_autocomplete = Autocomplete_create();
+    if (g_autocomplete) {
+        Autocomplete_add(g_autocomplete, "cd");
+        Autocomplete_add(g_autocomplete, "pwd");
+        Autocomplete_add(g_autocomplete, "commit");
+        Autocomplete_add(g_autocomplete, "rollback");
+        Autocomplete_add(g_autocomplete, "status");
+        Autocomplete_add(g_autocomplete, "list changes");
+        Autocomplete_add(g_autocomplete, "savepoint");
+        Autocomplete_add(g_autocomplete, "exit");
+        /* Seed trie from system shell histories (bash/zsh/fish) */
+        history_load_system(g_autocomplete);
+    }
+
+    /* Persistent history */
+    history_load();
+
+    /* Signal handling */
+    signal(SIGINT, handle_sigint);
+
+    /* REPL */
+    while (1) {
+        char *input = readline_with_completion(get_prompt());
+        if (!input) break; /* EOF / Ctrl+D */
+
+        /* Strip trailing whitespace */
+        size_t ilen = strlen(input);
+        while (ilen > 0 && isspace((unsigned char)input[ilen - 1]))
+            input[--ilen] = '\0';
+        if (ilen == 0) continue;
+
+        /* Push to history (before we clobber the static buffer) */
+        history_push(input);
+        /* Also seed the first token into the autocomplete trie so commands
+         * typed in this session are immediately available as suggestions.  */
+        if (g_autocomplete) {
+            char first_tok[256];
+            if (sscanf(input, "%255s", first_tok) == 1)
+                Autocomplete_add(g_autocomplete, first_tok);
+        }
+
+        /* sudo interception */
+        /* Inside the sandbox's user namespace, the child process is already *
+         * mapped to UID 0 (namespace root) via uid_map.  The setuid bit on   *
+         * /usr/bin/sudo is ignored by the kernel in user namespaces, so sudo  *
+         * always fails.  We intercept it here in the parent and strip the    *
+         * prefix so the real command runs directly with the namespace-root    *
+         * privileges it already has.                                         */
+        if (strncmp(input, "sudo", 4) == 0 &&
+            (input[4] == ' ' || input[4] == '\0')) {
+            const char *rest = input + 4;
+            while (*rest == ' ')
+                rest++;
+
+            /* Strip well-known flags */
+            while (*rest == '-') {
+                if (rest[1] == 'E' || rest[1] == 'n' || rest[1] == 'H') {
+                    /* Single-char flag, no argument */
+                    rest += 2;
+                    while (*rest == ' ')
+                        rest++;
+                } else if (rest[1] == 'u' || rest[1] == 'g') {
+                    /* -u <user> or -g <group>: skip flag + next token */
+                    rest += 2;
+                    while (*rest == ' ')
+                        rest++;
+                    while (*rest && *rest != ' ')
+                        rest++;
+                    while (*rest == ' ')
+                        rest++;
+                } else if ((rest[1] == 'i' || rest[1] == 's') &&
+                           (!rest[2] || rest[2] == ' ')) {
+                    /* -i / -s: launch the user's login shell */
+                    const char *sh = getenv("SHELL");
+                    if (!sh) sh = "/bin/sh";
+                    strncpy(input, sh, ilen);
+                    input[ilen] = '\0';
+                    rest = input + strlen(input);
+                    break;
+                } else {
+                    /* Unknown flag — stop consuming flags */
+                    break;
+                }
+            }
+
+            /* Shift remaining command to the start of the buffer */
+            if (rest > input) {
+                memmove(input, rest, strlen(rest) + 1);
+                ilen = strlen(input);
+                if (ilen == 0) continue;
+            }
+        }
+
+        /* Built-ins checked before tokenisation */
 
         if (strcmp(input, "exit") == 0) {
-            printf("Bye!");
-            exit(1);
+            printf("Bye!\n");
+            break;
+        }
+
+        if (strcmp(input, "pwd") == 0) {
+            /* pwd shows the user's virtual CWD.  When inside a sandbox-only
+             * directory the process CWD is under sandbox_root — strip that
+             * prefix so the user sees the logical/virtual path.           */
+            char cwd[4096];
+            if (getcwd(cwd, sizeof(cwd)) == NULL) {
+                perror("pwd");
+            } else {
+                const char *display = cwd;
+                if (g_in_sandbox_dir && g_sandbox) {
+                    const char *root = Sandbox_get_root(g_sandbox);
+                    size_t rlen = strlen(root);
+                    if (strncmp(cwd, root, rlen) == 0)
+                        display = cwd + rlen; /* virtual path */
+                }
+                printf("%s\n", *display ? display : "/");
+            }
+            continue;
+        }
+
+        if (strcmp(input, "commit") == 0) {
+            builtin_commit();
+            continue;
+        }
+
+        if (strcmp(input, "rollback") == 0) {
+            builtin_rollback();
+            continue;
+        }
+
+        if (strcmp(input, "savepoint") == 0) {
+            builtin_savepoint();
+            continue;
+        }
+
+        /* status / list changes — show staged sandbox modifications */
+        if (strcmp(input, "status") == 0 ||
+            strcmp(input, "show") == 0 ||
+            strcmp(input, "list changes") == 0 ||
+            strcmp(input, "list-changes") == 0) {
+            if (!g_sandbox) {
+                fprintf(stderr, "status: sandbox not active\n");
+            } else {
+                PendingList *pl = Sandbox_collect_pending(g_sandbox);
+                int n = PendingList_count(pl);
+                if (n == 0) {
+                    printf("Nothing staged (sandbox is clean).\n");
+                } else {
+                    printf("Pending sandbox changes (%d file%s):\n", n, n == 1 ? "" : "s");
+                    int *all = malloc((size_t)n * sizeof(int));
+                    if (all) {
+                        for (int i = 0; i < n; i++)
+                            all[i] = 1;
+                        print_pending_table(pl, all);
+                        free(all);
+                    }
+                }
+                PendingList_destroy(pl);
+            }
+            continue;
         }
 
         Tokenizer tokenizer = Tokenizer_new(input);
         Command *commands = parse_commands(&tokenizer);
 
-        // Execute all commands in the linked list
+        /* Walk the semicolon-separated command groups.
+         * Each group is a potentially pipe-connected chain of Commands.  */
         Command *cmd = commands;
         while (cmd != NULL && cmd->argc > 0) {
-            // Handle built-in commands
+
             if (strcmp(cmd->args[0], "cd") == 0) {
+                /* cd is a built-in that updates the parent process CWD.
+                 * After a successful cd, we also create/update the sandbox
+                 * mirror so child processes can run there. */
+                const char *target;
                 if (cmd->argc < 2) {
-                    fprintf(stderr, "cd: missing argument\n");
-                } else if (chdir(cmd->args[1]) != 0) {
-                    perror("cd");
-                }
-            } else {
-                switch (pid = fork()) {
-                case 0: {
-                    execvp(cmd->args[0], (char *const *)cmd->args);
-                    perror("execvp");
-                    exit(EXIT_FAILURE);
+                    /* cd with no argument: go to $HOME */
+                    target = getenv("HOME");
+                    if (!target) {
+                        fprintf(stderr, "cd: HOME not set\n");
+                        /* advance past any pipe chain */
+                        while (cmd->next && cmd->next->argc > 0)
+                            cmd = cmd->next;
+                        cmd = cmd->next;
+                        continue;
+                    }
+                } else {
+                    target = cmd->args[1];
                 }
 
-                default:
-                    waitpid(pid, NULL, 0);
+                if (chdir(target) != 0) {
+                    /* Primary chdir failed.  If sandbox is active and the
+                     * target exists inside the sandbox mirror, cd there. */
+                    int fallback = 0;
+                    if (g_sandbox && errno == ENOENT) {
+                        char cwd_buf[4096];
+                        char mirror_target[8192];
+                        if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL) {
+                            if (target[0] == '/') {
+                                /* Absolute target → sandbox_root + target */
+                                snprintf(mirror_target, sizeof(mirror_target), "%s%s", Sandbox_get_root(g_sandbox), target);
+                            } else if (g_in_sandbox_dir) {
+                                /* Already inside the mirror: CWD is the mirror path */
+                                snprintf(mirror_target, sizeof(mirror_target), "%s/%s", cwd_buf, target);
+                            } else {
+                                /* Real FS CWD → sandbox_root + real_cwd + "/" + target */
+                                snprintf(mirror_target, sizeof(mirror_target), "%s%s/%s", Sandbox_get_root(g_sandbox), cwd_buf, target);
+                            }
+                            struct stat mst;
+                            if (stat(mirror_target, &mst) == 0 &&
+                                S_ISDIR(mst.st_mode) &&
+                                chdir(mirror_target) == 0) {
+                                g_in_sandbox_dir = 1;
+                                populate_sandbox_mirror();
+                                fallback = 1;
+                            }
+                        }
+                    }
+                    if (!fallback)
+                        perror("cd");
+                } else {
+                    /* Successful chdir to real FS path.  Check if we left
+                     * the sandbox mirror and are back on the real FS.      */
+                    if (g_in_sandbox_dir) {
+                        /* Verify we're NOT still under sandbox_root */
+                        char new_cwd[4096];
+                        if (getcwd(new_cwd, sizeof(new_cwd)) != NULL && g_sandbox) {
+                            const char *root = Sandbox_get_root(g_sandbox);
+                            if (strncmp(new_cwd, root, strlen(root)) != 0)
+                                g_in_sandbox_dir = 0; /* back on real FS */
+                        }
+                    }
+                    /* Populate sandbox mirror for the new directory */
+                    populate_sandbox_mirror();
                 }
+                /* cd swallows the entire pipe chain if any (cd | foo is nonsense) */
+                while (cmd->next && cmd->next->argc > 0)
+                    cmd = cmd->next;
+            } else {
+                /* Collect the pipeline starting at this node, stopping
+                 * at a node with argc == 0 (semicolon-introduced) or NULL. */
+                Command *pipe_head = cmd;
+
+                /* Find the last node in this pipeline */
+                Command *pipe_end = pipe_head;
+                while (pipe_end->next && pipe_end->next->argc > 0)
+                    pipe_end = pipe_end->next;
+
+                /* Temporarily break the chain so execute_pipeline only
+                 * sees this pipeline, not future semicolon groups. */
+                Command *after = pipe_end->next;
+                pipe_end->next = NULL;
+
+                execute_pipeline(pipe_head);
+
+                /* Restore chain */
+                pipe_end->next = after;
+
+                /* Advance cmd to the first node of the next semicolon group */
+                cmd = pipe_end;
             }
+
             cmd = cmd->next;
         }
+
+        free_commands(commands);
     }
+
+    /* Cleanup */
+    history_save();
+    history_free();
+    if (g_autocomplete) Autocomplete_destroy(g_autocomplete);
+    if (g_txlog) TransactionLog_destroy(g_txlog);
+    if (g_container) Container_destroy(g_container);
+    if (g_sandbox) Sandbox_destroy(g_sandbox);
 
     return 0;
 }
