@@ -32,7 +32,7 @@ graph TD
 
     subgraph Core Shell & Execution Engine
         Parser --> Executor[Command Executor]
-        Executor -->|Built-in Commands| Builtins[Built-ins: cd, exit, commit, rollback, changes, savepoint]
+        Executor -->|Built-ins| Builtins[Built-ins: cd, exit, commit, rollback, status, savepoint]
         Executor -->|External Commands| ProcessManager[Process Manager / Fork-Exec]
     end
 
@@ -152,7 +152,7 @@ When a directory is mirrored into the sandbox, simple timestamp (`mtime`) checks
 `sandboxshell` manages state transitions using database-style transaction semantics:
 
 ```
-[Start Session] ──> [Pending Mutations in Sandbox] ──> [list changes / status]
+[Start Session] ──> [Pending Mutations in Sandbox] ──> [status]
                            │                                  │
                            │ (rollback)                       │ (commit)
                            v                                  v
@@ -166,9 +166,13 @@ When a directory is mirrored into the sandbox, simple timestamp (`mtime`) checks
                                                  [Apply Changes to Real FS]
 ```
 
-1. **Transaction Journal (`TransactionLog`)**:
-   - In-memory structured journal recording every logical change, operation, and checkpoint.
-   - Supports `savepoint <name>` and `rollback` to safely revert intermediate operations.
+1. **Transaction Journal (`TransactionLog`) & Snapshot Engine**:
+   - In-memory structured journal recording logical changes, operations, and checkpoints.
+   - **Filesystem Snapshots (`.snapshots/`)**: Captures atomic filesystem states (`upper/`, `mnt/`, `.sandbox_meta/`) at session start (`clean`), explicitly via `savepoint <name>`, and rolling history checkpoints (`hist_<seq>`) before modifying commands.
+   - **Targeted Rollback**:
+     - `rollback`: Reverts the entire sandbox to the initial clean baseline.
+     - `rollback <savepoint>`: Reverts filesystem changes to a designated named savepoint.
+     - `rollback history~N` or `rollback ~N`: Rewinds filesystem state back `N` commands ago.
 2. **Interactive Selection**:
    - Users can commit all changes at once or review and selectively apply changes (`commit -i`).
 3. **Multi-Stage Authentication Gate**:

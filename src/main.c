@@ -1,5 +1,7 @@
+#define _GNU_SOURCE
 #include "tokenizer.h"
 #include "parser.h"
+
 #include "cli_args.h"
 #include "sandbox.h"
 #include "container.h"
@@ -10,23 +12,47 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
 
 /* Shell globals */
 static Sandbox *g_sandbox = NULL;
 static TransactionLog *g_txlog = NULL;
 static Autocomplete *g_autocomplete = NULL;
 static Container *g_container = NULL;
+
+static char g_auto_commit_password[256] = {0};
+static int g_auto_commit_enabled = 0;
+
+static void populate_sandbox_mirror(void);
+
+static void auto_commit_run(void) {
+
+    if (!g_auto_commit_enabled || !g_sandbox || g_auto_commit_password[0] == '\0')
+        return;
+
+    struct passwd *pw = getpwuid(getuid());
+    if (!pw) return;
+
+    populate_sandbox_mirror();
+    int committed = Sandbox_commit(g_sandbox, pw->pw_name, g_auto_commit_password);
+    if (committed > 0) {
+        printf("[auto-commit] Committed %d file(s) to real filesystem.\n", committed);
+        populate_sandbox_mirror();
+    }
+}
 
 /* When the parent shell has cd'd into a directory that only exists in the
  * sandbox mirror (e.g. after `git clone myrepo`), the actual process CWD
@@ -342,10 +368,50 @@ static void populate_sandbox_mirror(void) {
             }
 
         } else if (S_ISREG(st.st_mode)) {
-            /* Regular file: copy content (no-clobber) and preserve mtime */
             struct stat dst_st;
-            if (lstat(dst, &dst_st) == 0) continue; /* already in sandbox */
+            if (lstat(dst, &dst_st) == 0) {
+                /* File already in sandbox mirror: check if it was modified in sandbox */
+                if (Sandbox_has_sidecar(g_sandbox, src)) {
+                    uint32_t mirror_crc = Sandbox_read_sidecar_crc(g_sandbox, src);
+                    uint32_t sb_crc = Sandbox_calc_crc(dst);
+                    if (sb_crc == mirror_crc) {
+                        /* Sandbox copy is unmodified. Check if real file changed externally. */
+                        uint32_t real_crc = Sandbox_calc_crc(src);
+                        if (real_crc != mirror_crc) {
+                            /* Real file updated (committed by another session) — update mirror */
+                            FILE *fsrc = fopen(src, "rb");
+                            if (fsrc) {
+                                FILE *fdst = fopen(dst, "wb");
+                                if (fdst) {
+                                    char buf[65536];
+                                    size_t n;
+                                    int ok = 1;
+                                    while ((n = fread(buf, 1, sizeof(buf), fsrc)) > 0)
+                                        if (fwrite(buf, 1, n, fdst) != n) {
+                                            ok = 0;
+                                            break;
+                                        }
+                                    fclose(fdst);
+                                    if (ok) {
+                                        chmod(dst, st.st_mode & 0777);
+                                        struct timespec ts[2] = {
+                                            {st.st_atim.tv_sec, st.st_atim.tv_nsec},
+                                            {st.st_mtim.tv_sec, st.st_mtim.tv_nsec}
+                                        };
+                                        utimensat(AT_FDCWD, dst, ts, 0);
+                                        Sandbox_write_mirror_hash(g_sandbox, src);
+                                    }
+                                }
+                                fclose(fsrc);
+                            }
+                        }
+                    }
+                }
+                /* If sandbox copy was modified by user or has no sidecar, leave it untouched */
+                continue;
+            }
 
+            /* New file on real FS: copy content and record baseline hash */
             FILE *fsrc = fopen(src, "rb");
             if (!fsrc) continue;
             FILE *fdst = fopen(dst, "wb");
@@ -383,6 +449,32 @@ static void populate_sandbox_mirror(void) {
         }
     }
     closedir(dp);
+
+    /* Remove files from mirror that were deleted on the real filesystem (if untouched) */
+    DIR *mdp = opendir(mirror);
+    if (mdp) {
+        struct dirent *ment;
+        while ((ment = readdir(mdp)) != NULL) {
+            if (strcmp(ment->d_name, ".") == 0 || strcmp(ment->d_name, "..") == 0) continue;
+            char src_path[8448], dst_path[8448];
+            snprintf(src_path, sizeof(src_path), "%s/%s", real_cwd, ment->d_name);
+            snprintf(dst_path, sizeof(dst_path), "%s/%s", mirror, ment->d_name);
+            struct stat src_st, dst_st;
+            if (lstat(src_path, &src_st) != 0 && errno == ENOENT) {
+                if (lstat(dst_path, &dst_st) == 0 && S_ISREG(dst_st.st_mode)) {
+                    if (Sandbox_has_sidecar(g_sandbox, src_path)) {
+                        uint32_t mirror_crc = Sandbox_read_sidecar_crc(g_sandbox, src_path);
+                        uint32_t sb_crc = Sandbox_calc_crc(dst_path);
+                        if (sb_crc == mirror_crc) {
+                            unlink(dst_path);
+                            Sandbox_remove_sidecar(g_sandbox, src_path);
+                        }
+                    }
+                }
+            }
+        }
+        closedir(mdp);
+    }
 }
 
 /* Format shell prompt string using current working directory */
@@ -447,17 +539,79 @@ static inline void rl_cursor_back(int n) {
     write(STDOUT_FILENO, seq, (size_t)snprintf(seq, sizeof(seq), "\x1b[%dD", n));
 }
 
-/* Repaint buf[cur..len-1], blank one extra cell (post-delete), move back. */
+/* UTF-8 helpers */
+static inline int utf8_charlen(unsigned char c) {
+    if ((c & 0x80) == 0) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+static inline int utf8_prev_char(const char *buf, int cur) {
+    if (cur <= 0) return 0;
+    cur--;
+    while (cur > 0 && ((unsigned char)buf[cur] & 0xC0) == 0x80) {
+        cur--;
+    }
+    return cur;
+}
+
+static inline int utf8_next_char(const char *buf, int len, int cur) {
+    if (cur >= len) return len;
+    int clen = utf8_charlen((unsigned char)buf[cur]);
+    if (cur + clen > len) return len;
+    return cur + clen;
+}
+
+static int utf8_char_width(const char *s, int len, int *out_bytes) {
+    if (len <= 0) {
+        if (out_bytes) *out_bytes = 0;
+        return 0;
+    }
+    wchar_t wc;
+    mbstate_t mbs;
+    memset(&mbs, 0, sizeof(mbs));
+    size_t n = mbrtowc(&wc, s, (size_t)len, &mbs);
+    if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
+        if (out_bytes) *out_bytes = 1;
+        return 1;
+    }
+    if (out_bytes) *out_bytes = (int)n;
+    int w = wcwidth(wc);
+    if (w < 0) return 0;
+    return w;
+}
+
+static int utf8_str_width(const char *s, int byte_len) {
+    if (!s || byte_len <= 0) return 0;
+    int width = 0;
+    int i = 0;
+    while (i < byte_len && s[i] != '\0') {
+        int bytes = 1;
+        int w = utf8_char_width(s + i, byte_len - i, &bytes);
+        width += w;
+        if (bytes <= 0) bytes = 1;
+        i += bytes;
+    }
+    return width;
+}
+
+/* Repaint buf[cur..len-1], blank extra cells (post-delete), move back. */
 static void rl_repaint_tail(const char *buf, int len, int cur) {
     if (len > cur) write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
-    write(STDOUT_FILENO, " ", 1);
-    rl_cursor_back(len - cur + 1);
+    write(STDOUT_FILENO, "  ", 2);
+    int cols = utf8_str_width(buf + cur, len - cur) + 2;
+    rl_cursor_back(cols);
 }
 
 /* Redraw entire prompt + buffer in place; leave cursor at `cur`. */
 static void rl_repaint_full(const char *prompt, const char *buf, int len, int cur) {
     printf("\r%s%.*s\x1b[K", prompt, len, buf); /* \x1b[K = erase to EOL */
-    if (len > cur) rl_cursor_back(len - cur);
+    if (len > cur) {
+        int cols = utf8_str_width(buf + cur, len - cur);
+        rl_cursor_back(cols);
+    }
     fflush(stdout);
 }
 
@@ -813,43 +967,55 @@ static char *readline_with_completion(const char *prompt) {
             }
             case KEY_LEFT:
                 if (cur > 0) {
-                    cur--;
-                    rl_cursor_back(1);
+                    int prev = utf8_prev_char(buf, cur);
+                    int cols = utf8_str_width(buf + prev, cur - prev);
+                    cur = prev;
+                    rl_cursor_back(cols);
                 }
                 break;
             case KEY_RIGHT:
                 if (cur < len) {
-                    cur++;
-                    rl_cursor_fwd(1);
+                    int next = utf8_next_char(buf, len, cur);
+                    int cols = utf8_str_width(buf + cur, next - cur);
+                    cur = next;
+                    rl_cursor_fwd(cols);
                 }
                 break;
             case KEY_CTRL_LEFT:
             case KEY_ALT_LEFT: {
                 int nc = rl_word_back(buf, cur);
-                rl_cursor_back(cur - nc);
+                int cols = utf8_str_width(buf + nc, cur - nc);
+                rl_cursor_back(cols);
                 cur = nc;
                 break;
             }
             case KEY_CTRL_RIGHT:
             case KEY_ALT_RIGHT: {
                 int nc = rl_word_fwd(buf, len, cur);
-                rl_cursor_fwd(nc - cur);
+                int cols = utf8_str_width(buf + cur, nc - cur);
+                rl_cursor_fwd(cols);
                 cur = nc;
                 break;
             }
-            case KEY_HOME:
-                rl_cursor_back(cur);
+            case KEY_HOME: {
+                int cols = utf8_str_width(buf, cur);
+                rl_cursor_back(cols);
                 cur = 0;
                 break;
-            case KEY_END:
-                rl_cursor_fwd(len - cur);
+            }
+            case KEY_END: {
+                int cols = utf8_str_width(buf + cur, len - cur);
+                rl_cursor_fwd(cols);
                 cur = len;
                 break;
+            }
             case KEY_DEL: /* Delete — forward delete */
                 if (cur < len) {
+                    int next = utf8_next_char(buf, len, cur);
+                    int clen = next - cur;
                     SNAP_IF_NEW(EDIT_DELETE);
-                    memmove(buf + cur, buf + cur + 1, (size_t)(len - cur));
-                    len--;
+                    memmove(buf + cur, buf + next, (size_t)(len - next));
+                    len -= clen;
                     buf[len] = '\0';
                     rl_repaint_tail(buf, len, cur);
                 }
@@ -872,12 +1038,13 @@ static char *readline_with_completion(const char *prompt) {
             case KEY_ALT_BACKSPACE: { /* kill word backward */
                 int nc = rl_word_back(buf, cur);
                 if (nc < cur) {
+                    int cols = utf8_str_width(buf + nc, cur - nc);
                     SNAP();
                     rl_kill_save(buf + nc, cur - nc);
                     memmove(buf + nc, buf + cur, (size_t)(len - cur));
                     len -= (cur - nc);
                     buf[len] = '\0';
-                    rl_cursor_back(cur - nc);
+                    rl_cursor_back(cols);
                     cur = nc;
                     rl_repaint_tail(buf, len, cur);
                 }
@@ -901,9 +1068,11 @@ static char *readline_with_completion(const char *prompt) {
                 return NULL;
             }
             if (cur < len) {
+                int next = utf8_next_char(buf, len, cur);
+                int clen = next - cur;
                 SNAP_IF_NEW(EDIT_DELETE);
-                memmove(buf + cur, buf + cur + 1, (size_t)(len - cur));
-                len--;
+                memmove(buf + cur, buf + next, (size_t)(len - next));
+                len -= clen;
                 buf[len] = '\0';
                 rl_repaint_tail(buf, len, cur);
             }
@@ -929,12 +1098,15 @@ static char *readline_with_completion(const char *prompt) {
         /* Backspace / Ctrl+H */
         if (c == 127 || c == 8) {
             if (cur > 0) {
+                int prev = utf8_prev_char(buf, cur);
+                int clen = cur - prev;
+                int cols = utf8_str_width(buf + prev, clen);
                 SNAP_IF_NEW(EDIT_DELETE);
-                memmove(buf + cur - 1, buf + cur, (size_t)(len - cur));
-                cur--;
-                len--;
+                memmove(buf + prev, buf + cur, (size_t)(len - cur));
+                cur = prev;
+                len -= clen;
                 buf[len] = '\0';
-                rl_cursor_back(1);
+                rl_cursor_back(cols);
                 rl_repaint_tail(buf, len, cur);
             }
             tab_cnt = 0;
@@ -943,7 +1115,8 @@ static char *readline_with_completion(const char *prompt) {
 
         /* Ctrl+A — BOL */
         if (c == 1) {
-            rl_cursor_back(cur);
+            int cols = utf8_str_width(buf, cur);
+            rl_cursor_back(cols);
             cur = 0;
             tab_cnt = 0;
             continue;
@@ -951,15 +1124,18 @@ static char *readline_with_completion(const char *prompt) {
         /* Ctrl+B — char back */
         if (c == 2) {
             if (cur > 0) {
-                cur--;
-                rl_cursor_back(1);
+                int prev = utf8_prev_char(buf, cur);
+                int cols = utf8_str_width(buf + prev, cur - prev);
+                cur = prev;
+                rl_cursor_back(cols);
             }
             tab_cnt = 0;
             continue;
         }
         /* Ctrl+E — EOL */
         if (c == 5) {
-            rl_cursor_fwd(len - cur);
+            int cols = utf8_str_width(buf + cur, len - cur);
+            rl_cursor_fwd(cols);
             cur = len;
             tab_cnt = 0;
             continue;
@@ -967,8 +1143,10 @@ static char *readline_with_completion(const char *prompt) {
         /* Ctrl+F — char forward */
         if (c == 6) {
             if (cur < len) {
-                cur++;
-                rl_cursor_fwd(1);
+                int next = utf8_next_char(buf, len, cur);
+                int cols = utf8_str_width(buf + cur, next - cur);
+                cur = next;
+                rl_cursor_fwd(cols);
             }
             tab_cnt = 0;
             continue;
@@ -991,7 +1169,10 @@ static char *readline_with_completion(const char *prompt) {
         if (c == 12) {
             write(STDOUT_FILENO, "\x1b[H\x1b[2J", 7); /* cursor home + clear */
             printf("%s%.*s", prompt, len, buf);
-            if (len > cur) rl_cursor_back(len - cur);
+            if (len > cur) {
+                int cols = utf8_str_width(buf + cur, len - cur);
+                rl_cursor_back(cols);
+            }
             fflush(stdout);
             tab_cnt = 0;
             continue;
@@ -1031,12 +1212,13 @@ static char *readline_with_completion(const char *prompt) {
         /* Ctrl+U — kill to beginning of line */
         if (c == 21) {
             if (cur > 0) {
+                int cols = utf8_str_width(buf, cur);
                 SNAP();
                 rl_kill_save(buf, cur);
                 memmove(buf, buf + cur, (size_t)(len - cur));
                 len -= cur;
                 buf[len] = '\0';
-                rl_cursor_back(cur);
+                rl_cursor_back(cols);
                 cur = 0;
                 rl_repaint_tail(buf, len, cur);
             }
@@ -1048,12 +1230,13 @@ static char *readline_with_completion(const char *prompt) {
         if (c == 23) {
             int nc = rl_word_back(buf, cur);
             if (nc < cur) {
+                int cols = utf8_str_width(buf + nc, cur - nc);
                 SNAP();
                 rl_kill_save(buf + nc, cur - nc);
                 memmove(buf + nc, buf + cur, (size_t)(len - cur));
                 len -= (cur - nc);
                 buf[len] = '\0';
-                rl_cursor_back(cur - nc);
+                rl_cursor_back(cols);
                 cur = nc;
                 rl_repaint_tail(buf, len, cur);
             }
@@ -1071,7 +1254,8 @@ static char *readline_with_completion(const char *prompt) {
                 len += kl;
                 buf[len] = '\0';
                 write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
-                rl_cursor_back(len - cur - kl);
+                int back_cols = utf8_str_width(buf + cur + kl, len - cur - kl);
+                rl_cursor_back(back_cols);
                 cur += kl;
             }
             tab_cnt = 0;
@@ -1214,9 +1398,11 @@ static char *readline_with_completion(const char *prompt) {
                             len = new_len;
                             buf[len] = '\0';
                             int nc2 = ws + bl;
-                            rl_cursor_back(cur - ws);
+                            int back_cols1 = utf8_str_width(buf + ws, cur - ws);
+                            rl_cursor_back(back_cols1);
                             write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
-                            rl_cursor_back(len - nc2);
+                            int back_cols2 = utf8_str_width(buf + nc2, len - nc2);
+                            rl_cursor_back(back_cols2);
                             cur = nc2;
                         }
                         tab_cnt = (nmatch > 1) ? 1 : 0;
@@ -1234,7 +1420,7 @@ static char *readline_with_completion(const char *prompt) {
                     /* Find the longest match for column width */
                     int max_w = 0;
                     for (int i = 0; i < nmatch; i++) {
-                        int l = (int)strlen(matches[i]);
+                        int l = utf8_str_width(matches[i], (int)strlen(matches[i]));
                         if (l > max_w) max_w = l;
                     }
                     int col_w = max_w + 2;
@@ -1248,7 +1434,7 @@ static char *readline_with_completion(const char *prompt) {
                             printf("\n");
                     }
                     printf("%s%.*s", prompt, len, buf);
-                    if (len > cur) rl_cursor_back(len - cur);
+                    if (len > cur) rl_cursor_back(utf8_str_width(buf + cur, len - cur));
                     fflush(stdout);
                     tab_cnt = 0;
                 }
@@ -1366,9 +1552,11 @@ static char *readline_with_completion(const char *prompt) {
                         len = new_len;
                         buf[len] = '\0';
                         int new_cur = ws + bl;
-                        rl_cursor_back(cur - ws);
+                        int back_cols1 = utf8_str_width(buf + ws, cur - ws);
+                        rl_cursor_back(back_cols1);
                         write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
-                        rl_cursor_back(len - new_cur);
+                        int back_cols2 = utf8_str_width(buf + new_cur, len - new_cur);
+                        rl_cursor_back(back_cols2);
                         cur = new_cur;
                     }
                     tab_cnt = (ncands > 1) ? 1 : 0;
@@ -1382,7 +1570,7 @@ static char *readline_with_completion(const char *prompt) {
                         if (term_w <= 0) term_w = 80;
                         int max_w = 0;
                         for (int i = 0; i < ncands; i++) {
-                            int l = (int)strlen(cands[i]);
+                            int l = utf8_str_width(cands[i], (int)strlen(cands[i]));
                             if (l > max_w) max_w = l;
                         }
                         int col_w = max_w + 2;
@@ -1397,7 +1585,7 @@ static char *readline_with_completion(const char *prompt) {
                                 printf("\n");
                         }
                         printf("%s%.*s", prompt, len, buf);
-                        if (len > cur) rl_cursor_back(len - cur);
+                        if (len > cur) rl_cursor_back(utf8_str_width(buf + cur, len - cur));
                         fflush(stdout);
                         tab_cnt = 0;
                     }
@@ -1410,17 +1598,43 @@ static char *readline_with_completion(const char *prompt) {
             } /* end TIER 2/3 */
         } /* end Tab */
 
-        /* Printable character — insert */
-        if (isprint((unsigned char)c) && len < RL_BUF_SIZE - 1) {
+        /* Printable character or multibyte UTF-8 sequence — insert */
+        int char_len = 1;
+        char mb_char[8];
+        mb_char[0] = (char)c;
+        int is_valid_char = 0;
+
+        if ((unsigned char)c >= 0x80) {
+            char_len = utf8_charlen((unsigned char)c);
+            int ok = 1;
+            for (int i = 1; i < char_len; i++) {
+                unsigned char b;
+                if (rl_read_timed(&b, 50)) {
+                    mb_char[i] = (char)b;
+                } else {
+                    ok = 0;
+                    char_len = i;
+                    break;
+                }
+            }
+            mb_char[char_len] = '\0';
+            if (ok) is_valid_char = 1;
+        } else if (isprint((unsigned char)c)) {
+            mb_char[1] = '\0';
+            is_valid_char = 1;
+        }
+
+        if (is_valid_char && len + char_len < RL_BUF_SIZE - 1) {
             SNAP_INSERT(c);
             if (cur < len)
-                memmove(buf + cur + 1, buf + cur, (size_t)(len - cur));
-            buf[cur] = (char)c;
-            len++;
+                memmove(buf + cur + char_len, buf + cur, (size_t)(len - cur));
+            memcpy(buf + cur, mb_char, (size_t)char_len);
+            len += char_len;
             buf[len] = '\0';
             write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
-            rl_cursor_back(len - cur - 1);
-            cur++;
+            int back_cols = utf8_str_width(buf + cur + char_len, len - cur - char_len);
+            rl_cursor_back(back_cols);
+            cur += char_len;
             tab_cnt = 0;
             hist_idx = -1;
         }
@@ -1460,15 +1674,44 @@ static void print_pending_table(PendingList *pl, const int *sel) {
     for (int i = 0; i < n; i++) {
         const PendingEntry *e = PendingList_get(pl, i);
         const char *kind =
-            e->kind == SB_PENDING_NEW ? "\033[32mNEW   \033[0m" : e->kind == SB_PENDING_MODIFY ? "\033[33mMODIFY\033[0m"
-                                                                                               : "\033[31mDELETE\033[0m";
+            e->kind == SB_PENDING_NEW ? "\033[32mNEW     \033[0m" : e->kind == SB_PENDING_MODIFY ? "\033[33mMODIFY  \033[0m"
+                                                                : e->kind == SB_PENDING_DELETE   ? "\033[31mDELETE  \033[0m"
+                                                                                                 : "\033[35mCONFLICT\033[0m";
         const char *chk = sel[i] ? "\033[32m✓\033[0m" : " ";
         printf("  [%s] %-2d  %s  %s\n", chk, i + 1, kind, e->real_path);
     }
     printf("\n");
 }
 
-static void builtin_commit(void) {
+static char *read_preview(const char *path, size_t max_len) {
+    if (!path || !*path) return NULL;
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char *buf = malloc(max_len + 8);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = 0;
+    int c;
+    while (n < max_len && (c = fgetc(f)) != EOF) {
+        if (c == '\n' || c == '\r') {
+            buf[n++] = ' ';
+            break;
+        }
+        if ((unsigned char)c < 32 && c != '\t') c = '.';
+        buf[n++] = (char)c;
+    }
+
+    buf[n] = '\0';
+    if (fgetc(f) != EOF) {
+        strcat(buf, "...");
+    }
+    fclose(f);
+    return buf;
+}
+
+static void builtin_commit(const char *arg) {
     if (!g_sandbox) {
         fprintf(stderr, "commit: sandbox not active\n");
         return;
@@ -1479,6 +1722,8 @@ static void builtin_commit(void) {
         fprintf(stderr, "commit: cannot determine current user\n");
         return;
     }
+
+    populate_sandbox_mirror();
 
     /* Collect all pending changes */
     PendingList *pl = Sandbox_collect_pending(g_sandbox);
@@ -1499,8 +1744,18 @@ static void builtin_commit(void) {
     for (int i = 0; i < n; i++)
         sel[i] = 1;
 
+    int num_conflicts = 0;
+    for (int i = 0; i < n; i++) {
+        const PendingEntry *e = PendingList_get(pl, i);
+        if (e && e->kind == SB_PENDING_CONFLICT)
+            num_conflicts++;
+    }
+
     printf("Changes staged in sandbox (%d file%s):\n", n, n == 1 ? "" : "s");
     print_pending_table(pl, sel);
+    if (num_conflicts > 0) {
+        printf("  \033[33m! Warning: %d conflict(s) detected with changes committed by another session.\033[0m\n\n", num_conflicts);
+    }
 
     if (n > 1) {
         /* Interactive selection loop */
@@ -1592,6 +1847,110 @@ static void builtin_commit(void) {
         printf("About to commit %d/%d file(s).\n", nsel, n);
     }
 
+    /* Conflict resolution handling */
+    int global_res = -1;
+    if (arg && *arg) {
+        while (isspace((unsigned char)*arg))
+            arg++;
+        if (strcmp(arg, "--top") == 0 || strcmp(arg, "-t") == 0 || strcmp(arg, "top") == 0)
+            global_res = SB_CONFLICT_TOP;
+        else if (strcmp(arg, "--end") == 0 || strcmp(arg, "-e") == 0 || strcmp(arg, "end") == 0)
+            global_res = SB_CONFLICT_END;
+        else if (strcmp(arg, "--words") == 0 || strcmp(arg, "-w") == 0 || strcmp(arg, "words") == 0)
+            global_res = SB_CONFLICT_WORDS;
+        else if (strcmp(arg, "--replace") == 0 || strcmp(arg, "-r") == 0 || strcmp(arg, "replace") == 0)
+            global_res = SB_CONFLICT_REPLACE;
+        else if (strcmp(arg, "--markers") == 0 || strcmp(arg, "-m") == 0 || strcmp(arg, "markers") == 0)
+            global_res = SB_CONFLICT_MARKERS;
+    }
+
+    if (global_res != -1) {
+        PendingList_set_all_resolution(pl, (SbConflictResolution)global_res);
+    } else if (num_conflicts > 0) {
+        int apply_all_res = -1;
+        for (int i = 0; i < n; i++) {
+            if (!sel[i]) continue;
+            const PendingEntry *e = PendingList_get(pl, i);
+            if (e && e->kind == SB_PENDING_CONFLICT) {
+                if (apply_all_res != -1) {
+                    PendingList_set_resolution(pl, i, (SbConflictResolution)apply_all_res);
+                    continue;
+                }
+
+                printf("\n\033[33m  [!] Conflict in: %s\033[0m\n", e->real_path);
+                char *real_s = read_preview(e->real_path, 40);
+                char *sb_s = read_preview(e->src_path, 40);
+                if (real_s) printf("      Real FS content : \"%s\"\n", real_s);
+                if (sb_s) printf("      Sandbox content : \"%s\"\n", sb_s);
+                free(real_s);
+                free(sb_s);
+
+                printf("  Choose conflict resolution:\n");
+                printf("    [1] Write to top (prepend sandbox content)\n");
+                printf("    [2] Write to end (append sandbox content)\n");
+                printf("    [3] Replace distinguish words (merge differing words)\n");
+                printf("    [4] Replace entire file (overwrite)\n");
+                printf("    [5] Distinguish with conflict markers (<<<<<<< / >>>>>>>)\n");
+                printf("    [s] Skip this file\n");
+                printf("  Selection [1-5/s, add '!' for all remaining] (default: 4): ");
+                fflush(stdout);
+
+                struct termios saved_c;
+                tcgetattr(STDIN_FILENO, &saved_c);
+                struct termios cooked_c = saved_c;
+                cooked_c.c_lflag |= (ICANON | ECHO);
+                tcsetattr(STDIN_FILENO, TCSANOW, &cooked_c);
+
+                char resp[64] = {0};
+                if (!fgets(resp, sizeof(resp), stdin)) {
+                    tcsetattr(STDIN_FILENO, TCSANOW, &saved_c);
+                    break;
+                }
+                tcsetattr(STDIN_FILENO, TCSANOW, &saved_c);
+
+                resp[strcspn(resp, "\r\n")] = '\0';
+                char *p = resp;
+                while (*p == ' ' || *p == '\t')
+                    p++;
+
+                int apply_all = (strchr(p, '!') != NULL || strstr(p, "all") != NULL);
+                SbConflictResolution chosen = SB_CONFLICT_REPLACE;
+
+                if (*p == '1' || strncmp(p, "top", 3) == 0 || *p == 't') {
+                    chosen = SB_CONFLICT_TOP;
+                } else if (*p == '2' || strncmp(p, "end", 3) == 0 || *p == 'e') {
+                    chosen = SB_CONFLICT_END;
+                } else if (*p == '3' || strncmp(p, "word", 4) == 0 || *p == 'w') {
+                    chosen = SB_CONFLICT_WORDS;
+                } else if (*p == '4' || strncmp(p, "replace", 7) == 0 || *p == 'r') {
+                    chosen = SB_CONFLICT_REPLACE;
+                } else if (*p == '5' || strncmp(p, "marker", 6) == 0 || *p == 'm') {
+                    chosen = SB_CONFLICT_MARKERS;
+                } else if (*p == 's' || strncmp(p, "skip", 4) == 0) {
+                    sel[i] = 0;
+                    continue;
+                } else {
+                    chosen = SB_CONFLICT_REPLACE;
+                }
+
+                PendingList_set_resolution(pl, i, chosen);
+                if (apply_all) {
+                    apply_all_res = (int)chosen;
+                }
+            }
+        }
+    }
+
+    int final_sel = 0;
+    for (int i = 0; i < n; i++)
+        final_sel += sel[i];
+    if (final_sel == 0) {
+        printf("No files selected to commit. Commit cancelled.\n");
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
     /* Confirmation and authentication */
     /* Restore canonical mode for the y/N prompt */
     struct termios saved2;
@@ -1614,7 +1973,15 @@ static void builtin_commit(void) {
         return;
     }
 
-    char *pwd = getpass("Enter your password: ");
+    int free_pwd = 0;
+    char *pwd = NULL;
+    if (g_auto_commit_enabled && g_auto_commit_password[0] != '\0') {
+        pwd = g_auto_commit_password;
+    } else {
+        pwd = getpass("Enter your password: ");
+        free_pwd = 1;
+    }
+
     if (!pwd || *pwd == '\0') {
         fprintf(stderr, "commit: no password provided\n");
         free(sel);
@@ -1631,7 +1998,9 @@ static void builtin_commit(void) {
     }
 
     int fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, pwd, pl, indices, nidx);
-    memset(pwd, 0, strlen(pwd));
+    if (free_pwd && pwd) {
+        memset(pwd, 0, strlen(pwd));
+    }
     free(indices);
     free(sel);
     PendingList_destroy(pl);
@@ -1640,27 +2009,109 @@ static void builtin_commit(void) {
         fprintf(stderr, "commit: authentication failed\n");
     else if (fs_result == 0)
         printf("Nothing was committed.\n");
-    else
+    else {
         printf("Committed %d file(s) to the real filesystem.\n", fs_result);
+        populate_sandbox_mirror();
+    }
 }
 
-/* Built-in: rollback — discard all pending sandbox changes */
-static void builtin_rollback(void) {
-    if (!g_txlog) {
-        fprintf(stderr, "rollback: transaction log not active\n");
+/* Built-in: rollback [savepoint | history~N] — discard sandbox changes */
+static void builtin_rollback(const char *arg) {
+    if (!g_sandbox) {
+        fprintf(stderr, "rollback: sandbox not active\n");
         return;
     }
-    TransactionLog_rollback(g_txlog);
+
+    while (arg && isspace((unsigned char)*arg))
+        arg++;
+
+    if (!arg || *arg == '\0') {
+        /* No argument: rollback all changes */
+        if (Sandbox_rollback_all(g_sandbox) == 0) {
+            if (g_txlog) TransactionLog_rollback(g_txlog);
+            if (g_in_sandbox_dir) {
+                const char *home = getenv("HOME");
+                if (home) chdir(home);
+                g_in_sandbox_dir = 0;
+            }
+            populate_sandbox_mirror();
+            printf("Rolled back all pending sandbox changes (sandbox is clean).\n");
+        } else {
+            fprintf(stderr, "rollback: failed to rollback sandbox changes\n");
+        }
+        return;
+    }
+
+    /* History rollback: history~N, ~N, HEAD~N */
+    int history_steps = 0;
+    if (strncmp(arg, "history~", 8) == 0) {
+        history_steps = atoi(arg + 8);
+    } else if (strncmp(arg, "HEAD~", 5) == 0) {
+        history_steps = atoi(arg + 5);
+    } else if (arg[0] == '~') {
+        history_steps = atoi(arg + 1);
+    }
+
+    if (history_steps > 0) {
+        if (Sandbox_rollback_history(g_sandbox, history_steps) == 0) {
+            populate_sandbox_mirror();
+            printf("Rolled back sandbox changes to %d command(s) ago.\n", history_steps);
+        } else {
+            fprintf(stderr, "rollback: history step %d not found or out of range\n", history_steps);
+        }
+        return;
+    }
+
+    /* Savepoint rollback: savepoint <X>, sp <X>, or simply <X> */
+    const char *sp_name = arg;
+    if (strncmp(sp_name, "savepoint", 9) == 0 && (sp_name[9] == '\0' || isspace((unsigned char)sp_name[9]))) {
+        sp_name += 9;
+        while (isspace((unsigned char)*sp_name))
+            sp_name++;
+    } else if (strncmp(sp_name, "sp", 2) == 0 && isspace((unsigned char)sp_name[2])) {
+        sp_name += 2;
+        while (isspace((unsigned char)*sp_name))
+            sp_name++;
+    }
+
+    if (*sp_name == '\0') {
+        fprintf(stderr, "rollback: missing savepoint name or number\n");
+        return;
+    }
+
+    if (Sandbox_rollback_to_savepoint(g_sandbox, sp_name) == 0) {
+        if (g_txlog) {
+            int sp_id = atoi(sp_name);
+            if (sp_id > 0) TransactionLog_rollback_to(g_txlog, sp_id);
+        }
+        populate_sandbox_mirror();
+        printf("Rolled back sandbox changes to savepoint %s.\n", sp_name);
+    } else {
+        fprintf(stderr, "rollback: savepoint '%s' not found\n", sp_name);
+    }
 }
 
-/* Built-in: savepoint — create a rollback marker */
-static void builtin_savepoint(void) {
-    if (!g_txlog) {
-        fprintf(stderr, "savepoint: transaction log not active\n");
+/* Built-in: savepoint [name] — create a rollback marker */
+static void builtin_savepoint(const char *arg) {
+    if (!g_sandbox) {
+        fprintf(stderr, "savepoint: sandbox not active\n");
         return;
     }
-    int sp = TransactionLog_savepoint(g_txlog);
-    printf("Savepoint %d created.  Use 'rollback %d' to return to this point.\n", sp, sp);
+
+    while (arg && isspace((unsigned char)*arg))
+        arg++;
+
+    char id_buf[64] = {0};
+    if (Sandbox_savepoint_create(g_sandbox, (arg && *arg) ? arg : NULL, id_buf, sizeof(id_buf)) != 0) {
+        fprintf(stderr, "savepoint: failed to create savepoint\n");
+        return;
+    }
+
+    if (g_txlog) {
+        TransactionLog_savepoint(g_txlog);
+    }
+
+    printf("Savepoint %s created. Use 'rollback %s' or 'rollback savepoint %s' to return to this point.\n", id_buf, id_buf, id_buf);
 }
 
 /* Execute pipeline of commands connected by pipes */
@@ -1810,6 +2261,8 @@ static void execute_pipeline(Command *first) {
 }
 
 int main(int argc, char **argv) {
+    setlocale(LC_ALL, "");
+
     CliArgs args = cli_args_parse(argc, argv);
     if (args.show_help) {
         cli_args_print_usage(argv[0]);
@@ -1856,6 +2309,30 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
     }
     if (args.auto_commit) {
+        struct passwd *pw = getpwuid(getuid());
+        if (!pw) {
+            fprintf(stderr, "sandboxshell: auto-commit: cannot determine current user\n");
+            Sandbox_destroy(g_sandbox);
+            return EXIT_FAILURE;
+        }
+
+        const char *env_pw = getenv("SANDBOX_PASSWORD");
+        char *pwd = NULL;
+        if (env_pw && *env_pw) {
+            pwd = (char *)env_pw;
+        } else {
+            pwd = getpass("sandboxshell: Enter password to enable auto-commit: ");
+        }
+
+        if (!pwd || !Sandbox_verify_password(pw->pw_name, pwd)) {
+            fprintf(stderr, "sandboxshell: auto-commit: authentication failed\n");
+            Sandbox_destroy(g_sandbox);
+            return EXIT_FAILURE;
+        }
+
+        strncpy(g_auto_commit_password, pwd, sizeof(g_auto_commit_password) - 1);
+        g_auto_commit_password[sizeof(g_auto_commit_password) - 1] = '\0';
+        g_auto_commit_enabled = 1;
         TransactionLog_set_auto_commit(g_txlog, 1);
         printf("sandboxshell: auto-commit enabled\n");
     }
@@ -1866,9 +2343,13 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "cd");
         Autocomplete_add(g_autocomplete, "pwd");
         Autocomplete_add(g_autocomplete, "commit");
+        Autocomplete_add(g_autocomplete, "commit --top");
+        Autocomplete_add(g_autocomplete, "commit --end");
+        Autocomplete_add(g_autocomplete, "commit --words");
+        Autocomplete_add(g_autocomplete, "commit --replace");
+        Autocomplete_add(g_autocomplete, "commit --markers");
         Autocomplete_add(g_autocomplete, "rollback");
         Autocomplete_add(g_autocomplete, "status");
-        Autocomplete_add(g_autocomplete, "list changes");
         Autocomplete_add(g_autocomplete, "savepoint");
         Autocomplete_add(g_autocomplete, "exit");
         /* Seed trie from system shell histories (bash/zsh/fish) */
@@ -1884,7 +2365,10 @@ int main(int argc, char **argv) {
     /* REPL */
     while (1) {
         char *input = readline_with_completion(get_prompt());
-        if (!input) break; /* EOF / Ctrl+D */
+        if (!input) {
+            auto_commit_run();
+            break; /* EOF / Ctrl+D */
+        }
 
         /* Strip trailing whitespace */
         size_t ilen = strlen(input);
@@ -1957,6 +2441,7 @@ int main(int argc, char **argv) {
         /* Built-ins checked before tokenisation */
 
         if (strcmp(input, "exit") == 0) {
+            auto_commit_run();
             printf("Bye!\n");
             break;
         }
@@ -1981,18 +2466,30 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (strcmp(input, "commit") == 0) {
-            builtin_commit();
+        if (strncmp(input, "commit", 6) == 0 &&
+            (input[6] == '\0' || isspace((unsigned char)input[6]))) {
+            const char *arg = input + 6;
+            while (isspace((unsigned char)*arg))
+                arg++;
+            builtin_commit(arg);
             continue;
         }
 
-        if (strcmp(input, "rollback") == 0) {
-            builtin_rollback();
+        if (strncmp(input, "rollback", 8) == 0 &&
+            (input[8] == '\0' || isspace((unsigned char)input[8]))) {
+            const char *arg = input + 8;
+            while (isspace((unsigned char)*arg))
+                arg++;
+            builtin_rollback(arg);
             continue;
         }
 
-        if (strcmp(input, "savepoint") == 0) {
-            builtin_savepoint();
+        if (strncmp(input, "savepoint", 9) == 0 &&
+            (input[9] == '\0' || isspace((unsigned char)input[9]))) {
+            const char *arg = input + 9;
+            while (isspace((unsigned char)*arg))
+                arg++;
+            builtin_savepoint(arg);
             continue;
         }
 
@@ -2004,6 +2501,7 @@ int main(int argc, char **argv) {
             if (!g_sandbox) {
                 fprintf(stderr, "status: sandbox not active\n");
             } else {
+                populate_sandbox_mirror();
                 PendingList *pl = Sandbox_collect_pending(g_sandbox);
                 int n = PendingList_count(pl);
                 if (n == 0) {
@@ -2021,6 +2519,14 @@ int main(int argc, char **argv) {
                 PendingList_destroy(pl);
             }
             continue;
+        }
+
+        /* Sync mirror with real FS changes (e.g. concurrent session commits) before command execution */
+        populate_sandbox_mirror();
+
+        /* Capture history checkpoint before executing modifying commands */
+        if (g_sandbox) {
+            Sandbox_checkpoint_history(g_sandbox, input);
         }
 
         Tokenizer tokenizer = Tokenizer_new(input);
@@ -2127,6 +2633,7 @@ int main(int argc, char **argv) {
         }
 
         free_commands(commands);
+        auto_commit_run();
     }
 
     /* Cleanup */

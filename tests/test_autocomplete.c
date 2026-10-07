@@ -308,6 +308,32 @@ static void test_duplicate_insert(void) {
     Autocomplete_destroy(ac);
 }
 
+/* Test 11: Unicode support in autocomplete */
+static void test_unicode_autocomplete(void) {
+    printf("\n=== Test 11: Unicode Autocomplete ===\n");
+
+    Autocomplete *ac = Autocomplete_create();
+    ASSERT_NOT_NULL(ac, "Autocomplete creation");
+
+    Autocomplete_add(ac, "tiếng_việt_1");
+    Autocomplete_add(ac, "tiếng_việt_2");
+    Autocomplete_add(ac, "café_au_lait");
+
+    int count = 0;
+    char **results = Autocomplete_query(ac, "tiếng_việt", &count);
+    ASSERT_EQ(2, count, "Unicode prefix 'tiếng_việt' returns 2 results");
+    Autocomplete_free_results(results, count);
+
+    char *best = Autocomplete_best(ac, "tiếng_");
+    ASSERT_NOT_NULL(best, "Autocomplete_best with unicode prefix returns non-NULL");
+    if (best) {
+        ASSERT_STR_EQ("tiếng_việt_", best, "Best common prefix for unicode words is 'tiếng_việt_'");
+        free(best);
+    }
+
+    Autocomplete_destroy(ac);
+}
+
 /* main */
 int main(void) {
     printf("\n╔════════════════════════════════════════════════╗\n");
@@ -324,6 +350,7 @@ int main(void) {
     test_large_insert();
     test_null_inputs();
     test_duplicate_insert();
+    test_unicode_autocomplete();
 
     printf("\n╔════════════════════════════════════════════════╗\n");
     printf("║      Test Results                              ║\n");

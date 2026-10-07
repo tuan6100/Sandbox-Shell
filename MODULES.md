@@ -206,11 +206,20 @@ Manages the sandbox root directory (`/tmp/sandbox_XXXXXX`), detects modified fil
    - `SB_PENDING_NEW`: File exists in sandbox mirror or overlay upperdir, but not on host.
    - `SB_PENDING_MODIFY`: File exists in both, but current checksum differs from baseline sidecar (falls back to nanosecond `mtime`).
    - `SB_PENDING_DELETE`: Detected via OverlayFS whiteout device (`mknod 0,0`) or sidecar missing counterpart.
-3. **Selective Commit Engine**:
+   - `SB_PENDING_CONFLICT`: File was modified inside the sandbox AND also modified on the real host filesystem (e.g. by another concurrent session).
+3. **Selective Commit & Conflict Merge Engine**:
    - `Sandbox_collect_pending()`: Walks the sandbox tree using `nftw()` and aggregates all staged items into a `PendingList`.
-   - `Sandbox_commit_selected()`: Selectively commits chosen items to the real filesystem.
+   - `Sandbox_commit_selected()`: Selectively commits chosen items to the real filesystem, applying the configured conflict resolution for each conflicted item.
+   - `Sandbox_apply_conflict_merge()`: Merges conflicting changes according to:
+     - `SB_CONFLICT_TOP`: Prepend sandbox content to top of host file.
+     - `SB_CONFLICT_END`: Append sandbox content to end of host file.
+     - `SB_CONFLICT_WORDS`: Word-level LCS diff merge, replacing differing/distinguished words in host file with sandbox versions.
+     - `SB_CONFLICT_REPLACE`: Complete overwrite of host file with sandbox copy.
+     - `SB_CONFLICT_MARKERS`: Standard diff conflict markers (`<<<<<<< REAL` / `=======` / `>>>>>>> SANDBOX`).
+     - `SB_CONFLICT_SKIP`: Leaves host file untouched and retains pending sandbox change.
 4. **Authentication Gate**:
    - Verifies the user's OS credentials before copying staged files to the real host filesystem using Linux PAM (`pam_authenticate`), `unix_chkpwd`, or `/etc/shadow` + `crypt(3)`.
+
 
 ---
 
@@ -249,8 +258,10 @@ Glues all modules together into an interactive shell session.
 ### 5.2 Key Subsystems in `main.c`:
 1. **Line Editor & Interactive Prompt (`readline_with_completion`)**:
    - Sets terminal to raw mode (`termios`, disabling `ICANON` and `ECHO`).
+   - Full Unicode (UTF-8) support: accurately handles multibyte character input, visual column display widths (`wcwidth`), multi-byte cursor navigation (left/right, home/end, delete, backspace, kill-ring).
    - Handles ANSI escape sequences, arrow keys, Ctrl+A/E (home/end), Ctrl+W (word kill), Ctrl+U (line kill), and Undo/Redo (Ctrl+Z/Ctrl+G).
    - Renders inline syntax color highlighting and dynamic Fish-style ghost suggestions.
+
 2. **History Management**:
    - Maintains an in-memory circular history buffer.
    - Persists history to `~/.sandbox_history`.
@@ -263,10 +274,10 @@ Glues all modules together into an interactive shell session.
 4. **Built-in Commands**:
    - `cd [dir]`: Changes directory with support for entering sandbox-only directories and updating mirror stubs.
    - `pwd`: Prints the virtual logical path (stripping internal sandbox root prefixes).
-   - `status` / `list changes`: Displays an interactive table of all staged changes.
+   - `status`: Displays an interactive table of all staged changes in the sandbox.
    - `commit`: Authenticates with OS password and merges staged modifications into the host filesystem.
-   - `rollback`: Discards all pending modifications.
-   - `savepoint`: Records a snapshot marker.
+   - `rollback [savepoint | history~N]`: Discards all pending modifications, or rewinds to a designated savepoint or N commands ago inside the sandbox.
+   - `savepoint [name]`: Records a snapshot checkpoint in the sandbox.
    - `exit`: Cleans up temporary resources and exits cleanly.
 
 ---

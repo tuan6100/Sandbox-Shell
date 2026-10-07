@@ -1,6 +1,7 @@
 #ifndef SANDBOX_H
 #define SANDBOX_H
 
+#include <stdint.h>
 #include <sys/types.h>
 
 typedef enum {
@@ -24,13 +25,24 @@ typedef struct {
 /* Pending-change types used by Sandbox_collect_pending and Sandbox_commit_selected */
 
 typedef enum {
-    SB_PENDING_NEW = 0,    /* file does not exist in real FS */
-    SB_PENDING_MODIFY = 1, /* file exists but was changed in sandbox */
-    SB_PENDING_DELETE = 2  /* file was deleted inside the sandbox */
+    SB_PENDING_NEW = 0,     /* file does not exist in real FS */
+    SB_PENDING_MODIFY = 1,  /* file exists but was changed in sandbox */
+    SB_PENDING_DELETE = 2,  /* file was deleted inside the sandbox */
+    SB_PENDING_CONFLICT = 3 /* file modified in sandbox AND changed on real FS by another committer */
 } SbPendingKind;
+
+typedef enum {
+    SB_CONFLICT_REPLACE = 0, /* Overwrite real file with sandbox copy */
+    SB_CONFLICT_TOP = 1,     /* Write to top (prepend sandbox copy to real file) */
+    SB_CONFLICT_END = 2,     /* Write to end (append sandbox copy to real file) */
+    SB_CONFLICT_WORDS = 3,   /* Replace distinguish / differing words */
+    SB_CONFLICT_MARKERS = 4, /* Distinguish with conflict markers */
+    SB_CONFLICT_SKIP = 5     /* Skip committing this conflicted file */
+} SbConflictResolution;
 
 typedef struct {
     SbPendingKind kind;
+    SbConflictResolution conflict_resolution;
     char real_path[4096]; /* absolute real-FS destination */
     char src_path[4096];  /* sandbox source path (empty for DELETE) */
     int is_symlink;
@@ -50,6 +62,24 @@ int PendingList_count(const PendingList *pl);
 
 /** Return a pointer to entry at index i (0-based). NULL if out of range. */
 const PendingEntry *PendingList_get(const PendingList *pl, int i);
+
+/** Set the conflict resolution strategy for entry at index i. */
+void PendingList_set_resolution(PendingList *pl, int i, SbConflictResolution res);
+
+/** Set the conflict resolution strategy for all entries in the list. */
+void PendingList_set_all_resolution(PendingList *pl, SbConflictResolution res);
+
+/**
+ * Apply conflict resolution to merge a sandbox file into a real file.
+ * Supports:
+ *   SB_CONFLICT_TOP     - Prepend sandbox content to top of real file
+ *   SB_CONFLICT_END     - Append sandbox content to end of real file
+ *   SB_CONFLICT_WORDS   - Replace differing words
+ *   SB_CONFLICT_REPLACE - Overwrite entire real file
+ *   SB_CONFLICT_MARKERS - Distinguish with conflict markers
+ * @return 0 on success, -1 on error.
+ */
+int Sandbox_apply_conflict_merge(const char *src, const char *dst, SbConflictResolution res);
 
 /** Free a PendingList returned by Sandbox_collect_pending(). */
 void PendingList_destroy(PendingList *pl);
@@ -132,6 +162,14 @@ void Sandbox_print_pending(Sandbox *sandbox);
 int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password);
 
 /**
+ * Verify user's OS password.
+ * @param username OS username.
+ * @param password OS login password.
+ * @return 1 on success, 0 on failure.
+ */
+int Sandbox_verify_password(const char *username, const char *password);
+
+/**
  * Record the CRC-32 hash of real_path into a sidecar file inside the
  * sandbox's .sandbox_meta tree.  Call this immediately after mirroring a
  * real file into the sandbox so that Sandbox_commit() can later detect
@@ -141,5 +179,67 @@ int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password)
  * @param real_path Absolute real-filesystem path of the mirrored file.
  */
 void Sandbox_write_mirror_hash(Sandbox *sandbox, const char *real_path);
+
+/**
+ * Check if a baseline sidecar CRC exists for real_path in the sandbox metadata.
+ */
+int Sandbox_has_sidecar(Sandbox *sandbox, const char *real_path);
+
+/**
+ * Read the baseline CRC-32 recorded in the sidecar for real_path.
+ */
+uint32_t Sandbox_read_sidecar_crc(Sandbox *sandbox, const char *real_path);
+
+/**
+ * Calculate CRC-32 for the specified file path.
+ */
+uint32_t Sandbox_calc_crc(const char *path);
+
+/**
+ * Remove baseline sidecar for real_path.
+ */
+void Sandbox_remove_sidecar(Sandbox *sandbox, const char *real_path);
+
+/**
+ * Create a named savepoint snapshot of the current sandbox state.
+ * @param sandbox Active sandbox.
+ * @param name Savepoint name or NULL/empty for automatic numeric ID.
+ * @param out_id Output buffer to store assigned ID string (if non-NULL, size >= out_id_size).
+ * @param out_id_size Size of out_id buffer.
+ * @return 0 on success, -1 on failure.
+ */
+int Sandbox_savepoint_create(Sandbox *sandbox, const char *name, char *out_id, size_t out_id_size);
+
+/**
+ * Capture an automatic history checkpoint of the sandbox state before running a command.
+ * Keeps a rolling window of recent command states.
+ * @param sandbox Active sandbox.
+ * @param cmd_str The command string being executed.
+ * @return Current history index (>= 1), or -1 on error.
+ */
+int Sandbox_checkpoint_history(Sandbox *sandbox, const char *cmd_str);
+
+/**
+ * Rollback the sandbox state to the initial clean state (discard all changes).
+ * @param sandbox Active sandbox.
+ * @return 0 on success, -1 on error.
+ */
+int Sandbox_rollback_all(Sandbox *sandbox);
+
+/**
+ * Rollback the sandbox state to a specified savepoint (by ID or name).
+ * @param sandbox Active sandbox.
+ * @param name Savepoint ID or name (e.g., "1", "sp1", "my_savepoint").
+ * @return 0 on success, -1 if savepoint not found or error.
+ */
+int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name);
+
+/**
+ * Rollback the sandbox state to N commands ago.
+ * @param sandbox Active sandbox.
+ * @param steps Number of commands to rewind (e.g., 1 for ~1, 2 for ~2).
+ * @return 0 on success, -1 if steps out of range or error.
+ */
+int Sandbox_rollback_history(Sandbox *sandbox, int steps);
 
 #endif /* SANDBOX_H */

@@ -244,6 +244,32 @@ static void test_sandbox_child_exec(void) {
     Sandbox_destroy(sb);
 }
 
+/* Test 5: Unicode path and content execution in sandbox */
+static void test_unicode_integration(void) {
+    printf("\n=== Test 5: Unicode Sandbox File & Execution ===\n");
+
+    Sandbox *sb = Sandbox_create();
+    ASSERT_NOT_NULL(sb, "Sandbox created");
+
+    const char *root = Sandbox_get_root(sb);
+    char out_path[4096];
+    /* File with UTF-8 characters in path */
+    snprintf(out_path, sizeof(out_path), "%s/tập_tin_thử_nghiệm.txt", root);
+
+    /* Write UTF-8 content */
+    const char *unicode_text = "Xin chào thế giới! Độc lập - Tự do - Hạnh phúc.\n";
+    int wr = write_test_file(out_path, unicode_text);
+    ASSERT_EQ(0, wr, "Write unicode file into sandbox succeeded");
+    ASSERT_EQ(1, file_exists(out_path), "Unicode file exists in sandbox");
+
+    char content[512] = {0};
+    int n = read_file_content(out_path, content, sizeof(content));
+    ASSERT_EQ(1, (n > 0), "Read unicode file content succeeded");
+    ASSERT_EQ(0, strcmp(content, unicode_text), "Unicode content matches exactly");
+
+    Sandbox_destroy(sb);
+}
+
 /* main */
 int main(void) {
     printf("\n╔════════════════════════════════════════════════╗\n");
@@ -254,6 +280,7 @@ int main(void) {
     test_sandbox_print_pending();
     test_txlog_savepoint_integration();
     test_sandbox_child_exec();
+    test_unicode_integration();
 
     printf("\n╔════════════════════════════════════════════════╗\n");
     printf("║      Test Results                              ║\n");

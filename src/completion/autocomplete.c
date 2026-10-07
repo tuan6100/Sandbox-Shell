@@ -8,12 +8,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Trie internals: ASCII 32-126 mapped to 0-94. */
-
-/* We only care about printable ASCII (32–126); map them onto indices 0–94.
- * Characters outside this range are ignored during insertion/search.       */
-#define AC_ALPHA_SIZE 95
-#define AC_CHAR_OFFSET 32
+/* Trie internals: full 256-byte alphabet for UTF-8 support */
+#define AC_ALPHA_SIZE 256
+#define AC_CHAR_OFFSET 0
 
 typedef struct TrieNode {
     struct TrieNode *children[AC_ALPHA_SIZE];
@@ -41,8 +38,7 @@ static void trie_insert(TrieNode *root, const char *word) {
     if (!root || !word) return;
     TrieNode *cur = root;
     for (const char *p = word; *p; p++) {
-        int idx = (unsigned char)*p - AC_CHAR_OFFSET;
-        if (idx < 0 || idx >= AC_ALPHA_SIZE) return; /* unsupported char */
+        int idx = (unsigned char)*p;
         if (!cur->children[idx]) {
             cur->children[idx] = trie_node_create();
             if (!cur->children[idx]) return; /* OOM */
@@ -59,8 +55,8 @@ static void trie_insert(TrieNode *root, const char *word) {
 static TrieNode *trie_find_prefix_node(TrieNode *root, const char *prefix) {
     TrieNode *cur = root;
     for (const char *p = prefix; *p; p++) {
-        int idx = (unsigned char)*p - AC_CHAR_OFFSET;
-        if (idx < 0 || idx >= AC_ALPHA_SIZE || !cur->children[idx]) {
+        int idx = (unsigned char)*p;
+        if (!cur->children[idx]) {
             return NULL;
         }
         cur = cur->children[idx];
@@ -99,7 +95,7 @@ static void dfs_collect(TrieNode *node, char *buf, int depth, int buf_size, Stri
     for (int i = 0; i < AC_ALPHA_SIZE; i++) {
         if (node->children[i]) {
             if (depth < buf_size - 1) {
-                buf[depth] = (char)(i + AC_CHAR_OFFSET);
+                buf[depth] = (char)i;
                 buf[depth + 1] = '\0';
                 dfs_collect(node->children[i], buf, depth + 1, buf_size, vec);
             }

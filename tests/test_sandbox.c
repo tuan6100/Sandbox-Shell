@@ -21,6 +21,17 @@ static int tests_passed = 0;
         }                                                                                \
     } while (0)
 
+#define ASSERT_STR_EQ(expected, actual, msg)                                               \
+    do {                                                                                   \
+        tests_run++;                                                                       \
+        if ((expected) != NULL && (actual) != NULL && strcmp((expected), (actual)) == 0) { \
+            tests_passed++;                                                                \
+            printf("✓ %s\n", msg);                                                         \
+        } else {                                                                           \
+            printf("✗ %s (expected \"%s\", got \"%s\")\n", msg, (expected), (actual));     \
+        }                                                                                  \
+    } while (0)
+
 #define ASSERT_NOT_NULL(ptr, msg)                    \
     do {                                             \
         tests_run++;                                 \
@@ -178,6 +189,104 @@ static void test_multiple_write_paths(void) {
     Sandbox_destroy(sandbox);
 }
 
+/* Helper to write string to file */
+static void write_test_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs(content, f);
+        fclose(f);
+    }
+}
+
+/* Helper to read string from file */
+static char *read_test_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc(sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t r = fread(buf, 1, sz, f);
+    buf[r] = '\0';
+    fclose(f);
+    return buf;
+}
+
+/* Test 7: Conflict merge strategies */
+static void test_conflict_merge(void) {
+    printf("\n=== Test 7: Conflict Merge Strategies ===\n");
+
+    const char *dst = "/tmp/test_conflict_real.txt";
+    const char *src = "/tmp/test_conflict_sb.txt";
+
+    /* Case 1: SB_CONFLICT_TOP (write to top / prepend) */
+    write_test_file(dst, "line 1\nline 2\n");
+    write_test_file(src, "TOP_HEADER\n");
+    int rc = Sandbox_apply_conflict_merge(src, dst, SB_CONFLICT_TOP);
+    ASSERT_EQ(0, rc, "apply_conflict_merge TOP returns 0");
+    char *res = read_test_file(dst);
+    ASSERT_STR_EQ("TOP_HEADER\nline 1\nline 2\n", res, "Content prepended to top");
+    free(res);
+
+    /* Case 2: SB_CONFLICT_END (write to end / append) */
+    write_test_file(dst, "line 1\nline 2\n");
+    write_test_file(src, "END_FOOTER\n");
+    rc = Sandbox_apply_conflict_merge(src, dst, SB_CONFLICT_END);
+    ASSERT_EQ(0, rc, "apply_conflict_merge END returns 0");
+    res = read_test_file(dst);
+    ASSERT_STR_EQ("line 1\nline 2\nEND_FOOTER\n", res, "Content appended to end");
+    free(res);
+
+    /* Case 3: SB_CONFLICT_WORDS (replace distinguish words) */
+    write_test_file(dst, "the quick brown fox\n");
+    write_test_file(src, "the fast brown wolf\n");
+    rc = Sandbox_apply_conflict_merge(src, dst, SB_CONFLICT_WORDS);
+    ASSERT_EQ(0, rc, "apply_conflict_merge WORDS returns 0");
+    res = read_test_file(dst);
+    ASSERT_STR_EQ("the fast brown wolf\n", res, "Differing words replaced with sandbox words");
+    free(res);
+
+    /* Case 4: SB_CONFLICT_REPLACE (replace entire file) */
+    write_test_file(dst, "original content\n");
+    write_test_file(src, "completely replaced\n");
+    rc = Sandbox_apply_conflict_merge(src, dst, SB_CONFLICT_REPLACE);
+    ASSERT_EQ(0, rc, "apply_conflict_merge REPLACE returns 0");
+    res = read_test_file(dst);
+    ASSERT_STR_EQ("completely replaced\n", res, "Entire file overwritten with sandbox content");
+    free(res);
+
+    /* Clean up temp files */
+    unlink(dst);
+    unlink(src);
+}
+
+/* Test 8: Password verification validation */
+static void test_verify_password(void) {
+    printf("\n=== Test 8: Password Verification ===\n");
+
+    /* Null username should fail safely */
+    int rc = Sandbox_verify_password(NULL, "password");
+    ASSERT_EQ(0, rc, "Sandbox_verify_password with NULL username returns 0");
+
+    /* Null password should fail safely */
+    rc = Sandbox_verify_password("root", NULL);
+    ASSERT_EQ(0, rc, "Sandbox_verify_password with NULL password returns 0");
+
+    /* Nonexistent user should fail */
+    rc = Sandbox_verify_password("nonexistent_user_99999", "password");
+    ASSERT_EQ(0, rc, "Sandbox_verify_password with nonexistent user returns 0");
+
+    /* Invalid password for current user should fail */
+    const char *curr_user = getenv("USER");
+    if (!curr_user) curr_user = "root";
+    rc = Sandbox_verify_password(curr_user, "incorrect_passwd_12345");
+    ASSERT_EQ(0, rc, "Sandbox_verify_password with invalid password returns 0");
+}
+
 int main(void) {
     printf("\n╔════════════════════════════════════════════════╗\n");
     printf("║      Sandbox - Test Suite              ║\n");
@@ -189,6 +298,8 @@ int main(void) {
     test_execute_command();
     test_error_messages();
     test_multiple_write_paths();
+    test_conflict_merge();
+    test_verify_password();
 
     printf("\n╔════════════════════════════════════════════════╗\n");
     printf("║      Test Results                              ║\n");

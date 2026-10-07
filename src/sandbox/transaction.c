@@ -182,7 +182,10 @@ void TransactionLog_rollback(TransactionLog *log) {
         return;
     }
 
-    printf("Rolling back %d pending transaction(s)...\n", TransactionLog_pending_count(log));
+    int pending = TransactionLog_pending_count(log);
+    if (pending > 0) {
+        printf("Rolling back %d pending transaction(s)...\n", pending);
+    }
 
     for (int i = 0; i < log->operation_count; i++) {
         if (!log->operations[i].applied) {
@@ -190,7 +193,9 @@ void TransactionLog_rollback(TransactionLog *log) {
         }
     }
 
-    printf("Rollback complete\n");
+    if (pending > 0) {
+        printf("Rollback complete\n");
+    }
 }
 
 int TransactionLog_is_auto_commit(TransactionLog *log) {
@@ -247,5 +252,7 @@ void TransactionLog_rollback_to(TransactionLog *log, int savepoint_id) {
             discarded++;
         }
     }
-    printf("Rolled back %d pending transaction(s) to savepoint %d.\n", discarded, savepoint_id);
+    if (discarded > 0) {
+        printf("Rolled back %d pending transaction(s) to savepoint %d.\n", discarded, savepoint_id);
+    }
 }
