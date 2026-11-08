@@ -1,28 +1,72 @@
+/**
+ * ============================================================================
+ * Filesystem Sandbox & Change Tracking Engine Implementation
+ * ============================================================================
+ *
+ * This module implements the heart of SandboxShell's filesystem isolation:
+ *
+ * 1. Mirroring & Change Detection:
+ *    - Mirror copies preserve original host timestamps using utime(2).
+ *    - CRC-32 content hashing with sidecars stored in `.sandbox_meta/` ensures
+ *      unmodified mirrored files are never committed back to the host.
+ *
+ * 2. Multi-Phase Walk and Commit Engine (nftw):
+ *    - Phase 0: Walks OverlayFS upper tree (`<sandbox_root>/upper`) to collect
+ *      and commit system-level package manager and configuration writes.
+ *    - Phase 1: Walks workspace mirror tree to identify NEW and MODIFIED files.
+ *    - Phase 2: Walks sidecar metadata tree to identify DELETED files (files
+ *      with sidecars whose sandbox mirror files were removed).
+ *
+ * 3. OverlayFS Whiteout Detection:
+ *    - Recognizes OverlayFS character devices (rdev == 0, mknod 0,0) and
+ *      name-based whiteout markers (`.wh.<filename>`, `.wh..wh..opq`) as deletions.
+ *
+ * 4. Multi-Tier Operating System Password Verification:
+ *    - Tier 1: Direct /etc/shadow inspection via getspnam(3) and crypt(3).
+ *    - Tier 2: unix_chkpwd(8) setuid helper execution via pipe(2)/fork(2).
+ *    - Tier 3: /etc/passwd hash fallback for legacy Unix configurations.
+ *
+ * 5. Three-Way Merge & Conflict Resolution Engine:
+ *    - LCS (Longest Common Subsequence) DP matrix comparison for word-level diffs.
+ *    - Header (TOP) prepending and footer (END) appending.
+ *    - Standard git conflict marker injection (<<<<<<< / ======= / >>>>>>>).
+ * ============================================================================
+ */
+
 #define _GNU_SOURCE
 #include "sandbox.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <ftw.h>
-#include <errno.h>
-#include <libgen.h>
-#include <utime.h>
-/* For password verification */
-#include <fcntl.h>
-#include <pwd.h>
-#include <shadow.h>
-#include <crypt.h>
-#include <stdint.h> /* uint32_t — used by CRC-32 helpers */
-#include <ctype.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <ctype.h>    /* isspace, isdigit: ASCII character categorization     */
+#include <dirent.h>   /* opendir, readdir, closedir, struct dirent            */
+#include <errno.h>    /* errno, ENOENT, EEXIST, EACCES: error indicators      */
+#include <fcntl.h>    /* open, O_RDONLY, O_WRONLY: file descriptors           */
+#include <ftw.h>      /* nftw, FTW, FTW_PHYS, FTW_DEPTH: file tree traversal  */
+#include <libgen.h>   /* dirname: path component manipulation                 */
+#include <pwd.h>      /* getpwuid, getpwnam, struct passwd: user databases    */
+#include <shadow.h>   /* getspnam, struct spwd: shadow password database      */
+#include <crypt.h>    /* crypt: Unix DES/MD5/SHA password hash verification   */
+#include <stdint.h>   /* uint32_t: standard fixed-width 32-bit scalars        */
+#include <stdio.h>    /* fopen, fread, fwrite, snprintf, perror, fscanf       */
+#include <stdlib.h>   /* malloc, calloc, realloc, free, mkdtemp, system       */
+#include <string.h>   /* memcpy, memcmp, strncmp, strcmp, strdup, strlen      */
+#include <sys/stat.h> /* stat, lstat, chmod, mkdir, struct stat, S_ISDIR       */
+#include <sys/types.h>/* pid_t, mode_t, size_t, time_t                        */
+#include <sys/wait.h> /* waitpid, WIFEXITED, WEXITSTATUS                      */
+#include <unistd.h>   /* access, unlink, rmdir, chdir, execvp, fork, pipe     */
+#include <utime.h>    /* utime, struct utimbuf: file mtime/atime preservation */
 
-/* CRC-32 sidecar helpers for tracking mirrored file changes */
+/*
+ * ============================================================================
+ * CRC-32 IEEE 802.3 Checksum and Sidecar Metadata Helpers
+ * ============================================================================
+ */
 
-/* Polynomial: 0xEDB88320 (reflected IEEE 802.3) */
+/* Polynomial: 0xEDB88320 (reflected IEEE 802.3 standard) */
 static uint32_t crc32_byte(uint32_t crc, unsigned char byte) {
     crc ^= byte;
     for (int i = 0; i < 8; i++)

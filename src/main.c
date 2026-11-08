@@ -1,3 +1,28 @@
+/**
+ * ============================================================================
+ * SandboxShell - Main Entry Point, REPL & Execution Coordinator
+ * ============================================================================
+ *
+ * This module coordinates the Read-Eval-Print Loop (REPL), terminal line
+ * editing, command history, pipeline execution with fork/exec and pipe/dup2,
+ * standard I/O redirection, and sandbox container lifecycle management.
+ *
+ * Kernel & POSIX Subsystems Utilized:
+ * -----------------------------------
+ * - <termios.h>: Configures terminal raw/canonical modes (tcgetattr/tcsetattr),
+ *   disabling ECHO and ICANON to intercept arrow keys, Backspace, and Tab.
+ * - <sys/select.h>: Synchronous I/O multiplexing (select) on file descriptors.
+ * - <locale.h> & <wchar.h>: UTF-8 multi-byte encoding (setlocale, mbtowc, wcwidth)
+ *   ensuring accurate column rendering and cursor positioning for Unicode text.
+ * - <signal.h>: Signal interception (SIGINT, SIGQUIT, SIGCHLD) for interactive shells.
+ * - <sys/wait.h>: Process lifecycle reaping (waitpid, WIFEXITED, WEXITSTATUS).
+ * - <unistd.h>: Process creation (fork), image replacement (execvp), inter-process
+ *   pipes (pipe), descriptor duplication (dup2), and directory tracking (chdir/getcwd).
+ * - <fcntl.h>: Low-level descriptor flags for <, >, and >> redirections.
+ * - <pwd.h>: User authentication context and home directory resolution (getpwuid).
+ * ============================================================================
+ */
+
 #define _GNU_SOURCE
 #include "tokenizer.h"
 #include "parser.h"
@@ -8,38 +33,65 @@
 #include "transaction.h"
 #include "autocomplete.h"
 
-#include <ctype.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <locale.h>
-#include <pwd.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/select.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <termios.h>
-#include <unistd.h>
-#include <wchar.h>
-#include <wctype.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Kernel Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <ctype.h>      /* isspace, isdigit: character classification           */
+#include <dirent.h>     /* opendir, readdir, closedir, struct dirent            */
+#include <errno.h>      /* errno, EINTR, ENOENT: system call error codes        */
+#include <fcntl.h>      /* open, O_RDONLY, O_WRONLY, O_CREAT, O_APPEND, O_TRUNC */
+#include <locale.h>     /* setlocale, LC_ALL: system locale initialization      */
+#include <pwd.h>        /* getpwuid, struct passwd: user database lookups       */
+#include <signal.h>     /* signal, SIGINT, SIGQUIT, SIGCHLD: signal handling    */
+#include <stdio.h>      /* printf, fprintf, snprintf, perror, fflush            */
+#include <stdlib.h>     /* malloc, free, getenv, setenv, exit, EXIT_SUCCESS     */
+#include <string.h>     /* strlen, strncmp, strcmp, strdup, memcpy, memmove     */
+#include <sys/select.h> /* select, fd_set, FD_ZERO, FD_SET: I/O multiplexing   */
+#include <sys/stat.h>   /* stat, lstat, chmod, mkdir, struct stat, S_ISDIR      */
+#include <sys/types.h>  /* pid_t, uid_t, gid_t, size_t, ssize_t                 */
+#include <sys/wait.h>   /* waitpid, WIFEXITED, WEXITSTATUS, WTERMSIG            */
+#include <termios.h>    /* tcgetattr, tcsetattr, struct termios, ECHO, ICANON   */
+#include <unistd.h>     /* fork, execvp, pipe, dup2, chdir, getcwd, isatty, read*/
+#include <wchar.h>      /* mbtowc, wcwidth: Unicode glyph column calculation    */
 
-/* Shell globals */
+/*
+ * ============================================================================
+ * Global Shell State & Execution Handles
+ * ============================================================================
+ */
+
+/** Global active filesystem sandbox instance */
 static Sandbox *g_sandbox = NULL;
+
+/** Global transaction journal tracking mutations for commit and rollback */
 static TransactionLog *g_txlog = NULL;
+
+/** Global prefix-trie autocomplete engine populated from $PATH & shell history */
 static Autocomplete *g_autocomplete = NULL;
+
+/** Global Linux unprivileged user/mount/UTS namespace container handle */
 static Container *g_container = NULL;
 
+/** Cached user authentication password for auto-commit sessions */
 static char g_auto_commit_password[256] = {0};
+
+/** Flag indicating whether --auto-commit (-ac) mode is active */
 static int g_auto_commit_enabled = 0;
 
 static void populate_sandbox_mirror(void);
 
+/**
+ * @brief Automatically commit staged changes after command execution.
+ *
+ * Algorithm:
+ *   1. Verifies auto-commit is enabled and sandbox password is cached.
+ *   2. Synchronizes real files into mirror via `populate_sandbox_mirror()`.
+ *   3. Invokes `Sandbox_commit()` without prompting the user.
+ *   4. Re-syncs mirror upon successful commit.
+ */
 static void auto_commit_run(void) {
-
     if (!g_auto_commit_enabled || !g_sandbox || g_auto_commit_password[0] == '\0')
         return;
 
@@ -54,21 +106,29 @@ static void auto_commit_run(void) {
     }
 }
 
-/* When the parent shell has cd'd into a directory that only exists in the
- * sandbox mirror (e.g. after `git clone myrepo`), the actual process CWD
- * is a path under sandbox_root.  This flag makes populate_sandbox_mirror
- * and get_prompt behave correctly in that case.                           */
+/**
+ * Flag set to 1 when the parent shell has cd'd into a path that exists
+ * solely within the sandbox mirror (e.g. following git clone in sandbox).
+ */
 static int g_in_sandbox_dir = 0;
 
-/* Persistent command history stored in ~/.sandboxshell_history */
+/*
+ * ============================================================================
+ * Persistent Shell Command History
+ * ============================================================================
+ */
 #define HISTORY_SIZE 500
 #define HISTORY_FILE ".sandboxshell_history"
 
+/**
+ * @struct History
+ * @brief Circular ring buffer holding interactive command history.
+ */
 typedef struct {
-    char *entries[HISTORY_SIZE]; /* heap-allocated strings, or NULL */
-    int head;                    /* index of next write slot */
-    int count;                   /* number of valid entries */
-    int session_start;           /* count at startup = #entries from file */
+    char *entries[HISTORY_SIZE]; /* Circular buffer of heap strings */
+    int head;                    /* Index of next insertion slot    */
+    int count;                   /* Total valid historical entries  */
+    int session_start;           /* Count loaded from file at boot  */
 } History;
 
 static History g_history = {{NULL}, 0, 0, 0};
@@ -528,19 +588,20 @@ static void handle_sigint(int sig) {
 #define RL_KILL_SIZE 4096
 
 /* Cursor navigation helpers */
-static inline void rl_cursor_fwd(int n) {
+static void rl_cursor_fwd(int n) {
     if (n <= 0) return;
     char seq[16];
     write(STDOUT_FILENO, seq, (size_t)snprintf(seq, sizeof(seq), "\x1b[%dC", n));
 }
-static inline void rl_cursor_back(int n) {
+
+static void rl_cursor_back(int n) {
     if (n <= 0) return;
     char seq[16];
     write(STDOUT_FILENO, seq, (size_t)snprintf(seq, sizeof(seq), "\x1b[%dD", n));
 }
 
 /* UTF-8 helpers */
-static inline int utf8_charlen(unsigned char c) {
+static int utf8_charlen(unsigned char c) {
     if ((c & 0x80) == 0) return 1;
     if ((c & 0xE0) == 0xC0) return 2;
     if ((c & 0xF0) == 0xE0) return 3;
@@ -548,7 +609,7 @@ static inline int utf8_charlen(unsigned char c) {
     return 1;
 }
 
-static inline int utf8_prev_char(const char *buf, int cur) {
+static int utf8_prev_char(const char *buf, int cur) {
     if (cur <= 0) return 0;
     cur--;
     while (cur > 0 && ((unsigned char)buf[cur] & 0xC0) == 0x80) {
@@ -557,7 +618,7 @@ static inline int utf8_prev_char(const char *buf, int cur) {
     return cur;
 }
 
-static inline int utf8_next_char(const char *buf, int len, int cur) {
+static int utf8_next_char(const char *buf, int len, int cur) {
     if (cur >= len) return len;
     int clen = utf8_charlen((unsigned char)buf[cur]);
     if (cur + clen > len) return len;
@@ -570,8 +631,7 @@ static int utf8_char_width(const char *s, int len, int *out_bytes) {
         return 0;
     }
     wchar_t wc;
-    mbstate_t mbs;
-    memset(&mbs, 0, sizeof(mbs));
+    mbstate_t mbs = {0};
     size_t n = mbrtowc(&wc, s, (size_t)len, &mbs);
     if (n == (size_t)-1 || n == (size_t)-2 || n == 0) {
         if (out_bytes) *out_bytes = 1;
@@ -689,7 +749,7 @@ static int rl_redo_step(char *buf, int *len, int *cur) {
 
 static char rl_kill[RL_KILL_SIZE];
 static void rl_kill_save(const char *s, int n) {
-    int nc = (n < RL_KILL_SIZE - 1) ? n : RL_KILL_SIZE - 1;
+    int nc = n < RL_KILL_SIZE - 1 ? n : RL_KILL_SIZE - 1;
     if (nc > 0) {
         memcpy(rl_kill, s, (size_t)nc);
         rl_kill[nc] = '\0';
@@ -2415,8 +2475,7 @@ int main(int argc, char **argv) {
                         rest++;
                     while (*rest == ' ')
                         rest++;
-                } else if ((rest[1] == 'i' || rest[1] == 's') &&
-                           (!rest[2] || rest[2] == ' ')) {
+                } else if ((rest[1] == 'i' || rest[1] == 's') && (!rest[2] || rest[2] == ' ')) {
                     /* -i / -s: launch the user's login shell */
                     const char *sh = getenv("SHELL");
                     if (!sh) sh = "/bin/sh";

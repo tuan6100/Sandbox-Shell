@@ -1,31 +1,74 @@
 
+/**
+ * ============================================================================
+ * Trie-Based Autocomplete Engine Implementation
+ * ============================================================================
+ *
+ * This module implements a Radix / Prefix Tree (Trie) tailored for fast
+ * interactive Tab-completion in SandboxShell.
+ *
+ * Data Structures & Memory Layout:
+ *   - TrieNode: Each node contains an array of 256 child pointers corresponding
+ *     to all 8-bit unsigned char values (0..255), natively supporting UTF-8
+ *     multibyte character sequences without special branching logic.
+ *   - StringVec: A geometrically expanding dynamic array (16 -> 32 -> 64 ...)
+ *     accumulating matching word pointers during Depth-First Search traversals.
+ * ============================================================================
+ */
+
 #include "autocomplete.h"
 
-#include <dirent.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <dirent.h>   /* opendir, readdir, closedir, struct dirent: directory scanning */
+#include <stdio.h>    /* snprintf: formatted string creation                          */
+#include <stdlib.h>   /* calloc, malloc, realloc, free, getenv: memory management     */
+#include <string.h>   /* strdup, strndup, strlen, strtok_r, memcpy: string parsing    */
+#include <sys/stat.h> /* struct stat: file metadata structures                        */
+#include <unistd.h>   /* access, X_OK: executable permission testing                  */
 
-/* Trie internals: full 256-byte alphabet for UTF-8 support */
+/** Alphabet size for 8-bit byte-indexed trie nodes */
 #define AC_ALPHA_SIZE 256
 #define AC_CHAR_OFFSET 0
 
+/**
+ * @struct TrieNode
+ * @brief Internal node in the 256-ary prefix trie.
+ *
+ * @var TrieNode::children
+ *   Array of 256 child node pointers indexed directly by unsigned char values.
+ * @var TrieNode::is_end
+ *   Flag set to 1 if a registered word terminates at this node.
+ */
 typedef struct TrieNode {
     struct TrieNode *children[AC_ALPHA_SIZE];
     int is_end; /* 1 if a complete word ends here */
 } TrieNode;
 
+/**
+ * @struct Autocomplete
+ * @brief Concrete structure wrapping the trie root node.
+ */
 struct Autocomplete {
     TrieNode *root;
 };
 
+/**
+ * @brief Allocate a zero-initialized TrieNode on the heap.
+ * @return Pointer to new TrieNode.
+ */
 static TrieNode *trie_node_create(void) {
     TrieNode *node = calloc(1, sizeof(TrieNode));
     return node; /* children and is_end are zero-initialised by calloc */
 }
 
+/**
+ * @brief Recursively free a TrieNode and all of its descendants.
+ * @param node Root of sub-trie to destroy.
+ */
 static void trie_node_destroy(TrieNode *node) {
     if (!node) return;
     for (int i = 0; i < AC_ALPHA_SIZE; i++) {
@@ -34,6 +77,11 @@ static void trie_node_destroy(TrieNode *node) {
     free(node);
 }
 
+/**
+ * @brief Insert a word into the trie.
+ * @param root Trie root node.
+ * @param word String to insert.
+ */
 static void trie_insert(TrieNode *root, const char *word) {
     if (!root || !word) return;
     TrieNode *cur = root;
@@ -49,8 +97,10 @@ static void trie_insert(TrieNode *root, const char *word) {
 }
 
 /**
- * Walk the trie down to the node that represents @p prefix.
- * Returns NULL if the prefix is not in the trie at all.
+ * @brief Walk the trie down to the node representing the prefix.
+ * @param root   Trie root node.
+ * @param prefix Prefix string.
+ * @return Pointer to node at end of prefix, or NULL if prefix does not exist.
  */
 static TrieNode *trie_find_prefix_node(TrieNode *root, const char *prefix) {
     TrieNode *cur = root;
@@ -64,12 +114,21 @@ static TrieNode *trie_find_prefix_node(TrieNode *root, const char *prefix) {
     return cur;
 }
 
+/**
+ * @struct StringVec
+ * @brief Dynamic array of string pointers for collecting query results.
+ */
 typedef struct {
     char **data;
     int count;
     int capacity;
 } StringVec;
 
+/**
+ * @brief Append a string pointer to a StringVec, doubling capacity as needed.
+ * @param v Dynamic string vector.
+ * @param s String pointer to push.
+ */
 static void vec_push(StringVec *v, char *s) {
     if (v->count >= v->capacity) {
         int new_cap = v->capacity ? v->capacity * 2 : 16;
@@ -82,9 +141,13 @@ static void vec_push(StringVec *v, char *s) {
 }
 
 /**
- * DFS from @p node, accumulating complete words into @p vec.
- * @p buf holds the current prefix so far (NUL-terminated); @p depth is the
- * number of characters appended below the initial prefix node.
+ * @brief Recursive Depth-First Search (DFS) collecting all complete words under a node.
+ *
+ * @param node     Current trie node in traversal.
+ * @param buf      Accumulator buffer holding the current word path.
+ * @param depth    Current character depth in buffer.
+ * @param buf_size Maximum capacity of accumulator buffer.
+ * @param vec      Output StringVec collecting discovered words.
  */
 static void dfs_collect(TrieNode *node, char *buf, int depth, int buf_size, StringVec *vec) {
     if (!node) return;

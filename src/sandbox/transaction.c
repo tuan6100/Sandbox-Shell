@@ -1,12 +1,35 @@
+/**
+ * ============================================================================
+ * Transaction Logging Subsystem Implementation
+ * ============================================================================
+ *
+ * This module tracks and manages file mutations within SandboxShell.
+ * Recorded transactions can be individually applied, batch committed with user
+ * confirmation, or rolled back either entirely or to designated savepoints.
+ * ============================================================================
+ */
+
 #include "transaction.h"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <time.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <errno.h>     /* errno: error number tracking                           */
+#include <stdio.h>     /* printf, fprintf, fgets, perror, snprintf: I/O          */
+#include <stdlib.h>    /* malloc, free, system: dynamic memory & shell execution */
+#include <string.h>    /* strncpy, strcmp, strcspn: string manipulation          */
+#include <sys/stat.h>  /* stat, struct stat: file status checking                */
+#include <sys/types.h> /* size_t, time_t: system scalar types                    */
+#include <time.h>      /* time: epoch time acquisition                           */
+#include <unistd.h>    /* POSIX API constants and helpers                        */
+
+/**
+ * ============================================================================
+ * Function Implementations
+ * ============================================================================
+ */
 
 TransactionLog *TransactionLog_create(int max_operations) {
     TransactionLog *log = malloc(sizeof(TransactionLog));

@@ -1,12 +1,27 @@
+/**
+ * ============================================================================
+ * Lexical Tokenizer & Expander Implementation
+ * ============================================================================
+ *
+ * This module lexes shell command lines, handling quoting, parameter expansion,
+ * and POSIX command substitution $() via inter-process pipes.
+ * ============================================================================
+ */
+
 #define _GNU_SOURCE
 #include "tokenizer.h"
 
-#include <ctype.h>
-#include <errno.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <ctype.h>    /* isalpha, isdigit, isalnum: ASCII character testing    */
+#include <errno.h>    /* errno: error reporting for system calls               */
+#include <stdlib.h>   /* malloc, realloc, free, getenv, strdup: memory & env   */
+#include <string.h>   /* memcpy, strlen: raw memory and string manipulation    */
+#include <sys/wait.h> /* waitpid: process synchronization and status collection */
+#include <unistd.h>   /* pipe, fork, dup2, execl, _exit, read, close: IPC & OS */
 
 Tokenizer Tokenizer_new(const char *input) {
     Tokenizer tokenizer;
@@ -15,7 +30,12 @@ Tokenizer Tokenizer_new(const char *input) {
     return tokenizer;
 }
 
-/* Helper: duplicate exactly [start, end) as a NUL-terminated string. */
+/**
+ * @brief Duplicate a character range [start, end) into a heap-allocated NUL-terminated string.
+ * @param start Pointer to start of range (inclusive).
+ * @param end   Pointer to end of range (exclusive).
+ * @return Heap-allocated string, or NULL on allocation error.
+ */
 static char *dup_range(const char *start, const char *end) {
     size_t len = (size_t)(end - start);
     char *s = malloc(len + 1);
@@ -26,7 +46,26 @@ static char *dup_range(const char *start, const char *end) {
     return s;
 }
 
-/* Run command via /bin/sh, capture stdout and strip trailing newlines. */
+/**
+ * @brief Execute a command substitution $(cmd) in a child shell and capture stdout.
+ *
+ * POSIX Algorithm & Kernel Mechanics:
+ *   1. Creates an inter-process pipe via pipe(2), allocating descriptors:
+ *      - pfd[0]: Read end
+ *      - pfd[1]: Write end
+ *   2. Forks child process via fork(2):
+ *      - Child: Closes read end pfd[0]. Replaces STDOUT_FILENO with write end pfd[1]
+ *        using dup2(2). Closes pfd[1]. Executes `/bin/sh -c "<cmd>"` via execl(3).
+ *        If execution fails, terminates immediately via _exit(127).
+ *      - Parent: Closes write end pfd[1]. Enters loop reading stdout from pfd[0]
+ *        into dynamically reallocating memory buffer.
+ *   3. Collects child exit status via waitpid(2) to prevent zombie processes.
+ *   4. Strips trailing newline characters ('\n') per POSIX $() specification.
+ *   5. NUL-terminates and returns captured output string.
+ *
+ * @param cmd Inner command string to execute.
+ * @return Captured stdout output as heap string. Caller must free().
+ */
 static char *expand_cmd_sub(const char *cmd) {
     if (!cmd || !*cmd) return strdup("");
 
@@ -85,7 +124,19 @@ static char *expand_cmd_sub(const char *cmd) {
     return buf;
 }
 
-/* Parse $(...) command substitution, extracting inner command. */
+/**
+ * @brief Scan nested parentheses in $(...) to extract command string.
+ *
+ * Algorithm:
+ *   1. Maintains nesting depth counter (initialized to 1).
+ *   2. Scans forward tracking embedded single-quotes, double-quotes, and escape characters
+ *      so that parentheses inside quoted strings are not counted as delimiters.
+ *   3. When matching closing ')' brings depth to 0, returns accumulated command string.
+ *   4. Advances caller's input pointer `*pp`.
+ *
+ * @param pp Pointer to cursor within input string.
+ * @return Extracted inner command string.
+ */
 static char *scan_cmd_sub(const char **pp) {
     const char *p = *pp;
     int depth = 1;
@@ -147,7 +198,19 @@ static char *scan_cmd_sub(const char **pp) {
 #undef CSUB_APPEND
 }
 
-/* Scan double-quoted region and perform variable/command expansion. */
+/**
+ * @brief Scan double-quoted string region and evaluate escapes, variables, and commands.
+ *
+ * Algorithm:
+ *   1. Scans until closing unescaped double-quote ('"').
+ *   2. Resolves escape sequences (\", \\, \$, \n, \t).
+ *   3. Evaluates `$()` via `scan_cmd_sub()` and `expand_cmd_sub()`.
+ *   4. Evaluates `${VAR}` and `$VAR` via getenv(3).
+ *   5. Advances `*pp` past closing quote and returns expanded string.
+ *
+ * @param pp Pointer to cursor within input string.
+ * @return Expanded string. Caller must free().
+ */
 static char *expand_dquote(const char **pp) {
     size_t cap = 256;
     char *buf = malloc(cap);

@@ -1,7 +1,21 @@
+/**
+ * ============================================================================
+ * Command-Line Argument Parser Implementation
+ * ============================================================================
+ *
+ * Implements flag extraction and user help formatting for SandboxShell.
+ * ============================================================================
+ */
+
 #include "cli_args.h"
 
-#include <stdio.h>
-#include <string.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <stdio.h>  /* printf, fprintf: formatted console output */
+#include <string.h> /* strcmp: flag token comparison             */
 
 CliArgs cli_args_parse(int argc, char **argv) {
     CliArgs args;
@@ -53,7 +67,8 @@ void cli_args_print_usage(const char *prog) {
     printf("      Print this help and exit.\n\n");
     printf("Built-in shell commands:\n");
     printf("  cd [<dir>]            Change working directory (default: $HOME).\n");
-    printf("  commit                Commit all pending sandbox changes.\n");
+    printf("  commit                Commit pending sandbox changes.\n");
+    printf("  status                Show pending sandbox changes.\n");
     printf("  rollback              Discard all pending sandbox changes.\n");
     printf("  savepoint             Create a named rollback point.\n");
     printf("  exit                  Exit the shell.\n");

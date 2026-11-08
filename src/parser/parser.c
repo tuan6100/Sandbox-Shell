@@ -1,8 +1,27 @@
+/**
+ * ============================================================================
+ * Command Grammar Parser Implementation
+ * ============================================================================
+ *
+ * Constructs linked command execution pipelines with associated standard I/O
+ * redirections (<, >, >>) and command sequence separators.
+ * ============================================================================
+ */
+
 #include "parser.h"
 
-#include <stdlib.h>
-#include <string.h>
+/*
+ * ----------------------------------------------------------------------------
+ * System & Standard Header Dependencies
+ * ----------------------------------------------------------------------------
+ */
+#include <stdlib.h> /* malloc, free: dynamic AST node allocation */
+#include <string.h> /* memset: memory zeroing                    */
 
+/**
+ * @brief Allocate and zero-initialize a single Command AST node.
+ * @return Pointer to new Command, or NULL on allocation failure.
+ */
 static Command *alloc_command(void) {
     Command *cmd = malloc(sizeof(Command));
     if (!cmd) return NULL;
@@ -99,15 +118,13 @@ done:
 
 void free_commands(Command *cmd) {
     while (cmd) {
-        /* Free each argument string */
-        for (int i = 0; i < cmd->argc; i++)
-            free((char *)cmd->args[i]);
-
+        Command *next = cmd->next;
+        for (int i = 0; i < cmd->argc; i++) {
+            free((void *)cmd->args[i]);
+        }
         free(cmd->redir_in);
         free(cmd->redir_out);
         free(cmd->redir_append);
-
-        Command *next = cmd->next;
         free(cmd);
         cmd = next;
     }
