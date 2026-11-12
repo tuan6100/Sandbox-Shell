@@ -470,7 +470,12 @@ static int copy_file_native(const char *src, const char *dst) {
 
     if (ok) {
         struct stat st;
-        if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
+        if (stat(src, &st) == 0) {
+            chmod(dst, st.st_mode & 0777);
+            if (chown(dst, st.st_uid, st.st_gid) != 0) {
+                /* Best-effort ownership preservation when running as root */
+            }
+        }
     }
     return ok ? 0 : -1;
 }
@@ -756,25 +761,6 @@ int Sandbox_apply_conflict_merge(const char *src, const char *dst, SbConflictRes
     return apply_file_commit(src, dst, res, 1);
 }
 
-/* mkdir -p for real-FS parent directories during commit */
-static int commit_mkdir_p(const char *path) {
-    char tmp[4096];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    size_t len = strlen(tmp);
-    if (len > 0 && tmp[len - 1] == '/') tmp[len - 1] = '\0';
-
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-            *p = '/';
-        }
-    }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-    return 0;
-}
-
 /* nftw walk state */
 
 /* PendingList body — forward-declared as opaque in sandbox.h */
@@ -822,6 +808,43 @@ static struct {
     int filter_count;
 } s_walk;
 
+/* mkdir -p for real-FS parent directories during commit */
+static int commit_mkdir_p(const char *path) {
+    char tmp[4096];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    size_t len = strlen(tmp);
+    if (len > 0 && tmp[len - 1] == '/') tmp[len - 1] = '\0';
+
+    uid_t parent_uid = getuid();
+    gid_t parent_gid = getgid();
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            struct stat pst;
+            if (stat(tmp, &pst) == 0) {
+                parent_uid = pst.st_uid;
+                parent_gid = pst.st_gid;
+            } else if (mkdir(tmp, 0755) == 0) {
+                if (chown(tmp, parent_uid, parent_gid) != 0) {}
+            } else if (errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    struct stat fst;
+    if (stat(tmp, &fst) != 0) {
+        if (mkdir(tmp, 0755) == 0) {
+            if (chown(tmp, parent_uid, parent_gid) != 0) {}
+        } else if (errno != EEXIST) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static SbConflictResolution get_conflict_res(const char *real_path) {
     if (s_walk.active_list) {
         for (int i = 0; i < s_walk.active_list->count; i++) {
@@ -856,12 +879,12 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
     const char *real_path = fpath + s_overlay_prefix_len;
     if (!real_path || real_path[0] != '/') return 0;
 
-    /* Directories: ensure the real counterpart exists */
+    /* Directories are created on demand when committing files inside them
+     * (see commit_mkdir_p(parent) below). Never create directories on the
+     * real filesystem duringFTW_D/FTW_DP walks, as Sandbox_collect_pending()
+     * (used by 'status') also walks the upper tree and pre_populate_upper_dirs()
+     * creates stub directories that must not leak to the host. */
     if (typeflag == FTW_D || typeflag == FTW_DP) {
-        /* Skip root of the upper tree itself */
-        if (real_path[0] == '/' && real_path[1] == '\0') return 0;
-        if (!s_walk.print_only)
-            commit_mkdir_p(real_path);
         return 0;
     }
 
@@ -884,16 +907,10 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
         snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename + 4);
 
         if (s_walk.collect_mode) {
-            const char *dir_end = strrchr(real_path, '/');
-            if (dir_end) {
-                char real_target[4096];
-                size_t dir_len = (size_t)(dir_end - real_path) + 1;
-                snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename + 4);
-                pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_target, NULL, 0);
-            }
+            pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_target, NULL, 0);
             return 0;
         }
-        if (!walk_filter_pass(real_path)) return 0;
+        if (!walk_filter_pass(real_target)) return 0;
         if (s_walk.print_only) {
             printf("  [DELETE] %s\n", real_target);
             return 0;
@@ -929,12 +946,21 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
         return 0;
     }
 
+    /* Skip runtime sockets, FIFOs, and non-regular device nodes (e.g. UNIX sockets in ~/.local/share) */
+    if (typeflag == FTW_F && !S_ISREG(sb->st_mode)) return 0;
+
     /* Regular file or symlink: copy to real FS */
     struct stat real_st;
-    int is_new = (stat(real_path, &real_st) != 0);
+    int is_new = ((typeflag == FTW_SL ? lstat(real_path, &real_st) : stat(real_path, &real_st)) != 0);
     int is_conflict = 0;
 
-    if (!is_new && typeflag != FTW_SL) {
+    if (!is_new && typeflag == FTW_SL) {
+        char up_lnk[4096], rl_lnk[4096];
+        ssize_t un = readlink(fpath, up_lnk, sizeof(up_lnk) - 1);
+        ssize_t rn = readlink(real_path, rl_lnk, sizeof(rl_lnk) - 1);
+        if (un > 0 && un == rn && memcmp(up_lnk, rl_lnk, (size_t)un) == 0)
+            return 0;
+    } else if (!is_new && typeflag != FTW_SL) {
         uint32_t upper_hash = crc32_file(fpath);
         uint32_t real_hash = crc32_file(real_path);
         if (upper_hash == real_hash) return 0;

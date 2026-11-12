@@ -234,9 +234,13 @@ static void pre_populate_upper_dirs(const char *real_dir, const char *upper_dir,
         if (lstat(src, &st) != 0) continue;
 
         if (S_ISDIR(st.st_mode)) {
-            /* Directory: create stub and recurse */
-            if (mkdir(dst, 0777) != 0 && errno != EEXIST) continue;
-            chmod(dst, 0777);
+            /* Directory: create stub and recurse.
+             * Preserve restrictive permissions (e.g. 0700 on ~/.ssh, ~/.gnupg)
+             * when the directory is owned by the mapped user (uid 0 in userns),
+             * while granting 0777 for unmapped host-root directories (uid 65534). */
+            mode_t mode = (st.st_uid == 0) ? ((st.st_mode & 0777) | 0700) : 0777;
+            if (mkdir(dst, mode) != 0 && errno != EEXIST) continue;
+            chmod(dst, mode);
             pre_populate_upper_dirs(src, dst, depth - 1);
         }
     }
@@ -244,43 +248,61 @@ static void pre_populate_upper_dirs(const char *real_dir, const char *upper_dir,
 }
 
 /**
+ * @brief Return 1 if `path` equals `prefix` or is a descendant inside `prefix`.
+ */
+static int is_path_under(const char *path, const char *prefix) {
+    if (!path || !prefix || !prefix[0]) return 0;
+    size_t plen = strlen(prefix);
+    while (plen > 1 && prefix[plen - 1] == '/') plen--;
+    if (strncmp(path, prefix, plen) != 0) return 0;
+    return (path[plen] == '\0' || path[plen] == '/');
+}
+
+/**
  * @brief Mount an OverlayFS filesystem over a system directory.
  *
  * Algorithm:
  *   1. Validates that `real_dir` exists and is a valid directory via `stat()`.
- *   2. Constructs paths for `upperdir` and `workdir` inside `sandbox_root`:
+ *   2. Constructs paths for `upperdir` and per-process `workdir` inside `sandbox_root`:
  *      - `upper` = `<sandbox_root>/upper<real_dir>`
- *      - `work`  = `<sandbox_root>/.work<real_dir>`
+ *      - `work`  = `<sandbox_root>/.work/<pid><real_dir>`
  *   3. Pre-creates directories recursively using `ovl_mkdir_p()`.
  *   4. Pre-creates stub hierarchy in the upper layer using `pre_populate_upper_dirs()`
- *      to ensure unprivileged write operations succeed during copy-up.
+ *      when running in an unprivileged user namespace.
  *   5. Attempts primary mount:
  *      - Options: `lowerdir=<real_dir>,upperdir=<upper>,workdir=<work>,userxattr`
- *      - `userxattr`: Linux 5.11+ option allowing OverlayFS extended attributes
- *        (`user.overlay.*`) to be stored in unprivileged user namespaces.
  *   6. Fallback mount:
- *      - If primary mount fails, attempts mount without `userxattr` (for root or
- *        kernels where userxattr is unsupported).
+ *      - If primary mount fails, attempts mount without `userxattr`.
  *   7. Returns 0 on success, -1 on failure.
  *
- * @param sandbox_root  Path to the sandbox root directory.
- * @param real_dir      Host directory to overlay (e.g. "/usr", "/etc").
+ * @param sandbox_root   Path to the sandbox root directory.
+ * @param real_dir       Host directory to overlay (e.g. "/usr", "/etc").
+ * @param is_userns      1 if running inside an unprivileged user namespace, 0 if real root.
  * @return 0 on success, -1 on failure.
  */
-static int mount_overlay(const char *sandbox_root, const char *real_dir) {
+static int mount_overlay(const char *sandbox_root, const char *real_dir, int is_userns) {
     struct stat st;
     if (stat(real_dir, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
 
     char upper[8192], work[8192];
     snprintf(upper, sizeof(upper), "%s/upper%s", sandbox_root, real_dir);
-    snprintf(work, sizeof(work), "%s/.work%s", sandbox_root, real_dir);
+    /* Use a per-process workdir so concurrent mounts or backgrounded apps
+     * never unlink each other's active workdir/work dentry in the kernel. */
+    snprintf(work, sizeof(work), "%s/.work/%d%s", sandbox_root, (int)getpid(), real_dir);
+
+    struct stat ust;
+    int need_prepopulate = (stat(upper, &ust) != 0);
 
     ovl_mkdir_p(upper);
     ovl_mkdir_p(work);
 
-    /* Pre-create upper dirs BEFORE mount so copy-up is never triggered
-     * on directories owned by host-root.                                 */
-    pre_populate_upper_dirs(real_dir, upper, 3);
+    /* Pre-create upper dirs BEFORE mount when inside an unprivileged user
+     * namespace so copy-up is never triggered on directories owned by
+     * unmapped host-root (65534). When running as real root (is_userns == 0),
+     * skip pre-population so user directories keep their native ownership. */
+    if (is_userns && need_prepopulate) {
+        pre_populate_upper_dirs(real_dir, upper, 3);
+    }
 
     char opts[20480];
     /* userxattr is required for unprivileged user-namespace overlay (>=5.11) */
@@ -313,22 +335,7 @@ static int mount_overlay(const char *sandbox_root, const char *real_dir) {
 static int mount_tmpfs(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-    return mount("tmpfs", path, "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=0755");
-}
-
-/**
- * @brief Determine whether a path resides on Windows DrvFS mounts in WSL.
- *
- * Rationale:
- *   WSL maps Windows drive letters under `/mnt/<c,d,...>`. DrvFS does not support
- *   Linux OverlayFS extended attributes or standard POSIX filesystem semantics.
- *   These paths cannot use OverlayFS and must be isolated using recursive bind-mounts.
- *
- * @param cwd  Path to test.
- * @return 1 if path starts with "/mnt/"; 0 otherwise.
- */
-static int cwd_needs_bind_mount(const char *cwd) {
-    return strncmp(cwd, "/mnt/", 5) == 0;
+    return mount("tmpfs", path, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
 }
 
 /**
@@ -378,48 +385,132 @@ static int bind_mount_sandbox(const char *sandbox_root, const char *real_dir) {
 static const char FAKE_SUDO[] =
     "#!/bin/sh\n"
     "# sandboxshell fake sudo\n"
-    "# Inside the user namespace we are already UID 0.\n"
-    "# Strip common flags and exec the real command.\n"
+    "SHELL_MODE=0\n"
+    "SUDO_USER_TARGET=\"\"\n"
     "while [ $# -gt 0 ]; do\n"
     "    case \"$1\" in\n"
-    "        -E|-n|-H|-k|-K) shift ;;\n"
-    "        -u|-g|-r|-t|-p|-c|-h|-P) shift; shift 2>/dev/null || shift ;;\n"
-    "        -i|-s) shift; exec \"${SHELL:-/bin/sh}\" \"$@\" ;;\n"
+    "        -E|-n|-H|-k|-K|-v|-V|-A|-b|-P|-S) shift ;;\n"
+    "        -u) shift; if [ $# -gt 0 ]; then SUDO_USER_TARGET=\"$1\"; shift; fi ;;\n"
+    "        -g|-r|-t|-p|-c|-h|-C|-D|-R|-T|-U) shift; [ $# -gt 0 ] && shift ;;\n"
+    "        -i|-s) shift; SHELL_MODE=1 ;;\n"
     "        --) shift; break ;;\n"
     "        -*) shift ;;\n"
     "        *) break ;;\n"
     "    esac\n"
     "done\n"
+    "if [ -n \"$SUDO_USER_TARGET\" ] && [ \"$SUDO_USER_TARGET\" != \"root\" ]; then\n"
+    "    if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
+    "        exec \"${0%/*}/runuser\" -u \"$SUDO_USER_TARGET\"\n"
+    "    fi\n"
+    "    exec \"${0%/*}/runuser\" -u \"$SUDO_USER_TARGET\" -- \"$@\"\n"
+    "fi\n"
+    "export USER=root\n"
+    "export LOGNAME=root\n"
+    "if [ \"$(id -u)\" != \"0\" ]; then\n"
+    "    if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
+    "        exec unshare -U -r -- \"${SHELL:-/bin/sh}\"\n"
+    "    fi\n"
+    "    exec unshare -U -r -- \"$@\"\n"
+    "fi\n"
+    "if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
+    "    exec \"${SHELL:-/bin/sh}\"\n"
+    "fi\n"
     "exec \"$@\"\n";
 
 /**
- * @brief Install fake sudo wrapper script into <sandbox_root>/.sandbox_bin and prepend to PATH.
+ * @brief POSIX-shell wrapper embedded as fake su / runuser shim in user namespaces.
  *
- * Algorithm:
- *   1. Formats bin directory path `<sandbox_root>/.sandbox_bin`.
- *   2. Creates directory with `ovl_mkdir_p()`.
- *   3. Creates executable script file `<sandbox_root>/.sandbox_bin/sudo` with permissions 0755.
- *   4. Writes `FAKE_SUDO` template string and closes file descriptor.
- *   5. Retrieves current `PATH` environment variable.
- *   6. Prepends `<sandbox_root>/.sandbox_bin` to `PATH` via `setenv(..., 1)` so all child
- *      processes locate the shim before the real `/usr/bin/sudo`.
- *
- * @param sandbox_root  Path to the sandbox root directory.
+ * Inside an unprivileged user namespace (CLONE_NEWUSER), the kernel forces
+ * /proc/self/setgroups to "deny" and only maps the caller's single host UID/GID
+ * to container UID/GID 0. Consequently, real /usr/bin/su and /usr/bin/runuser
+ * fail with "cannot set groups: Operation not permitted". This shim maps the
+ * requested user's UID/GID via a nested user namespace (unshare -U --map-user)
+ * so processes and interactive shells see the expected non-root UID/GID.
+ */
+static const char FAKE_SU_RUNUSER[] =
+    "#!/bin/sh\n"
+    "# sandboxshell fake su / runuser shim\n"
+    "PROG=\"${0##*/}\"\n"
+    "LOGIN=0\n"
+    "TARGET_USER=\"\"\n"
+    "SHELL_BIN=\"\"\n"
+    "CMD_STR=\"\"\n"
+    "HAS_CMD_STR=0\n"
+    "while [ $# -gt 0 ]; do\n"
+    "    case \"$1\" in\n"
+    "        -|-l|--login) LOGIN=1; shift ;;\n"
+    "        -u|--user) shift; if [ $# -gt 0 ]; then TARGET_USER=\"$1\"; shift; fi ;;\n"
+    "        -s|--shell) shift; if [ $# -gt 0 ]; then SHELL_BIN=\"$1\"; shift; fi ;;\n"
+    "        -c|--command|--session-command) shift; if [ $# -gt 0 ]; then CMD_STR=\"$1\"; HAS_CMD_STR=1; shift; fi ;;\n"
+    "        -g|--group|-G|--supp-group) shift; [ $# -gt 0 ] && shift ;;\n"
+    "        -m|-p|--preserve-environment|-P|-f|--fast|-w|--whitelist-environment) shift ;;\n"
+    "        --) shift; break ;;\n"
+    "        -*) shift ;;\n"
+    "        *) if [ -z \"$TARGET_USER\" ]; then TARGET_USER=\"$1\"; shift; else break; fi ;;\n"
+    "    esac\n"
+    "done\n"
+    "[ -z \"$TARGET_USER\" ] && TARGET_USER=\"root\"\n"
+    "TARGET_UID=$(id -u \"$TARGET_USER\" 2>/dev/null)\n"
+    "TARGET_GID=$(id -g \"$TARGET_USER\" 2>/dev/null)\n"
+    "if [ -z \"$TARGET_UID\" ]; then\n"
+    "    echo \"$PROG: user $TARGET_USER does not exist\" >&2\n"
+    "    exit 1\n"
+    "fi\n"
+    "PW_ENTRY=$(getent passwd \"$TARGET_USER\" 2>/dev/null)\n"
+    "USER_HOME=$(printf '%s' \"$PW_ENTRY\" | cut -d: -f6)\n"
+    "USER_SHELL=$(printf '%s' \"$PW_ENTRY\" | cut -d: -f7)\n"
+    "if [ -z \"$SHELL_BIN\" ]; then\n"
+    "    if [ -n \"$SHELL\" ] && [ -x \"$SHELL\" ]; then\n"
+    "        SHELL_BIN=\"$SHELL\"\n"
+    "    elif [ -n \"$USER_SHELL\" ] && [ -x \"$USER_SHELL\" ]; then\n"
+    "        SHELL_BIN=\"$USER_SHELL\"\n"
+    "    else\n"
+    "        SHELL_BIN=\"/bin/sh\"\n"
+    "    fi\n"
+    "fi\n"
+    "export USER=\"$TARGET_USER\"\n"
+    "export LOGNAME=\"$TARGET_USER\"\n"
+    "[ -n \"$USER_HOME\" ] && export HOME=\"$USER_HOME\"\n"
+    "if [ \"$LOGIN\" -eq 1 ] && [ -n \"$USER_HOME\" ] && [ -d \"$USER_HOME\" ]; then\n"
+    "    cd \"$USER_HOME\" 2>/dev/null || true\n"
+    "fi\n"
+    "CUR_UID=$(id -u)\n"
+    "if [ \"$CUR_UID\" = \"$TARGET_UID\" ]; then\n"
+    "    [ \"$HAS_CMD_STR\" -eq 1 ] && exec \"$SHELL_BIN\" -c \"$CMD_STR\"\n"
+    "    [ $# -gt 0 ] && exec \"$@\"\n"
+    "    exec \"$SHELL_BIN\"\n"
+    "elif [ \"$TARGET_UID\" = \"0\" ]; then\n"
+    "    [ \"$HAS_CMD_STR\" -eq 1 ] && exec unshare -U -r -- \"$SHELL_BIN\" -c \"$CMD_STR\"\n"
+    "    [ $# -gt 0 ] && exec unshare -U -r -- \"$@\"\n"
+    "    exec unshare -U -r -- \"$SHELL_BIN\"\n"
+    "else\n"
+    "    [ \"$HAS_CMD_STR\" -eq 1 ] && exec unshare -U --map-user=\"$TARGET_UID\" --map-group=\"$TARGET_GID\" -- \"$SHELL_BIN\" -c \"$CMD_STR\"\n"
+    "    [ $# -gt 0 ] && exec unshare -U --map-user=\"$TARGET_UID\" --map-group=\"$TARGET_GID\" -- \"$@\"\n"
+    "    exec unshare -U --map-user=\"$TARGET_UID\" --map-group=\"$TARGET_GID\" -- \"$SHELL_BIN\"\n"
+    "fi\n";
+
+static void write_shim_script(const char *bin_dir, const char *name, const char *content, size_t len) {
+    char dest[8192];
+    snprintf(dest, sizeof(dest), "%s/%s", bin_dir, name);
+    int fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) return;
+    write(fd, content, len);
+    close(fd);
+}
+
+/**
+ * @brief Install fake sudo/su/runuser wrapper scripts into <sandbox_root>/.sandbox_bin and prepend to PATH.
  */
 static void install_fake_sudo(const char *sandbox_root) {
-    /* Place the wrapper in a hidden infrastructure directory that is
+    /* Place the wrappers in a hidden infrastructure directory that is
      * excluded from commit walks (see sandbox_walk_cb skip list). */
     char bin_dir[8192];
     snprintf(bin_dir, sizeof(bin_dir), "%s/.sandbox_bin", sandbox_root);
     ovl_mkdir_p(bin_dir);
 
-    char dest[8192];
-    snprintf(dest, sizeof(dest), "%s/sudo", bin_dir);
-
-    int fd = open(dest, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-    if (fd < 0) return;
-    write(fd, FAKE_SUDO, sizeof(FAKE_SUDO) - 1);
-    close(fd);
+    write_shim_script(bin_dir, "sudo", FAKE_SUDO, sizeof(FAKE_SUDO) - 1);
+    write_shim_script(bin_dir, "su", FAKE_SU_RUNUSER, sizeof(FAKE_SU_RUNUSER) - 1);
+    write_shim_script(bin_dir, "runuser", FAKE_SU_RUNUSER, sizeof(FAKE_SU_RUNUSER) - 1);
 
     /* Prepend .sandbox_bin to PATH so every subprocess finds it first */
     const char *cur_path = getenv("PATH");
@@ -496,36 +587,89 @@ int Container_enter(Container *c) {
     if (flags & CLONE_NEWUSER)
         setup_id_maps(real_uid, real_gid);
 
+    int is_userns = (flags & CLONE_NEWUSER) ? 1 : 0;
+
+    /* Resolve the logical/virtual CWD before mounting overlays.
+     * If the parent shell cd'd into a sandbox-only directory (under
+     * <sandbox_root>/upper<virt> or <sandbox_root><virt>), recover <virt>. */
+    char raw_cwd[4096] = {0};
+    char virt_cwd[4096] = {0};
+    if (getcwd(raw_cwd, sizeof(raw_cwd)) != NULL) {
+        size_t rlen = strlen(c->sandbox_root);
+        if (rlen > 0 && strncmp(raw_cwd, c->sandbox_root, rlen) == 0) {
+            const char *after = raw_cwd + rlen;
+            if (strncmp(after, "/upper/", 7) == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 6);
+            } else if (strcmp(after, "/upper") == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "/");
+            } else if (after[0] == '/') {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after);
+            } else {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", raw_cwd);
+            }
+        } else {
+            snprintf(virt_cwd, sizeof(virt_cwd), "%s", raw_cwd);
+        }
+    }
+
     /* Set up mount namespace overlayfs */
     if (c->can_newns && c->sandbox_root[0] != '\0') {
         /* Make mounts private to prevent host mount event leakage/propagation */
         mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
 
-        install_fake_sudo(c->sandbox_root);
+        if (is_userns) {
+            install_fake_sudo(c->sandbox_root);
+        }
+
+        const char *mounted_roots[16];
+        int n_mounted = 0;
+
+        /* When running as root, overlay /root and /home so all user directories are sandboxed */
+        if (real_uid == 0) {
+            if (mount_overlay(c->sandbox_root, "/root", is_userns) == 0)
+                mounted_roots[n_mounted++] = "/root";
+            if (mount_overlay(c->sandbox_root, "/home", is_userns) == 0)
+                mounted_roots[n_mounted++] = "/home";
+        }
 
         const char *home = getenv("HOME");
         if (home && home[0] == '/') {
-            mount_overlay(c->sandbox_root, home);
+            int home_covered = 0;
+            for (int i = 0; i < n_mounted; i++) {
+                if (is_path_under(home, mounted_roots[i])) {
+                    home_covered = 1;
+                    break;
+                }
+            }
+            if (!home_covered && mount_overlay(c->sandbox_root, home, is_userns) == 0) {
+                mounted_roots[n_mounted++] = home;
+            }
         }
 
-        /* When running as root, also overlay /home so user directories are sandboxed */
-        if (real_uid == 0) {
-            mount_overlay(c->sandbox_root, "/home");
+        if (mount_overlay(c->sandbox_root, "/usr", is_userns) == 0) {
+            mounted_roots[n_mounted++] = "/usr";
+        } else if (mount_overlay(c->sandbox_root, "/usr/local", is_userns) == 0) {
+            mounted_roots[n_mounted++] = "/usr/local";
         }
 
-        if (mount_overlay(c->sandbox_root, "/usr") != 0) {
-            mount_overlay(c->sandbox_root, "/usr/local");
-        }
+        if (mount_overlay(c->sandbox_root, "/opt", is_userns) == 0)
+            mounted_roots[n_mounted++] = "/opt";
+        if (mount_overlay(c->sandbox_root, "/etc", is_userns) == 0)
+            mounted_roots[n_mounted++] = "/etc";
+        if (mount_overlay(c->sandbox_root, "/var/lib", is_userns) == 0)
+            mounted_roots[n_mounted++] = "/var/lib";
+        if (mount_overlay(c->sandbox_root, "/var/cache", is_userns) == 0)
+            mounted_roots[n_mounted++] = "/var/cache";
 
-        mount_overlay(c->sandbox_root, "/opt");
-        mount_overlay(c->sandbox_root, "/etc");
-        mount_overlay(c->sandbox_root, "/var/lib");
-
-        /* Volatile memory-backed temporary paths */
+        /* Volatile memory-backed temporary paths.
+         * NOTE: Do NOT mount tmpfs over /var/cache as package managers (dnf, apt)
+         * store large repodata, solv blobs, and packages there exceeding tmpfs RAM limits.
+         * NOTE: Do NOT mount tmpfs over /run (or /var/run) because host services
+         * and daemons expose UNIX domain communication sockets there (e.g.
+         * PostgreSQL at /var/run/postgresql, Docker at /var/run/docker.sock,
+         * D-Bus, ssh-agent). Covering /run with a blank tmpfs breaks these clients. */
         static const char *var_tmpfs[] = {
             "/var/log",
-            "/var/cache",
-            "/run",
             NULL
         };
         for (int i = 0; var_tmpfs[i]; i++) {
@@ -534,42 +678,110 @@ int Container_enter(Container *c) {
         /* NOTE: Do NOT mount tmpfs over /tmp or /var/tmp because c->sandbox_root
          * resides in /tmp (e.g. /tmp/sandbox_XXXXXX). Mounting tmpfs over /tmp
          * would hide the sandbox root and break mirror and overlay access. */
-    }
 
-    /* Bind-mount for Windows DrvFS paths or CWD handling */
-    if (c->can_newns && c->sandbox_root[0] != '\0') {
-        char cwd[4096];
-        if (getcwd(cwd, sizeof(cwd)) != NULL) {
-            if (cwd_needs_bind_mount(cwd)) {
-                if (bind_mount_sandbox(c->sandbox_root, cwd) == 0) {
-                    chdir(cwd);
+        /* Mount OverlayFS over CWD if not already covered by an existing mount */
+        if (virt_cwd[0] != '\0') {
+            int cwd_covered = is_path_under(virt_cwd, "/tmp");
+            for (int i = 0; i < n_mounted && !cwd_covered; i++) {
+                if (is_path_under(virt_cwd, mounted_roots[i]))
+                    cwd_covered = 1;
+            }
+
+            if (cwd_covered) {
+                /* Already inside a mounted overlay (e.g. $HOME) or /tmp:
+                 * simply chdir into virt_cwd so current->fs->pwd enters the overlay. */
+                chdir(virt_cwd);
+            } else {
+                /* Find the nearest ancestor of virt_cwd that exists on the host FS
+                 * (equals virt_cwd unless the user cd'd into a newly created sandbox dir). */
+                char mount_target[4096];
+                snprintf(mount_target, sizeof(mount_target), "%s", virt_cwd);
+                struct stat mst;
+                while (mount_target[0] == '/' && mount_target[1] != '\0' &&
+                       (stat(mount_target, &mst) != 0 || !S_ISDIR(mst.st_mode))) {
+                    char *sl = strrchr(mount_target, '/');
+                    if (!sl || sl == mount_target) break;
+                    *sl = '\0';
+                }
+
+                if (mount_overlay(c->sandbox_root, mount_target, is_userns) == 0) {
+                    chdir(virt_cwd);
+                } else if (bind_mount_sandbox(c->sandbox_root, mount_target) == 0) {
+                    chdir(virt_cwd);
                 } else {
-                    /* Fallback to direct chdir into mirror directory */
                     char mirror_cwd[8192];
-                    snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", c->sandbox_root, cwd);
+                    snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", c->sandbox_root, virt_cwd);
                     chdir(mirror_cwd);
                 }
-            } else {
-                /* Non-DrvFS path: if cwd is not already under /tmp, ensure it's overlayed */
-                if (strncmp(cwd, "/tmp", 4) != 0) {
-                    mount_overlay(c->sandbox_root, cwd);
-                }
-                /* Re-enter cwd so current->fs->pwd moves into the mounted layer */
-                chdir(cwd);
             }
         }
-    } else if (c->sandbox_root[0] != '\0') {
+    } else if (c->sandbox_root[0] != '\0' && virt_cwd[0] != '\0') {
         /* No mount namespace available: fallback to direct mirror chdir */
-        char cwd[4096];
-        if (getcwd(cwd, sizeof(cwd)) != NULL) {
-            char mirror_cwd[8192];
-            snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", c->sandbox_root, cwd);
-            chdir(mirror_cwd);
-        }
+        char mirror_cwd[8192];
+        snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", c->sandbox_root, virt_cwd);
+        chdir(mirror_cwd);
     }
 
     if (c->can_newuts)
         sethostname("sandbox", 7);
+
+    /* When running in an unprivileged user namespace, geteuid() inside the container
+     * is 0 (root). Tools that fall back to getpwuid(geteuid()) (such as PostgreSQL's
+     * libpq / psql) assume the username is 'root' if not specified. However, the
+     * host kernel socket credentials (SO_PEERCRED) seen by host daemons via the
+     * inherited UNIX domain sockets are mapped to the host's real UID ($USER).
+     * Setting PGUSER defaults psql to the host username for seamless peer auth. */
+    if (real_uid != 0) {
+        const char *user = getenv("USER");
+        if (user && !getenv("PGUSER")) {
+            setenv("PGUSER", user, 0);
+        }
+    }
+
+    /* Setup Wayland, X11, and audio environment for GUI applications.
+     * When running via sudo or inside containers, WAYLAND_DISPLAY and DISPLAY
+     * are often stripped by PAM or sudoers env_reset. Moreover, when running as
+     * root in WSLg, XDG_RUNTIME_DIR defaults to /run/user/0 (which has mode 0700
+     * and blocks non-root users like tuan from connecting to the Wayland socket).
+     * Detecting active display sockets and configuring permissive runtime
+     * directories ensures GUI apps launch seamlessly as both root and non-root users. */
+    if (access("/mnt/wslg/runtime-dir/wayland-0", F_OK) == 0) {
+        if (!getenv("WAYLAND_DISPLAY")) {
+            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+        }
+        /* In WSLg, /mnt/wslg/runtime-dir is mode 0777. Prefer it over root's
+         * restrictive /run/user/0 so runuser / su sessions can connect. */
+        const char *cur_xdg = getenv("XDG_RUNTIME_DIR");
+        if (!cur_xdg || strcmp(cur_xdg, "/run/user/0") == 0) {
+            setenv("XDG_RUNTIME_DIR", "/mnt/wslg/runtime-dir", 1);
+        }
+    } else {
+        /* Standard Linux Wayland */
+        if (!getenv("WAYLAND_DISPLAY")) {
+            char path[128];
+            snprintf(path, sizeof(path), "/run/user/%u/wayland-0", (unsigned)real_uid);
+            if (access(path, F_OK) == 0 || access("/run/user/0/wayland-0", F_OK) == 0) {
+                setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            }
+        }
+        if (!getenv("XDG_RUNTIME_DIR")) {
+            char path[128];
+            snprintf(path, sizeof(path), "/run/user/%u", (unsigned)real_uid);
+            if (access(path, F_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", path, 1);
+            }
+        }
+    }
+
+    if (!getenv("DISPLAY")) {
+        if (access("/tmp/.X11-unix/X0", F_OK) == 0 || access("/mnt/wslg/.X11-unix/X0", F_OK) == 0) {
+            setenv("DISPLAY", ":0", 1);
+        }
+    }
+
+    if (!getenv("PULSE_SERVER") && access("/mnt/wslg/PulseServer", F_OK) == 0) {
+        setenv("PULSE_SERVER", "unix:/mnt/wslg/PulseServer", 1);
+    }
 
     setenv("SANDBOXSHELL_ACTIVE", "1", 1);
 

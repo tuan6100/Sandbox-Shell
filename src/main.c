@@ -128,10 +128,11 @@ typedef struct {
     char *entries[HISTORY_SIZE]; /* Circular buffer of heap strings */
     int head;                    /* Index of next insertion slot    */
     int count;                   /* Total valid historical entries  */
-    int session_start;           /* Count loaded from file at boot  */
+    int session_added;           /* New entries added this session  */
+    int loading;                 /* 1 while loading from file       */
 } History;
 
-static History g_history = {{NULL}, 0, 0, 0};
+static History g_history = {{NULL}, 0, 0, 0, 0};
 
 /* Build the path to the history file. */
 static const char *history_file_path(void) {
@@ -161,6 +162,8 @@ static void history_push(const char *line) {
     g_history.entries[slot] = strdup(line);
     g_history.head = (slot + 1) % HISTORY_SIZE;
     if (g_history.count < HISTORY_SIZE) g_history.count++;
+    if (!g_history.loading && g_history.session_added < HISTORY_SIZE)
+        g_history.session_added++;
 }
 
 /**
@@ -214,16 +217,16 @@ static void history_load(void) {
     fclose(f);
 
     /* If the file has more lines than HISTORY_SIZE, only load the newest */
+    g_history.loading = 1;
     int start = (nlines > HISTORY_SIZE) ? nlines - HISTORY_SIZE : 0;
     for (int i = start; i < nlines; i++)
         history_push(lines[i]);
+    g_history.loading = 0;
+    g_history.session_added = 0;
 
     for (int i = 0; i < nlines; i++)
         free(lines[i]);
     free(lines);
-
-    /* Remember how many entries came from the file */
-    g_history.session_start = g_history.count;
 }
 
 /**
@@ -232,15 +235,13 @@ static void history_load(void) {
  * Consecutive duplicates are skipped.
  */
 static void history_save(void) {
-    int new_count = g_history.count - g_history.session_start;
+    int new_count = g_history.session_added;
     if (new_count <= 0) return;
 
     FILE *f = fopen(history_file_path(), "a");
     if (!f) return;
 
-    /* new entries are at positions [session_start .. count-1] newest-last */
-    /* The ring stores newest at (head-1), so the oldest new entry is at  */
-    /* index (count-1) in history_get() terms and the newest at index 0.  */
+    /* new entries are at positions [0 .. new_count-1] newest-first in history_get() */
     for (int i = new_count - 1; i >= 0; i--) {
         const char *e = history_get(i);
         if (e) fprintf(f, "%s\n", e);
@@ -537,6 +538,26 @@ static void populate_sandbox_mirror(void) {
     }
 }
 
+/* Recover virtual (real-FS) path from a process CWD that may be inside
+ * <sandbox_root>/upper<virt> or <sandbox_root><virt>. */
+static const char *sandbox_virtual_path(const char *cwd) {
+    if (!cwd || !g_sandbox) return cwd;
+    const char *root = Sandbox_get_root(g_sandbox);
+    size_t rlen = strlen(root);
+    if (rlen > 0 && strncmp(cwd, root, rlen) == 0) {
+        const char *after = cwd + rlen;
+        if (strncmp(after, "/upper/", 7) == 0)
+            return after + 6;
+        if (strcmp(after, "/upper") == 0)
+            return "/";
+        if (after[0] == '/')
+            return after;
+        if (after[0] == '\0')
+            return "/";
+    }
+    return cwd;
+}
+
 /* Format shell prompt string using current working directory */
 static char *get_prompt(void) {
     static char prompt[2048];
@@ -562,14 +583,8 @@ static char *get_prompt(void) {
         strncpy(cwd, "?", sizeof(cwd) - 1);
         cwd[sizeof(cwd) - 1] = '\0';
     } else if (g_in_sandbox_dir && g_sandbox) {
-        /* Strip the sandbox_root prefix to show the virtual (real-FS) path */
-        const char *root = Sandbox_get_root(g_sandbox);
-        size_t rlen = strlen(root);
-        if (strncmp(cwd, root, rlen) == 0) {
-            const char *virt = cwd + rlen; /* e.g. /mnt/d/.../myrepo */
-            strncpy(cwd, *virt ? virt : "/", sizeof(cwd) - 1);
-            cwd[sizeof(cwd) - 1] = '\0';
-        }
+        const char *virt = sandbox_virtual_path(cwd);
+        memmove(cwd, virt, strlen(virt) + 1);
     }
 
     snprintf(prompt, sizeof(prompt), "[%s@%s %s]> ", username, hostname, cwd);
@@ -2182,36 +2197,98 @@ static void execute_pipeline(Command *first) {
         n++;
     if (n == 0) return;
 
-    /* Allocate storage for pipe file-descriptor pairs:
-     *   pipes[i][0] = read end of pipe between cmd i and cmd i+1
-     *   pipes[i][1] = write end
-     * We need (n-1) pipes for n commands. */
-    int (*pipes)[2] = NULL;
-    if (n > 1) {
-        pipes = malloc(sizeof(int[2]) * (size_t)(n - 1));
-        if (!pipes) {
-            perror("malloc");
-            return;
+    /* Fork a single container supervisor process that enters the container
+     * namespaces (user, mount/OverlayFS, UTS) ONCE for the entire pipeline.
+     * This ensures all stages of a pipeline (e.g. `curl ... | bash`) share
+     * the exact same mount namespace and OverlayFS superblocks without
+     * racing on upperdir/workdir initialization. */
+    pid_t container_pid = fork();
+    if (container_pid < 0) {
+        perror("fork");
+        return;
+    }
+
+    if (container_pid > 0) {
+        /* Parent shell: wait for the container supervisor to finish */
+        waitpid(container_pid, NULL, 0);
+        return;
+    }
+
+    /* Inside container supervisor child: enter namespaces once */
+    if (g_container) {
+        Container_enter(g_container);
+    } else if (g_sandbox) {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            const char *virt = sandbox_virtual_path(cwd);
+            char mirror_cwd[8192];
+            snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", Sandbox_get_root(g_sandbox), virt);
+            chdir(mirror_cwd);
         }
-        for (int i = 0; i < n - 1; i++) {
-            if (pipe(pipes[i]) != 0) {
-                perror("pipe");
-                /* Close any pipes already opened */
-                for (int j = 0; j < i; j++) {
-                    close(pipes[j][0]);
-                    close(pipes[j][1]);
-                }
-                free(pipes);
-                return;
+    }
+
+    /* Fast path for a single command (n == 1): exec directly without a second fork */
+    if (n == 1) {
+        if (first->redir_in) {
+            int fd = open(first->redir_in, O_RDONLY);
+            if (fd == -1) {
+                perror(first->redir_in);
+                _exit(EXIT_FAILURE);
             }
+            dup2(fd, STDIN_FILENO);
+            close(fd);
+        }
+        if (first->redir_append) {
+            int fd = open(first->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
+            if (fd == -1) {
+                perror(first->redir_append);
+                _exit(EXIT_FAILURE);
+            }
+            dup2(fd, STDOUT_FILENO);
+            close(fd);
+        } else if (first->redir_out) {
+            int fd = open(first->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd == -1) {
+                perror(first->redir_out);
+                _exit(EXIT_FAILURE);
+            }
+            dup2(fd, STDOUT_FILENO);
+            close(fd);
+        }
+
+        execvp(first->args[0], (char *const *)first->args);
+        perror("execvp");
+        _exit(EXIT_FAILURE);
+    }
+
+    /* Multi-stage pipeline (n > 1): allocate pipes and fork each stage
+     * inside the already-entered container namespace. */
+    int (*pipes)[2] = malloc(sizeof(int[2]) * (size_t)(n - 1));
+    if (!pipes) {
+        perror("malloc");
+        _exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < n - 1; i++) {
+        if (pipe(pipes[i]) != 0) {
+            perror("pipe");
+            for (int j = 0; j < i; j++) {
+                close(pipes[j][0]);
+                close(pipes[j][1]);
+            }
+            free(pipes);
+            _exit(EXIT_FAILURE);
         }
     }
 
     pid_t *pids = malloc(sizeof(pid_t) * (size_t)n);
     if (!pids) {
         perror("malloc");
+        for (int i = 0; i < n - 1; i++) {
+            close(pipes[i][0]);
+            close(pipes[i][1]);
+        }
         free(pipes);
-        return;
+        _exit(EXIT_FAILURE);
     }
 
     Command *cmd = first;
@@ -2224,57 +2301,28 @@ static void execute_pipeline(Command *first) {
         }
 
         if (pids[idx] == 0) {
-            /* Child process */
-
-            /* Container namespace isolation */
-            /* Place every child in its own set of Linux namespaces:       *
-             *   user  — unprivileged UID/GID remapping                    *
-             *   mnt   — sandbox filesystem bind-mounted over CWD          *
-             *   uts   — hostname set to "sandbox"                         *
-             *   net   — inherited from parent (real network stack)        *
-             *                                                              *
-             * Container_enter() must be called BEFORE any chdir() that    *
-             * targets the mirror directory, because bind_mount_sandbox()  *
-             * reads getcwd() to find the real CWD to mount over.  After   *
-             * Container_enter() the child's view of the CWD is already    *
-             * redirected to the mirror via the bind mount — no explicit   *
-             * chdir into the mirror is needed.                            */
-            if (g_container) {
-                Container_enter(g_container);
-            } else if (g_sandbox) {
-                char cwd[4096];
-                if (getcwd(cwd, sizeof(cwd)) != NULL) {
-                    char mirror_cwd[8192];
-                    snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", Sandbox_get_root(g_sandbox), cwd);
-                    chdir(mirror_cwd);
-                }
-            }
-
             /* Connect pipe: stdin from previous pipe's read end */
-            if (pipes && idx > 0) {
+            if (idx > 0) {
                 dup2(pipes[idx - 1][0], STDIN_FILENO);
             }
 
             /* Connect pipe: stdout to next pipe's write end */
-            if (pipes && idx < n - 1) {
+            if (idx < n - 1) {
                 dup2(pipes[idx][1], STDOUT_FILENO);
             }
 
-            /* Close all pipe ends in the child — we've dup'd what we need */
-            if (pipes) {
-                for (int j = 0; j < n - 1; j++) {
-                    close(pipes[j][0]);
-                    close(pipes[j][1]);
-                }
+            /* Close all pipe ends in the child */
+            for (int j = 0; j < n - 1; j++) {
+                close(pipes[j][0]);
+                close(pipes[j][1]);
             }
 
             /* Set up explicit I/O redirections */
-            /* Note: explicit redirections override pipe connections.     */
             if (cmd->redir_in) {
                 int fd = open(cmd->redir_in, O_RDONLY);
                 if (fd == -1) {
                     perror(cmd->redir_in);
-                    exit(EXIT_FAILURE);
+                    _exit(EXIT_FAILURE);
                 }
                 dup2(fd, STDIN_FILENO);
                 close(fd);
@@ -2283,7 +2331,7 @@ static void execute_pipeline(Command *first) {
                 int fd = open(cmd->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
                 if (fd == -1) {
                     perror(cmd->redir_append);
-                    exit(EXIT_FAILURE);
+                    _exit(EXIT_FAILURE);
                 }
                 dup2(fd, STDOUT_FILENO);
                 close(fd);
@@ -2291,7 +2339,7 @@ static void execute_pipeline(Command *first) {
                 int fd = open(cmd->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 if (fd == -1) {
                     perror(cmd->redir_out);
-                    exit(EXIT_FAILURE);
+                    _exit(EXIT_FAILURE);
                 }
                 dup2(fd, STDOUT_FILENO);
                 close(fd);
@@ -2299,29 +2347,82 @@ static void execute_pipeline(Command *first) {
 
             execvp(cmd->args[0], (char *const *)cmd->args);
             perror("execvp");
-            exit(EXIT_FAILURE);
+            _exit(EXIT_FAILURE);
         }
-        /* Parent */
     }
 
-    /* Parent: close all pipe ends so children can detect EOF */
-    if (pipes) {
-        for (int i = 0; i < n - 1; i++) {
-            close(pipes[i][0]);
-            close(pipes[i][1]);
-        }
-        free(pipes);
+    /* Supervisor: close all pipe ends so children can detect EOF */
+    for (int i = 0; i < n - 1; i++) {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
     }
+    free(pipes);
 
-    /* Wait for all children in the pipeline */
+    /* Wait for all pipeline stages */
     for (int i = 0; i < n; i++) {
         if (pids[i] > 0) waitpid(pids[i], NULL, 0);
     }
     free(pids);
+    _exit(0);
+}
+
+/**
+ * @brief Initialize Wayland, X11, and audio environment variables for GUI applications.
+ *
+ * Sudo and PAM login sessions often strip WAYLAND_DISPLAY and DISPLAY via env_reset.
+ * Furthermore, under WSLg, XDG_RUNTIME_DIR defaults to /run/user/0 when running as root,
+ * which blocks non-root users from connecting to the Wayland compositor socket.
+ * Detecting active display sockets and configuring permissive runtime directories
+ * ensures GUI applications launch seamlessly.
+ */
+static void init_gui_env(void) {
+    uid_t uid = getuid();
+
+    /* Wayland Display & Runtime Directory */
+    if (access("/mnt/wslg/runtime-dir/wayland-0", F_OK) == 0) {
+        if (!getenv("WAYLAND_DISPLAY")) {
+            setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+        }
+        /* In WSLg, /mnt/wslg/runtime-dir is mode 0777. Prefer it over root's
+         * restrictive /run/user/0 so runuser / su sessions can connect. */
+        const char *cur_xdg = getenv("XDG_RUNTIME_DIR");
+        if (!cur_xdg || strcmp(cur_xdg, "/run/user/0") == 0) {
+            setenv("XDG_RUNTIME_DIR", "/mnt/wslg/runtime-dir", 1);
+        }
+    } else {
+        /* Generic Linux Wayland detection */
+        if (!getenv("WAYLAND_DISPLAY")) {
+            char path[128];
+            snprintf(path, sizeof(path), "/run/user/%u/wayland-0", (unsigned)uid);
+            if (access(path, F_OK) == 0 || access("/run/user/0/wayland-0", F_OK) == 0) {
+                setenv("WAYLAND_DISPLAY", "wayland-0", 1);
+            }
+        }
+        if (!getenv("XDG_RUNTIME_DIR")) {
+            char path[128];
+            snprintf(path, sizeof(path), "/run/user/%u", (unsigned)uid);
+            if (access(path, F_OK) == 0) {
+                setenv("XDG_RUNTIME_DIR", path, 1);
+            }
+        }
+    }
+
+    /* X11 Display */
+    if (!getenv("DISPLAY")) {
+        if (access("/tmp/.X11-unix/X0", F_OK) == 0 || access("/mnt/wslg/.X11-unix/X0", F_OK) == 0) {
+            setenv("DISPLAY", ":0", 1);
+        }
+    }
+
+    /* PulseAudio / Audio server */
+    if (!getenv("PULSE_SERVER") && access("/mnt/wslg/PulseServer", F_OK) == 0) {
+        setenv("PULSE_SERVER", "unix:/mnt/wslg/PulseServer", 1);
+    }
 }
 
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
+    init_gui_env();
 
     CliArgs args = cli_args_parse(argc, argv);
     if (args.show_help) {
@@ -2466,8 +2567,13 @@ int main(int argc, char **argv) {
                     rest += 2;
                     while (*rest == ' ')
                         rest++;
-                } else if (rest[1] == 'u' || rest[1] == 'g') {
-                    /* -u <user> or -g <group>: skip flag + next token */
+                } else if (rest[1] == 'u') {
+                    /* -u <user>: preserve the full sudo command so .sandbox_bin/sudo
+                     * (or /usr/bin/sudo when root) switches to the target user. */
+                    rest = input;
+                    break;
+                } else if (rest[1] == 'g') {
+                    /* -g <group>: skip flag + next token */
                     rest += 2;
                     while (*rest == ' ')
                         rest++;
@@ -2513,13 +2619,7 @@ int main(int argc, char **argv) {
             if (getcwd(cwd, sizeof(cwd)) == NULL) {
                 perror("pwd");
             } else {
-                const char *display = cwd;
-                if (g_in_sandbox_dir && g_sandbox) {
-                    const char *root = Sandbox_get_root(g_sandbox);
-                    size_t rlen = strlen(root);
-                    if (strncmp(cwd, root, rlen) == 0)
-                        display = cwd + rlen; /* virtual path */
-                }
+                const char *display = (g_in_sandbox_dir && g_sandbox) ? sandbox_virtual_path(cwd) : cwd;
                 printf("%s\n", *display ? display : "/");
             }
             continue;
@@ -2618,50 +2718,120 @@ int main(int argc, char **argv) {
 
                 if (chdir(target) != 0) {
                     /* Primary chdir failed.  If sandbox is active and the
-                     * target exists inside the sandbox mirror, cd there. */
+                     * target exists inside the sandbox upper layer or mirror, cd there. */
                     int fallback = 0;
                     if (g_sandbox && errno == ENOENT) {
                         char cwd_buf[4096];
-                        char mirror_target[8192];
                         if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL) {
+                            const char *virt_cwd = g_in_sandbox_dir ? sandbox_virtual_path(cwd_buf) : cwd_buf;
+                            char virt_target[4096];
                             if (target[0] == '/') {
-                                /* Absolute target → sandbox_root + target */
-                                snprintf(mirror_target, sizeof(mirror_target), "%s%s", Sandbox_get_root(g_sandbox), target);
-                            } else if (g_in_sandbox_dir) {
-                                /* Already inside the mirror: CWD is the mirror path */
-                                snprintf(mirror_target, sizeof(mirror_target), "%s/%s", cwd_buf, target);
+                                snprintf(virt_target, sizeof(virt_target), "%s", target);
                             } else {
-                                /* Real FS CWD → sandbox_root + real_cwd + "/" + target */
-                                snprintf(mirror_target, sizeof(mirror_target), "%s%s/%s", Sandbox_get_root(g_sandbox), cwd_buf, target);
+                                snprintf(virt_target, sizeof(virt_target), "%s/%s", virt_cwd, target);
                             }
+
+                            /* 1. If we were in a sandbox dir and target is relative, check real FS first */
                             struct stat mst;
-                            if (stat(mirror_target, &mst) == 0 &&
-                                S_ISDIR(mst.st_mode) &&
-                                chdir(mirror_target) == 0) {
-                                g_in_sandbox_dir = 1;
+                            if (g_in_sandbox_dir && target[0] != '/' &&
+                                stat(virt_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+                                chdir(virt_target) == 0) {
+                                g_in_sandbox_dir = 0;
                                 populate_sandbox_mirror();
                                 fallback = 1;
+                            }
+
+                            /* 2. Check OverlayFS upper directory: <sandbox_root>/upper<virt_target> */
+                            if (!fallback) {
+                                char upper_target[8192];
+                                snprintf(upper_target, sizeof(upper_target), "%s/upper%s", Sandbox_get_root(g_sandbox), virt_target);
+                                if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+                                    chdir(upper_target) == 0) {
+                                    g_in_sandbox_dir = 1;
+                                    populate_sandbox_mirror();
+                                    fallback = 1;
+                                }
+                            }
+
+                            /* 3. Check sandbox mirror directory: <sandbox_root><virt_target> */
+                            if (!fallback) {
+                                char mirror_target[8192];
+                                snprintf(mirror_target, sizeof(mirror_target), "%s%s", Sandbox_get_root(g_sandbox), virt_target);
+                                if (stat(mirror_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+                                    chdir(mirror_target) == 0) {
+                                    g_in_sandbox_dir = 1;
+                                    populate_sandbox_mirror();
+                                    fallback = 1;
+                                }
                             }
                         }
                     }
                     if (!fallback)
                         perror("cd");
                 } else {
-                    /* Successful chdir to real FS path.  Check if we left
-                     * the sandbox mirror and are back on the real FS.      */
-                    if (g_in_sandbox_dir) {
-                        /* Verify we're NOT still under sandbox_root */
+                    /* Successful chdir. Check if we left the sandbox directory
+                     * or if the virtual path now exists on the real FS (e.g. cd ..). */
+                    if (g_in_sandbox_dir && g_sandbox) {
                         char new_cwd[4096];
-                        if (getcwd(new_cwd, sizeof(new_cwd)) != NULL && g_sandbox) {
+                        if (getcwd(new_cwd, sizeof(new_cwd)) != NULL) {
                             const char *root = Sandbox_get_root(g_sandbox);
-                            if (strncmp(new_cwd, root, strlen(root)) != 0)
+                            if (strncmp(new_cwd, root, strlen(root)) != 0) {
                                 g_in_sandbox_dir = 0; /* back on real FS */
+                            } else {
+                                const char *virt = sandbox_virtual_path(new_cwd);
+                                struct stat rst;
+                                if (virt && virt[0] == '/' && stat(virt, &rst) == 0 && S_ISDIR(rst.st_mode)) {
+                                    if (chdir(virt) == 0)
+                                        g_in_sandbox_dir = 0;
+                                }
+                            }
                         }
                     }
                     /* Populate sandbox mirror for the new directory */
                     populate_sandbox_mirror();
                 }
                 /* cd swallows the entire pipe chain if any (cd | foo is nonsense) */
+                while (cmd->next && cmd->next->argc > 0)
+                    cmd = cmd->next;
+            } else if (strcmp(cmd->args[0], "export") == 0) {
+                if (cmd->argc == 1) {
+                    /* Print all exported environment variables */
+                    extern char **environ;
+                    for (char **env = environ; *env; env++) {
+                        printf("%s\n", *env);
+                    }
+                } else {
+                    for (int i = 1; i < cmd->argc; i++) {
+                        const char *eq = strchr(cmd->args[i], '=');
+                        if (eq) {
+                            char name[256];
+                            size_t nlen = (size_t)(eq - cmd->args[i]);
+                            if (nlen < sizeof(name)) {
+                                memcpy(name, cmd->args[i], nlen);
+                                name[nlen] = '\0';
+                                setenv(name, eq + 1, 1);
+                            }
+                        }
+                    }
+                }
+                while (cmd->next && cmd->next->argc > 0)
+                    cmd = cmd->next;
+            } else if (strcmp(cmd->args[0], "unset") == 0) {
+                for (int i = 1; i < cmd->argc; i++) {
+                    unsetenv(cmd->args[i]);
+                }
+                while (cmd->next && cmd->next->argc > 0)
+                    cmd = cmd->next;
+            } else if (cmd->argc == 1 && strchr(cmd->args[0], '=') != NULL && cmd->args[0][0] != '=') {
+                /* Standalone variable assignment: NAME=VALUE */
+                const char *eq = strchr(cmd->args[0], '=');
+                char name[256];
+                size_t nlen = (size_t)(eq - cmd->args[0]);
+                if (nlen < sizeof(name)) {
+                    memcpy(name, cmd->args[0], nlen);
+                    name[nlen] = '\0';
+                    setenv(name, eq + 1, 1);
+                }
                 while (cmd->next && cmd->next->argc > 0)
                     cmd = cmd->next;
             } else {
