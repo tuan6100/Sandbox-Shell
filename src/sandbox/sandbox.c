@@ -1,246 +1,532 @@
-/**
- * ============================================================================
- * Filesystem Sandbox & Change Tracking Engine Implementation
- * ============================================================================
- *
- * This module implements the heart of SandboxShell's filesystem isolation:
- *
- * 1. Mirroring & Change Detection:
- *    - Mirror copies preserve original host timestamps using utime(2).
- *    - CRC-32 content hashing with sidecars stored in `.sandbox_meta/` ensures
- *      unmodified mirrored files are never committed back to the host.
- *
- * 2. Multi-Phase Walk and Commit Engine (nftw):
- *    - Phase 0: Walks OverlayFS upper tree (`<sandbox_root>/upper`) to collect
- *      and commit system-level package manager and configuration writes.
- *    - Phase 1: Walks workspace mirror tree to identify NEW and MODIFIED files.
- *    - Phase 2: Walks sidecar metadata tree to identify DELETED files (files
- *      with sidecars whose sandbox mirror files were removed).
- *
- * 3. OverlayFS Whiteout Detection:
- *    - Recognizes OverlayFS character devices (rdev == 0, mknod 0,0) and
- *      name-based whiteout markers (`.wh.<filename>`, `.wh..wh..opq`) as deletions.
- *
- * 4. Multi-Tier Operating System Password Verification:
- *    - Tier 1: Direct /etc/shadow inspection via getspnam(3) and crypt(3).
- *    - Tier 2: unix_chkpwd(8) setuid helper execution via pipe(2)/fork(2).
- *    - Tier 3: /etc/passwd hash fallback for legacy Unix configurations.
- *
- * 5. Three-Way Merge & Conflict Resolution Engine:
- *    - LCS (Longest Common Subsequence) DP matrix comparison for word-level diffs.
- *    - Header (TOP) prepending and footer (END) appending.
- *    - Standard git conflict marker injection (<<<<<<< / ======= / >>>>>>>).
- * ============================================================================
- */
-
 #define _GNU_SOURCE
+
 #include "sandbox.h"
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <libgen.h>
+#include <pwd.h>
+#ifdef __linux__
+#include <shadow.h>
+#include <crypt.h>
+#elif __APPLE__
+#include <pwd.h>
+#include <unistd.h>
+#endif
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-/*
- * ----------------------------------------------------------------------------
- * System & Standard Header Dependencies
- * ----------------------------------------------------------------------------
+static constexpr size_t SANDBOX_MAX_READ_SIZE = 64U * 1024U * 1024U;
+
+/**
+ * @brief Execute external utility directly via fork/execvp without invoking a shell.
  */
-#include <ctype.h>    /* isspace, isdigit: ASCII character categorization     */
-#include <dirent.h>   /* opendir, readdir, closedir, struct dirent            */
-#include <errno.h>    /* errno, ENOENT, EEXIST, EACCES: error indicators      */
-#include <fcntl.h>    /* open, O_RDONLY, O_WRONLY: file descriptors           */
-#include <ftw.h>      /* nftw, FTW, FTW_PHYS, FTW_DEPTH: file tree traversal  */
-#include <libgen.h>   /* dirname: path component manipulation                 */
-#include <pwd.h>      /* getpwuid, getpwnam, struct passwd: user databases    */
-#include <shadow.h>   /* getspnam, struct spwd: shadow password database      */
-#include <crypt.h>    /* crypt: Unix DES/MD5/SHA password hash verification   */
-#include <stdint.h>   /* uint32_t: standard fixed-width 32-bit scalars        */
-#include <stdio.h>    /* fopen, fread, fwrite, snprintf, perror, fscanf       */
-#include <stdlib.h>   /* malloc, calloc, realloc, free, mkdtemp, system       */
-#include <string.h>   /* memcpy, memcmp, strncmp, strcmp, strdup, strlen      */
-#include <sys/stat.h> /* stat, lstat, chmod, mkdir, struct stat, S_ISDIR       */
-#include <sys/types.h>/* pid_t, mode_t, size_t, time_t                        */
-#include <sys/wait.h> /* waitpid, WIFEXITED, WEXITSTATUS                      */
-#include <unistd.h>   /* access, unlink, rmdir, chdir, execvp, fork, pipe     */
-#include <utime.h>    /* utime, struct utimbuf: file mtime/atime preservation */
+static int run_argv(char *const argv[]) {
+    if (!argv || !argv[0]) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -1;
+    }
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
 
-/*
- * ============================================================================
- * CRC-32 IEEE 802.3 Checksum and Sidecar Metadata Helpers
- * ============================================================================
- */
-
-/* Polynomial: 0xEDB88320 (reflected IEEE 802.3 standard) */
-static uint32_t crc32_byte(uint32_t crc, unsigned char byte) {
-    crc ^= byte;
-    for (int i = 0; i < 8; i++)
-        crc = (crc >> 1) ^ (0xEDB88320U & -(crc & 1U));
-    return crc;
+static int mkdir_p_local(const char *path) {
+    if (!path || !path[0]) {
+        return -1;
+    }
+    char tmp[8192];
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) {
+        return -1;
+    }
+    size_t len = (size_t)n;
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
 }
 
 /**
- * Compute CRC-32 of the named file.
- * Returns 0 on error or empty file (indistinguishable — acceptable for our use).
+ *  @brief Recursively remove contents of an already-opened directory fd using *at()
+ * syscalls only — never follows symlinks and handles mode-0000 OverlayFS
  */
+static int rm_rf_dir_fd(int dirfd) {
+    DIR *dp = fdopendir(dirfd);
+    if (!dp) {
+        close(dirfd);
+        return -1;
+    }
+
+    int rc = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dirfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT) {
+                rc = -1;
+            }
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int subfd = openat(dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (subfd < 0 && errno == EACCES) {
+                /* OverlayFS creates workdirs with mode 0000 (d---------).
+                 * Restore owner rwx on the directory relative to dirfd, then open. */
+                fchmodat(dirfd, ent->d_name, (st.st_mode & 0777) | 0700, 0);
+                subfd = openat(dirfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            }
+            if (subfd >= 0) {
+                struct stat sub_st;
+                if (fstat(subfd, &sub_st) == 0 && (sub_st.st_mode & 0700) != 0700) {
+                    fchmod(subfd, (sub_st.st_mode & 0777) | 0700);
+                }
+                if (rm_rf_dir_fd(subfd) != 0) {
+                    rc = -1;
+                }
+            }
+            if (unlinkat(dirfd, ent->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+                rc = -1;
+            }
+        } else {
+            if (unlinkat(dirfd, ent->d_name, 0) != 0 && errno != ENOENT) {
+                rc = -1;
+            }
+        }
+    }
+
+    closedir(dp);
+    return rc;
+}
+
+/** @brief Safely remove a directory tree without following symlinks or invoking a shell.
+ * Uses fd-relative *at() operations so no path-based TOCTOU window exists.
+ */
+static int rm_rf_safe(const char *path) {
+    if (!path || !path[0] || strcmp(path, "/") == 0) {
+        return -1;
+    }
+
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return 0;
+        }
+        if (errno == ENOTDIR || errno == ELOOP) {
+            return (unlink(path) == 0 || errno == ENOENT) ? 0 : -1;
+        }
+        if (errno == EACCES) {
+            struct stat st;
+            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+                chmod(path, (st.st_mode & 0777) | 0700);
+                fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            }
+        }
+        if (fd < 0) {
+            return (rmdir(path) == 0 || errno == ENOENT) ? 0 : -1;
+        }
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) == 0 && (st.st_mode & 0700) != 0700) {
+        fchmod(fd, (st.st_mode & 0777) | 0700);
+    }
+
+    int rc = rm_rf_dir_fd(fd);
+    if (rmdir(path) != 0 && errno != ENOENT) {
+        rc = -1;
+    }
+    return rc;
+}
+
+static bool is_valid_savepoint_name(const char *name) {
+    if (!name || name[0] == '\0' || name[0] == '-') {
+        return false;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return false;
+    }
+    size_t len = 0;
+    for (const char *p = name; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) {
+            return false;
+        }
+        ++len;
+        if (len >= 64) {
+            return false;
+        }
+    }
+    if (strstr(name, "..") != nullptr) {
+        return false;
+    }
+    return true;
+}
+
+/* Lexically normalize an absolute path (collapsing //, ., ..) and resolve symlinks on
+ * its longest existing prefix. Returns 0 on success, -1 on error. */
+static int canonicalize_path_safe(const char *path, char *out, size_t out_sz) {
+    if (!path || !path[0] || !out || out_sz < 2) {
+        return -1;
+    }
+    char abs_buf[4096];
+    if (path[0] == '/') {
+        int n = snprintf(abs_buf, sizeof(abs_buf), "%s", path);
+        if (n < 0 || (size_t)n >= sizeof(abs_buf)) {
+            return -1;
+        }
+    } else {
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd)) == nullptr) {
+            return -1;
+        }
+        int n = snprintf(abs_buf, sizeof(abs_buf), "%s/%s", cwd, path);
+        if (n < 0 || (size_t)n >= sizeof(abs_buf)) {
+            return -1;
+        }
+    }
+
+    // Lexical normalization
+    const char *segs[512];
+    size_t seg_lens[512];
+    size_t nsegs = 0;
+    const char *p = abs_buf;
+    while (*p) {
+        while (*p == '/') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *start = p;
+        while (*p && *p != '/') {
+            ++p;
+        }
+        size_t slen = (size_t)(p - start);
+        if (slen == 1 && start[0] == '.') {
+            continue;
+        }
+        if (slen == 2 && start[0] == '.' && start[1] == '.') {
+            if (nsegs > 0) {
+                --nsegs;
+            }
+            continue;
+        }
+        if (nsegs >= 512) {
+            return -1;
+        }
+        segs[nsegs] = start;
+        seg_lens[nsegs] = slen;
+        ++nsegs;
+    }
+
+    char lex[4096];
+    size_t pos = 0;
+    if (nsegs == 0) {
+        lex[0] = '/';
+        lex[1] = '\0';
+        pos = 1;
+    } else {
+        for (size_t i = 0; i < nsegs; ++i) {
+            if (pos + 1 + seg_lens[i] >= sizeof(lex)) {
+                return -1;
+            }
+            lex[pos++] = '/';
+            memcpy(lex + pos, segs[i], seg_lens[i]);
+            pos += seg_lens[i];
+        }
+        lex[pos] = '\0';
+    }
+
+    // Resolve symlinks on the longest existing prefix
+    char probe[4096];
+    memcpy(probe, lex, pos + 1);
+    char resolved[4096];
+    size_t cut = pos;
+    for (;;) {
+        if (realpath(probe, resolved) != nullptr) {
+            const char *suffix = lex + cut;
+            int n;
+            if (suffix[0] == '\0') {
+                n = snprintf(out, out_sz, "%s", resolved);
+            } else if (strcmp(resolved, "/") == 0) {
+                n = snprintf(out, out_sz, "%s", suffix);
+            } else {
+                n = snprintf(out, out_sz, "%s%s", resolved, suffix);
+            }
+            if (n < 0 || (size_t)n >= out_sz) {
+                return -1;
+            }
+            return 0;
+        }
+        if (cut <= 1) {
+            break;
+        }
+        while (cut > 0 && probe[cut - 1] != '/') {
+            --cut;
+        }
+        if (cut > 1) {
+            --cut;
+            probe[cut] = '\0';
+        } else {
+            probe[1] = '\0';
+            cut = 1;
+        }
+    }
+
+    if (pos >= out_sz) {
+        return -1;
+    }
+    memcpy(out, lex, pos + 1);
+    return 0;
+}
+
+static bool consttime_streq(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    size_t max_len = la > lb ? la : lb;
+    unsigned char diff = (unsigned char)(la != lb);
+    for (size_t i = 0; i < max_len; ++i) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+
+static uint32_t crc32_byte(uint32_t crc, unsigned char byte) {
+    crc ^= byte;
+    for (int i = 0; i < 8; ++i) {
+        crc = (crc >> 1) ^ (0xEDB88320U & -(crc & 1U));
+    }
+    return crc;
+}
+
 static uint32_t crc32_file(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) {
+        return 0;
+    }
     uint32_t crc = 0xFFFFFFFFU;
     unsigned char buf[65536];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
-        for (size_t i = 0; i < n; i++)
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        for (size_t i = 0; i < n; ++i) {
             crc = crc32_byte(crc, buf[i]);
+        }
+    }
     fclose(f);
     return crc ^ 0xFFFFFFFFU;
 }
 
 /**
- * Build the sidecar path for a real_path inside sandbox_root.
- *   real_path   = /mnt/d/WORK/foo.txt
- *   sidecar     = <sandbox_root>/.sandbox_meta/mnt/d/WORK/foo.txt.crc32
- *
- * Writes into out (caller-allocated, size >= out_size).
+ * @brief Build the sidecar path for a real_path inside sandbox_root.
  */
-static void sidecar_path(const char *sandbox_root, const char *real_path, char *out, size_t out_size) {
+static void sidecar_path(const char *sandbox_root, const char *real_path, char *out, const size_t out_size) {
     snprintf(out, out_size, "%s/.sandbox_meta%s.crc32", sandbox_root, real_path);
 }
 
 /**
- * Create all directories along the sidecar path and write the CRC-32.
+ * @brief Create all directories along the sidecar path and write the CRC-32.
  */
 static void write_sidecar_crc(const char *sandbox_root, const char *real_path, uint32_t crc) {
     char sc[8448];
     sidecar_path(sandbox_root, real_path, sc, sizeof(sc));
 
-    /* mkdir -p for the sidecar directory */
+    // mkdir -p for the sidecar directory
     char dir[8448];
     snprintf(dir, sizeof(dir), "%s", sc);
     char *sl = strrchr(dir, '/');
     if (sl) {
         *sl = '\0';
-        /* Simple recursive mkdir */
-        for (char *p = dir + 1; *p; p++) {
-            if (*p == '/') {
-                *p = '\0';
-                mkdir(dir, 0755);
-                *p = '/';
-            }
-        }
-        mkdir(dir, 0755);
+        mkdir_p_local(dir);
     }
 
     FILE *f = fopen(sc, "w");
-    if (!f) return;
+    if (!f) {
+        return;
+    }
     fprintf(f, "%08x\n", crc);
     fclose(f);
 }
 
 /**
- * Read the stored CRC-32 from the sidecar.
- * Returns 0 both if the sidecar does not exist AND if the stored value is 0
- * (empty file).  Use sidecar_exists() to distinguish these cases.
+ * @brief Read the stored CRC-32 from the sidecar.
+ * @return 0 both if the sidecar does not exist AND if the stored value is 0
+ * (empty file). Use sidecar_exists() to distinguish these cases.
  */
 static uint32_t read_sidecar_crc(const char *sandbox_root, const char *real_path) {
     char sc[8448];
     sidecar_path(sandbox_root, real_path, sc, sizeof(sc));
     FILE *f = fopen(sc, "r");
-    if (!f) return 0;
+    if (!f) {
+        return 0;
+    }
     uint32_t crc = 0;
-    fscanf(f, "%x", &crc);
+    if (fscanf(f, "%x", &crc) != 1) {
+        crc = 0;
+    }
     fclose(f);
     return crc;
 }
 
 /**
- * Return 1 if a sidecar file exists for real_path, 0 otherwise.
+ * @return 1 if a sidecar file exists for real_path, 0 otherwise.
  * Use this to distinguish "no sidecar" from "sidecar with CRC=0" (empty file).
  */
-static int sidecar_exists(const char *sandbox_root, const char *real_path) {
+static bool sidecar_exists(const char *sandbox_root, const char *real_path) {
     char sc[8448];
     sidecar_path(sandbox_root, real_path, sc, sizeof(sc));
-    return (access(sc, F_OK) == 0);
+    return access(sc, F_OK) == 0;
 }
 
-static int remove_tree(const char *path, const struct stat *st, int typeflag, struct FTW *ftwbuf) {
-    (void)st;
-    (void)typeflag;
-    (void)ftwbuf;
-    if (remove(path) == -1) perror("remove");
-    return 0;
-}
-
-Sandbox *Sandbox_create(void) {
-    Sandbox *sandbox = malloc(sizeof(Sandbox));
+Sandbox *Sandbox_create() {
+    Sandbox *sandbox = calloc(1, sizeof(Sandbox));
     if (!sandbox) {
         perror("malloc");
-        return NULL;
+        return nullptr;
     }
 
-    snprintf(sandbox->sandbox_root, sizeof(sandbox->sandbox_root), "/tmp/sandbox_XXXXXX");
+    static const char *const base_dirs[] = {"/var/tmp", "/dev/shm", "/tmp"};
+    bool created = false;
+    for (size_t i = 0; i < sizeof(base_dirs) / sizeof(base_dirs[0]); ++i) {
+        const char *base = base_dirs[i];
+        char resolved[4096];
+        if (i < 2 && realpath(base, resolved) != nullptr) {
+            if (strcmp(resolved, "/tmp") == 0 || strncmp(resolved, "/tmp/", 5) == 0) {
+                continue;
+            }
+            base = resolved;
+        }
+        int rn = snprintf(sandbox->sandbox_root, sizeof(sandbox->sandbox_root), "%s/sandbox_XXXXXX", base);
+        if (rn < 0 || (size_t)rn >= sizeof(sandbox->sandbox_root)) {
+            continue;
+        }
+        // mkdtemp(3) atomically creates the directory with mode 0700.
+        if (mkdtemp(sandbox->sandbox_root) != nullptr) {
+            created = true;
+            break;
+        }
+    }
 
-    if (mkdtemp(sandbox->sandbox_root) == NULL) {
+    if (!created) {
         perror("mkdtemp");
         free(sandbox);
-        return NULL;
+        return nullptr;
     }
 
     sandbox->allowed_write_count = 0;
     sandbox->is_active = 1;
     sandbox->sandbox_pid = -1;
 
-    for (int i = 0; i < 256; i++)
-        sandbox->allowed_writes[i] = NULL;
+    for (int i = 0; i < 256; ++i) {
+        sandbox->allowed_writes[i] = nullptr;
+    }
 
-    /* Ensure initial clean snapshot directory exists */
+    // Ensure initial clean snapshot directory exists
     char clean_dir[4096 + 32];
     snprintf(clean_dir, sizeof(clean_dir), "%s/.snapshots/clean", sandbox->sandbox_root);
-    char cmd[8192];
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", clean_dir);
-    system(cmd);
-
+    mkdir_p_local(clean_dir);
     return sandbox;
 }
 
 SandboxError Sandbox_allow_write(Sandbox *sandbox, const char *path) {
-    if (!sandbox || !path) return SANDBOX_ERROR_INVALID_PATH;
-    if (sandbox->allowed_write_count >= 256) return SANDBOX_ERROR_INVALID_PATH;
-
-    sandbox->allowed_writes[sandbox->allowed_write_count] = malloc(strlen(path) + 1);
-    if (!sandbox->allowed_writes[sandbox->allowed_write_count]) {
-        perror("malloc");
+    if (!sandbox || !path || !path[0]) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    if (sandbox->allowed_write_count >= 256) {
         return SANDBOX_ERROR_INVALID_PATH;
     }
 
-    strcpy(sandbox->allowed_writes[sandbox->allowed_write_count], path);
-    sandbox->allowed_write_count++;
+    char norm[4096];
+    if (canonicalize_path_safe(path, norm, sizeof(norm)) != 0) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+
+    char *dup = strdup(norm);
+    if (!dup) {
+        perror("strdup");
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+
+    sandbox->allowed_writes[sandbox->allowed_write_count++] = dup;
     return SANDBOX_SUCCESS;
 }
 
 SandboxError Sandbox_copy_file(Sandbox *sandbox, const char *real_path, const char *sandbox_path) {
-    if (!sandbox || !real_path || !sandbox_path) return SANDBOX_ERROR_INVALID_PATH;
+    if (!sandbox || !real_path || !sandbox_path) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
 
     char full_sandbox_path[4096];
-    snprintf(full_sandbox_path, sizeof(full_sandbox_path), "%s%s", sandbox->sandbox_root, sandbox_path);
+    int n = snprintf(full_sandbox_path, sizeof(full_sandbox_path), "%s%s", sandbox->sandbox_root, sandbox_path);
+    if (n < 0 || (size_t)n >= sizeof(full_sandbox_path)) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
 
     struct stat stat_buf;
-    if (stat(real_path, &stat_buf) != 0) return SANDBOX_ERROR_INVALID_PATH;
+    if (stat(real_path, &stat_buf) != 0) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
 
     char dir_path[4096];
-    strcpy(dir_path, full_sandbox_path);
+    snprintf(dir_path, sizeof(dir_path), "%s", full_sandbox_path);
     char *last_slash = strrchr(dir_path, '/');
     if (last_slash) {
         *last_slash = '\0';
-        mkdir(dir_path, 0755);
+        mkdir_p_local(dir_path);
     }
 
-    char cmd[8192];
-    if (S_ISDIR(stat_buf.st_mode))
-        snprintf(cmd, sizeof(cmd), "cp -r '%s' '%s'", real_path, full_sandbox_path);
-    else
-        snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", real_path, full_sandbox_path);
-
-    return (system(cmd) == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
+    if (S_ISDIR(stat_buf.st_mode)) {
+        char *argv[] = {"cp", "-r", (char *)real_path, full_sandbox_path, nullptr};
+        return (run_argv(argv) == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
+    }
+    char *argv[] = {"cp", (char *)real_path, full_sandbox_path, nullptr};
+    return (run_argv(argv) == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
 }
 
 SandboxError Sandbox_execute(Sandbox *sandbox, char *const *argv) {
-    if (!sandbox || !argv || !argv[0]) return SANDBOX_ERROR_INVALID_PATH;
+    if (!sandbox || !argv || !argv[0]) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
 
     pid_t pid = fork();
     if (pid == -1) {
@@ -251,46 +537,67 @@ SandboxError Sandbox_execute(Sandbox *sandbox, char *const *argv) {
     if (pid == 0) {
         if (chdir(sandbox->sandbox_root) != 0) {
             perror("chdir");
-            exit(EXIT_FAILURE);
+            _exit(EXIT_FAILURE);
         }
         execvp(argv[0], argv);
         perror("execvp");
-        exit(EXIT_FAILURE);
+        _exit(EXIT_FAILURE);
     }
 
-    int status;
+    int status = 0;
     sandbox->sandbox_pid = pid;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            sandbox->sandbox_pid = -1;
+            return SANDBOX_ERROR_EXECUTE;
+        }
+    }
     sandbox->sandbox_pid = -1;
 
     return WIFEXITED(status) ? SANDBOX_SUCCESS : SANDBOX_ERROR_EXECUTE;
 }
 
 const char *Sandbox_get_root(Sandbox *sandbox) {
-    return sandbox ? sandbox->sandbox_root : NULL;
+    return sandbox ? sandbox->sandbox_root : nullptr;
 }
 
 int Sandbox_can_write(Sandbox *sandbox, const char *path) {
-    if (!sandbox || !path) return 0;
-    for (int i = 0; i < sandbox->allowed_write_count; i++) {
-        if (strncmp(path, sandbox->allowed_writes[i], strlen(sandbox->allowed_writes[i])) == 0)
+    if (!sandbox || !path || !path[0]) {
+        return 0;
+    }
+    char norm[4096];
+    if (canonicalize_path_safe(path, norm, sizeof(norm)) != 0) {
+        return 0;
+    }
+    for (int i = 0; i < sandbox->allowed_write_count; ++i) {
+        const char *allowed = sandbox->allowed_writes[i];
+        if (!allowed) {
+            continue;
+        }
+        if (strcmp(allowed, "/") == 0) {
             return 1;
+        }
+        size_t alen = strlen(allowed);
+        if (strncmp(norm, allowed, alen) == 0 && (norm[alen] == '\0' || norm[alen] == '/')) {
+            return 1;
+        }
     }
     return 0;
 }
 
 SandboxError Sandbox_destroy(Sandbox *sandbox) {
-    if (!sandbox) return SANDBOX_SUCCESS;
+    if (!sandbox) {
+        return SANDBOX_SUCCESS;
+    }
 
-    char cmd[8192];
-    snprintf(cmd, sizeof(cmd), "chmod -R 0777 '%s' 2>/dev/null && rm -rf '%s'", sandbox->sandbox_root, sandbox->sandbox_root);
-    system(cmd);
+    int rm_rc = rm_rf_safe(sandbox->sandbox_root);
 
-    for (int i = 0; i < sandbox->allowed_write_count; i++)
+    for (int i = 0; i < sandbox->allowed_write_count; ++i) {
         free(sandbox->allowed_writes[i]);
+    }
 
     free(sandbox);
-    return SANDBOX_SUCCESS;
+    return (rm_rc == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_CLEANUP;
 }
 
 const char *Sandbox_strerror(SandboxError error) {
@@ -318,37 +625,31 @@ const char *Sandbox_strerror(SandboxError error) {
 
 /**
  * Try to authenticate username + password via the unix_chkpwd(8) helper.
- *
- * unix_chkpwd is a setuid-root binary (-rwsr-xr-x) installed by libpam-runtime.
- * Because it runs as root it can read /etc/shadow without the calling process
- * needing to be in the shadow group.
- *
- * Protocol:
- *   argv: unix_chkpwd <username> nullok
- *   stdin: NUL-terminated password string
- *   exit 0 -> correct, non-zero -> wrong
- *
- * Returns: 1 = correct, 0 = wrong, -1 = helper not available/runnable
+ * @return 1 = correct, 0 = wrong, -1 = helper not available/runnable
  */
 static int verify_via_chkpwd(const char *username, const char *password) {
-    static const char *candidates[] = {
+    static const char *const candidates[] = {
         "/usr/bin/unix_chkpwd",
         "/sbin/unix_chkpwd",
         "/usr/sbin/unix_chkpwd",
-        NULL
+        nullptr
     };
 
-    const char *chkpwd = NULL;
-    for (int i = 0; candidates[i]; i++) {
+    const char *chkpwd = nullptr;
+    for (int i = 0; candidates[i]; ++i) {
         if (access(candidates[i], X_OK) == 0) {
             chkpwd = candidates[i];
             break;
         }
     }
-    if (!chkpwd) return -1; /* helper not found */
+    if (!chkpwd) {
+        return -1;
+    }
 
     int pfd[2];
-    if (pipe(pfd) != 0) return -1;
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -358,12 +659,12 @@ static int verify_via_chkpwd(const char *username, const char *password) {
     }
 
     if (pid == 0) {
-        /* Child — become unix_chkpwd */
         close(pfd[1]);
-        if (dup2(pfd[0], STDIN_FILENO) < 0) exit(EXIT_FAILURE);
+        if (dup2(pfd[0], STDIN_FILENO) < 0) {
+            _exit(EXIT_FAILURE);
+        }
         close(pfd[0]);
 
-        /* Silence the helper's own messages */
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
@@ -371,34 +672,41 @@ static int verify_via_chkpwd(const char *username, const char *password) {
             close(devnull);
         }
 
-        execl(chkpwd, chkpwd, username, "nullok", (char *)NULL);
-        exit(EXIT_FAILURE);
+        execl(chkpwd, chkpwd, username, "nullok", (char *)nullptr);
+        _exit(EXIT_FAILURE);
     }
 
-    /* Parent — write NUL-terminated password then close */
     close(pfd[0]);
     size_t len = strlen(password);
-    write(pfd[1], password, len + 1); /* +1 to send the NUL terminator */
+    ssize_t wr = write(pfd[1], password, len + 1);
+    (void)wr;
     close(pfd[1]);
 
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return -1;
-    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return -1;
+        }
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 1 : 0;
 }
 
 /**
- * Returns 1 if username + password authenticate successfully, 0 otherwise.
+ * @return 1 if username + password authenticate successfully, 0 otherwise.
  *
  * Authentication order:
- *   1. getspnam(3) + crypt(3) — direct shadow read; needs shadow group or root
+ *   1. getspnam(3) + crypt(3) — direct shadow read (Linux); needs shadow group or root
  *   2. unix_chkpwd(8)         — setuid-root helper; works for all users
- *   3. /etc/passwd hash       — rare on modern systems (usually "x")
+ *   3. /etc/passwd hash       — rare on modern systems (usually "x" or "*")
  *   4. DENY                   — never allow through; print fix instructions
  */
 static int sandbox_verify_password(const char *username, const char *password) {
-    if (!username || !password) return 0;
+    if (!username || !password) {
+        return 0;
+    }
 
-    /* /etc/shadow via getspnam */
+#ifdef __linux__
+    // 1. /etc/shadow via getspnam
     struct spwd *sp = getspnam(username);
     if (sp && sp->sp_pwdp && strlen(sp->sp_pwdp) > 2) {
         const char *encrypted = crypt(password, sp->sp_pwdp);
@@ -406,109 +714,180 @@ static int sandbox_verify_password(const char *username, const char *password) {
             perror("crypt");
             return 0;
         }
-        if (strcmp(encrypted, sp->sp_pwdp) == 0) return 1;
+        if (consttime_streq(encrypted, sp->sp_pwdp)) {
+            return 1;
+        }
         fprintf(stderr, "commit: incorrect password\n");
         return 0;
     }
+#endif
 
-    /* 2. unix_chkpwd setuid helper */
+    // 2. unix_chkpwd setuid helper
     int r = verify_via_chkpwd(username, password);
     if (r >= 0) {
-        if (r == 0) fprintf(stderr, "commit: incorrect password\n");
+        if (r == 0) {
+            fprintf(stderr, "commit: incorrect password\n");
+        }
         return r;
     }
 
-    /* /etc/passwd hash (fallback for non-shadow systems) */
+    // 3. /etc/passwd hash (fallback for non-shadow systems)
     struct passwd *pw = getpwnam(username);
     if (pw && pw->pw_passwd &&
         strcmp(pw->pw_passwd, "x") != 0 &&
+        strcmp(pw->pw_passwd, "*") != 0 &&
         strlen(pw->pw_passwd) > 2) {
         const char *encrypted = crypt(password, pw->pw_passwd);
-        if (!encrypted) return 0;
-        if (strcmp(encrypted, pw->pw_passwd) == 0) return 1;
+        if (!encrypted) {
+            return 0;
+        }
+        if (consttime_streq(encrypted, pw->pw_passwd)) {
+            return 1;
+        }
         fprintf(stderr, "commit: incorrect password\n");
         return 0;
     }
 
-    /* All methods exhausted — deny */
+    // 4. All methods exhausted — deny
     fprintf(stderr,
             "commit: cannot verify OS password. Please fix one of the following:\n"
             "  a) Join the shadow group (recommended):\n"
             "       sudo usermod -aG shadow $USER   then log out and back in\n"
             "  b) Install PAM development headers then rebuild:\n"
             "       sudo apt install libpam0g-dev\n");
-    return 0; /* DENY — never silently allow unverified commits */
+    return 0;
 }
 
-/* C-native file copy */
+/**
+ * @brief Open a destination file for writing without following symlinks and apply
+ * metadata via its open file descriptor
+*/
+static FILE *open_dest_stream_nofollow(const char *dst) {
+    int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return nullptr;
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        return nullptr;
+    }
+    return f;
+}
+
+static void apply_src_mode_fd(const char *src, int dst_fd) {
+    int sfd = open(src, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) {
+        return;
+    }
+    struct stat st;
+    if (fstat(sfd, &st) == 0) {
+        fchmod(dst_fd, st.st_mode & 0777);
+    }
+    close(sfd);
+}
+
+/**
+ * @brief fd-based file copy
+ */
 static int copy_file_native(const char *src, const char *dst) {
-    FILE *fsrc = fopen(src, "rb");
-    if (!fsrc) {
+    int sfd = open(src, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) {
         perror("commit: open source");
         return -1;
     }
 
-    FILE *fdst = fopen(dst, "wb");
-    if (!fdst) {
+    struct stat st;
+    bool has_st = fstat(sfd, &st) == 0;
+    mode_t init_mode = has_st ? st.st_mode & 0777 : 0644;
+
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, init_mode);
+    if (dfd < 0) {
         perror("commit: open dest");
-        fclose(fsrc);
+        close(sfd);
         return -1;
     }
 
     char buf[65536];
-    size_t n;
-    int ok = 1;
-    while ((n = fread(buf, 1, sizeof(buf), fsrc)) > 0)
-        if (fwrite(buf, 1, n, fdst) != n) {
-            ok = 0;
+    bool ok = true;
+    while (true) {
+        ssize_t n = read(sfd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
             break;
         }
-    if (ferror(fsrc)) ok = 0;
-
-    fclose(fsrc);
-    fclose(fdst);
-
-    if (ok) {
-        struct stat st;
-        if (stat(src, &st) == 0) {
-            chmod(dst, st.st_mode & 0777);
-            if (chown(dst, st.st_uid, st.st_gid) != 0) {
-                /* Best-effort ownership preservation when running as root */
-            }
+        if (n == 0) {
+            break;
         }
+        size_t off = 0;
+        while (off < (size_t)n) {
+            ssize_t w = write(dfd, buf + off, (size_t)n - off);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+
+    if (ok && has_st) {
+        fchmod(dfd, st.st_mode & 0777);
+        if (fchown(dfd, st.st_uid, st.st_gid) != 0) {
+            // Best-effort ownership preservation when running as root
+        }
+    }
+
+    close(sfd);
+    if (close(dfd) != 0) {
+        ok = false;
     }
     return ok ? 0 : -1;
 }
 
 static char *read_entire_file(const char *path, size_t *out_len) {
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    if (!f) {
+        return nullptr;
+    }
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
-        return NULL;
+        return nullptr;
     }
     long sz = ftell(f);
-    if (sz < 0) {
+    if (sz < 0 || (unsigned long)sz > SANDBOX_MAX_READ_SIZE) {
         fclose(f);
-        return NULL;
+        return nullptr;
     }
     if (fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
-        return NULL;
+        return nullptr;
     }
     char *buf = malloc((size_t)sz + 1);
     if (!buf) {
         fclose(f);
-        return NULL;
+        return nullptr;
     }
     size_t n = fread(buf, 1, (size_t)sz, f);
     buf[n] = '\0';
     fclose(f);
-    if (out_len) *out_len = n;
+    if (out_len) {
+        *out_len = n;
+    }
     return buf;
 }
 
-/* Write to top: prepend sandbox file content to real file */
+/**
+ * @brief Write to top: prepend sandbox file content to real file
+ */
 static int merge_conflict_top(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = read_entire_file(src, &src_len);
@@ -518,7 +897,7 @@ static int merge_conflict_top(const char *src, const char *dst) {
         free(real_data);
         return copy_file_native(src, dst);
     }
-    FILE *f = fopen(dst, "wb");
+    FILE *f = open_dest_stream_nofollow(dst);
     if (!f) {
         free(sb_data);
         free(real_data);
@@ -529,15 +908,17 @@ static int merge_conflict_top(const char *src, const char *dst) {
         fputc('\n', f);
     }
     fwrite(real_data, 1, dst_len, f);
+    fflush(f);
+    apply_src_mode_fd(src, fileno(f));
     fclose(f);
     free(sb_data);
     free(real_data);
-    struct stat st;
-    if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
     return 0;
 }
 
-/* Write to end: append sandbox file content to real file */
+/**
+ * @brief Write to end: append sandbox file content to real file
+ */
 static int merge_conflict_end(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = read_entire_file(src, &src_len);
@@ -547,7 +928,7 @@ static int merge_conflict_end(const char *src, const char *dst) {
         free(real_data);
         return copy_file_native(src, dst);
     }
-    FILE *f = fopen(dst, "wb");
+    FILE *f = open_dest_stream_nofollow(dst);
     if (!f) {
         free(sb_data);
         free(real_data);
@@ -558,11 +939,11 @@ static int merge_conflict_end(const char *src, const char *dst) {
         fputc('\n', f);
     }
     fwrite(sb_data, 1, src_len, f);
+    fflush(f);
+    apply_src_mode_fd(src, fileno(f));
     fclose(f);
     free(sb_data);
     free(real_data);
-    struct stat st;
-    if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
     return 0;
 }
 
@@ -575,7 +956,7 @@ static int merge_conflict_markers(const char *src, const char *dst) {
         free(real_data);
         return copy_file_native(src, dst);
     }
-    FILE *f = fopen(dst, "wb");
+    FILE *f = open_dest_stream_nofollow(dst);
     if (!f) {
         free(sb_data);
         free(real_data);
@@ -583,61 +964,67 @@ static int merge_conflict_markers(const char *src, const char *dst) {
     }
     fprintf(f, "<<<<<<< REAL (HOST)\n");
     fwrite(real_data, 1, dst_len, f);
-    if (dst_len > 0 && real_data[dst_len - 1] != '\n') fputc('\n', f);
+    if (dst_len > 0 && real_data[dst_len - 1] != '\n') {
+        fputc('\n', f);
+    }
     fprintf(f, "=======\n");
     fwrite(sb_data, 1, src_len, f);
-    if (src_len > 0 && sb_data[src_len - 1] != '\n') fputc('\n', f);
+    if (src_len > 0 && sb_data[src_len - 1] != '\n') {
+        fputc('\n', f);
+    }
     fprintf(f, ">>>>>>> SANDBOX\n");
+    fflush(f);
+    apply_src_mode_fd(src, fileno(f));
     fclose(f);
     free(sb_data);
     free(real_data);
-    struct stat st;
-    if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
     return 0;
 }
 
 typedef struct {
     const char *ptr;
     size_t len;
-    int is_word;
+    bool is_word;
 } SbToken;
 
 static SbToken *tokenize_words(const char *text, size_t text_len, size_t *out_count) {
     size_t cap = 64;
     size_t count = 0;
     SbToken *tokens = malloc(cap * sizeof(SbToken));
-    if (!tokens) return NULL;
+    if (!tokens) {
+        return nullptr;
+    }
 
     size_t i = 0;
     while (i < text_len) {
         size_t start = i;
-        int is_w = !isspace((unsigned char)text[i]);
+        bool is_w = !isspace((unsigned char)text[i]);
         while (i < text_len && (!isspace((unsigned char)text[i])) == is_w) {
-            i++;
+            ++i;
         }
         if (count >= cap) {
             cap *= 2;
             SbToken *tmp = realloc(tokens, cap * sizeof(SbToken));
             if (!tmp) {
                 free(tokens);
-                return NULL;
+                return nullptr;
             }
             tokens = tmp;
         }
         tokens[count].ptr = text + start;
         tokens[count].len = i - start;
         tokens[count].is_word = is_w;
-        count++;
+        ++count;
     }
     *out_count = count;
     return tokens;
 }
 
-static int token_eq(const SbToken *a, const SbToken *b) {
-    return (a->len == b->len && memcmp(a->ptr, b->ptr, a->len) == 0);
+static bool token_eq(const SbToken *a, const SbToken *b) {
+    return a->len == b->len && memcmp(a->ptr, b->ptr, a->len) == 0;
 }
 
-/* Replace distinguish words: replace differing words from sandbox into real file */
+/* Replace differing words from sandbox into real file */
 static int merge_conflict_words(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = read_entire_file(src, &src_len);
@@ -684,19 +1071,19 @@ static int merge_conflict_words(const char *src, const char *dst) {
         return copy_file_native(src, dst);
     }
 
-    for (int i = (int)M - 1; i >= 0; i--) {
-        for (int j = (int)N - 1; j >= 0; j--) {
+    for (int i = (int)M - 1; i >= 0; --i) {
+        for (int j = (int)N - 1; j >= 0; --j) {
             if (token_eq(&r_toks[i], &s_toks[j])) {
-                dp[i * (N + 1) + j] = 1 + dp[(i + 1) * (N + 1) + (j + 1)];
+                dp[(size_t)i * (N + 1) + (size_t)j] = 1 + dp[(size_t)(i + 1) * (N + 1) + (size_t)(j + 1)];
             } else {
-                int down = dp[(i + 1) * (N + 1) + j];
-                int right = dp[i * (N + 1) + (j + 1)];
-                dp[i * (N + 1) + j] = (down > right) ? down : right;
+                int down = dp[(size_t)(i + 1) * (N + 1) + (size_t)j];
+                int right = dp[(size_t)i * (N + 1) + (size_t)(j + 1)];
+                dp[(size_t)i * (N + 1) + (size_t)j] = (down > right) ? down : right;
             }
         }
     }
 
-    FILE *f = fopen(dst, "wb");
+    FILE *f = open_dest_stream_nofollow(dst);
     if (!f) {
         free(dp);
         free(r_toks);
@@ -710,30 +1097,30 @@ static int merge_conflict_words(const char *src, const char *dst) {
     while (i < M && j < N) {
         if (token_eq(&r_toks[i], &s_toks[j])) {
             fwrite(r_toks[i].ptr, 1, r_toks[i].len, f);
-            i++;
-            j++;
+            ++i;
+            ++j;
         } else if (dp[(i + 1) * (N + 1) + j] >= dp[i * (N + 1) + (j + 1)]) {
             fwrite(s_toks[j].ptr, 1, s_toks[j].len, f);
-            i++;
-            j++;
+            ++i;
+            ++j;
         } else {
             fwrite(s_toks[j].ptr, 1, s_toks[j].len, f);
-            j++;
+            ++j;
         }
     }
     while (j < N) {
         fwrite(s_toks[j].ptr, 1, s_toks[j].len, f);
-        j++;
+        ++j;
     }
 
+    fflush(f);
+    apply_src_mode_fd(src, fileno(f));
     fclose(f);
     free(dp);
     free(r_toks);
     free(s_toks);
     free(sb_data);
     free(real_data);
-    struct stat st;
-    if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
     return 0;
 }
 
@@ -757,39 +1144,54 @@ static int apply_file_commit(const char *src, const char *dst, SbConflictResolut
 }
 
 int Sandbox_apply_conflict_merge(const char *src, const char *dst, SbConflictResolution res) {
-    if (!src || !dst) return -1;
+    if (!src || !dst) {
+        return -1;
+    }
     return apply_file_commit(src, dst, res, 1);
 }
 
-/* nftw walk state */
-
-/* PendingList body — forward-declared as opaque in sandbox.h */
-struct PendingList {
-    PendingEntry *items;
-    int count;
-    int capacity;
-};
+/*
+ * nftw walk state
+ */
 
 static void pending_push(PendingList *pl, SbPendingKind kind, const char *real_path, const char *src_path, int is_symlink) {
     if (pl->count >= pl->capacity) {
         int nc = pl->capacity ? pl->capacity * 2 : 32;
         PendingEntry *tmp = realloc(pl->items, (size_t)nc * sizeof(PendingEntry));
-        if (!tmp) return;
+        if (!tmp) {
+            return;
+        }
         pl->items = tmp;
         pl->capacity = nc;
     }
     PendingEntry *e = &pl->items[pl->count++];
+    memset(e, 0, sizeof(*e));
     e->kind = kind;
     e->conflict_resolution = SB_CONFLICT_REPLACE;
     e->is_symlink = is_symlink;
-    strncpy(e->real_path, real_path, sizeof(e->real_path) - 1);
-    e->real_path[sizeof(e->real_path) - 1] = '\0';
+    snprintf(e->real_path, sizeof(e->real_path), "%s", real_path);
     if (src_path) {
-        strncpy(e->src_path, src_path, sizeof(e->src_path) - 1);
-        e->src_path[sizeof(e->src_path) - 1] = '\0';
+        snprintf(e->src_path, sizeof(e->src_path), "%s", src_path);
     } else {
         e->src_path[0] = '\0';
     }
+
+    int64_t old_sz = 0;
+    int64_t new_sz = 0;
+    struct stat st;
+    if (kind != SB_PENDING_NEW) {
+        if ((is_symlink ? lstat(real_path, &st) : stat(real_path, &st)) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
+            old_sz = (int64_t)st.st_size;
+        }
+    }
+    if (kind != SB_PENDING_DELETE && src_path && src_path[0]) {
+        if ((is_symlink ? lstat(src_path, &st) : stat(src_path, &st)) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
+            new_sz = (int64_t)st.st_size;
+        }
+    }
+    e->old_size = old_sz;
+    e->new_size = new_sz;
+    e->size_delta = new_sz - old_sz;
 }
 
 static struct {
@@ -803,7 +1205,7 @@ static struct {
     PendingList *collect_list;
     PendingList *active_list; /* active list containing conflict_resolution per file */
     /* Optional path filter for selective commit:
-     *   NULL → commit all   non-NULL → commit only paths in the list */
+     *   nullptr -> commit all   non-null -> commit only paths in the list */
     const char **filter_paths;
     int filter_count;
 } s_walk;
@@ -811,43 +1213,59 @@ static struct {
 /* mkdir -p for real-FS parent directories during commit */
 static int commit_mkdir_p(const char *path) {
     char tmp[4096];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    snprintf(tmp, sizeof(tmp), "%s", path);
     size_t len = strlen(tmp);
-    if (len > 0 && tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    if (len > 0 && tmp[len - 1] == '/') {
+        tmp[len - 1] = '\0';
+    }
 
     uid_t parent_uid = getuid();
     gid_t parent_gid = getgid();
 
-    for (char *p = tmp + 1; *p; p++) {
+    for (char *p = tmp + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
-            struct stat pst;
-            if (stat(tmp, &pst) == 0) {
-                parent_uid = pst.st_uid;
-                parent_gid = pst.st_gid;
-            } else if (mkdir(tmp, 0755) == 0) {
-                if (chown(tmp, parent_uid, parent_gid) != 0) {}
-            } else if (errno != EEXIST) {
+            if (mkdir(tmp, 0755) == 0) {
+                int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (dfd >= 0) {
+                    if (fchown(dfd, parent_uid, parent_gid) != 0) {
+                        /* Best-effort ownership preservation */
+                    }
+                    close(dfd);
+                }
+            } else if (errno == EEXIST) {
+                int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (dfd >= 0) {
+                    struct stat pst;
+                    if (fstat(dfd, &pst) == 0) {
+                        parent_uid = pst.st_uid;
+                        parent_gid = pst.st_gid;
+                    }
+                    close(dfd);
+                }
+            } else {
                 return -1;
             }
             *p = '/';
         }
     }
-    struct stat fst;
-    if (stat(tmp, &fst) != 0) {
-        if (mkdir(tmp, 0755) == 0) {
-            if (chown(tmp, parent_uid, parent_gid) != 0) {}
-        } else if (errno != EEXIST) {
-            return -1;
+    if (mkdir(tmp, 0755) == 0) {
+        int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (dfd >= 0) {
+            if (fchown(dfd, parent_uid, parent_gid) != 0) {
+                /* Best-effort ownership preservation */
+            }
+            close(dfd);
         }
+    } else if (errno != EEXIST) {
+        return -1;
     }
     return 0;
 }
 
 static SbConflictResolution get_conflict_res(const char *real_path) {
     if (s_walk.active_list) {
-        for (int i = 0; i < s_walk.active_list->count; i++) {
+        for (int i = 0; i < s_walk.active_list->count; ++i) {
             if (strcmp(s_walk.active_list->items[i].real_path, real_path) == 0) {
                 return s_walk.active_list->items[i].conflict_resolution;
             }
@@ -856,115 +1274,126 @@ static SbConflictResolution get_conflict_res(const char *real_path) {
     return SB_CONFLICT_REPLACE;
 }
 
-/* Returns 1 if real_path passes the active filter (or no filter is set). */
-static int walk_filter_pass(const char *real_path) {
-    if (!s_walk.filter_paths) return 1;
-    for (int i = 0; i < s_walk.filter_count; i++)
-        if (strcmp(s_walk.filter_paths[i], real_path) == 0) return 1;
-    return 0;
+static bool walk_filter_pass(const char *real_path) {
+    if (!s_walk.filter_paths) {
+        return true;
+    }
+    for (int i = 0; i < s_walk.filter_count; ++i) {
+        if (strcmp(s_walk.filter_paths[i], real_path) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
-/* Commit overlay upper-layer writes and whiteouts to real filesystem. */
-
-/* Width of the prefix we strip to recover the real path:
- *   fpath  =  {sandbox_root}/upper{real_path}
- *   prefix =  {sandbox_root}/upper            (length = root_len + 6)
+/**
+ * Commit overlay upper-layer writes and whiteouts to real filesystem.
  */
 static size_t s_overlay_prefix_len;
 
-static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf) {
-    (void)ftwbuf;
+static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typeflag, [[maybe_unused]] struct FTW *ftwbuf) {
 
     /* Recover real filesystem path */
     const char *real_path = fpath + s_overlay_prefix_len;
-    if (!real_path || real_path[0] != '/') return 0;
+    if (!real_path || real_path[0] != '/') {
+        return 0;
+    }
 
-    /* Directories are created on demand when committing files inside them
-     * (see commit_mkdir_p(parent) below). Never create directories on the
-     * real filesystem duringFTW_D/FTW_DP walks, as Sandbox_collect_pending()
-     * (used by 'status') also walks the upper tree and pre_populate_upper_dirs()
-     * creates stub directories that must not leak to the host. */
     if (typeflag == FTW_D || typeflag == FTW_DP) {
         return 0;
     }
 
-    if (typeflag != FTW_F && typeflag != FTW_SL) return 0;
+    if (typeflag != FTW_F && typeflag != FTW_SL) {
+        return 0;
+    }
 
-    /* Whiteout detection */
-    const char *basename = strrchr(fpath, '/');
-    basename = basename ? basename + 1 : fpath;
+    // Whiteout detection
+    const char *basename_str = strrchr(fpath, '/');
+    basename_str = basename_str ? basename_str + 1 : fpath;
 
-    /* Opaque directory marker — handled by directory creation above */
-    if (strcmp(basename, ".wh..wh..opq") == 0) return 0;
+    // Opaque directory marker
+    if (strcmp(basename_str, ".wh..wh..opq") == 0) {
+        return 0;
+    }
 
-    /* Name-based whiteout: .wh.<filename> → delete real file */
-    if (strncmp(basename, ".wh.", 4) == 0) {
-        /* real target path: same dir, strip ".wh." prefix from filename */
+    // Name-based whiteout: .wh.<filename> -> delete real file
+    if (strncmp(basename_str, ".wh.", 4) == 0) {
         char real_target[4096];
         const char *dir_end = strrchr(real_path, '/');
-        if (!dir_end) return 0;
-        size_t dir_len = (size_t)(dir_end - real_path) + 1;
-        snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename + 4);
-
-        if (s_walk.collect_mode) {
-            pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_target, NULL, 0);
+        if (!dir_end) {
             return 0;
         }
-        if (!walk_filter_pass(real_target)) return 0;
+        size_t dir_len = (size_t)(dir_end - real_path) + 1;
+        snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename_str + 4);
+
+        if (s_walk.collect_mode) {
+            pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_target, nullptr, 0);
+            return 0;
+        }
+        if (!walk_filter_pass(real_target)) {
+            return 0;
+        }
         if (s_walk.print_only) {
             printf("  [DELETE] %s\n", real_target);
             return 0;
         }
         if (remove(real_target) == 0 || errno == ENOENT) {
             printf("  \xe2\x9c\x93 [DELETE] %s\n", real_target);
-            s_walk.committed++;
+            ++s_walk.committed;
         } else {
             fprintf(stderr, "  \xe2\x9c\x97 failed to delete: %s\n", real_target);
-            s_walk.errors++;
+            ++s_walk.errors;
         }
         return 0;
     }
 
-    /* Device whiteout: char device (0, 0) → delete real file */
+    /* Device whiteout: char device (0, 0) -> delete real file */
     if (typeflag == FTW_F && S_ISCHR(sb->st_mode) && sb->st_rdev == 0) {
         if (s_walk.collect_mode) {
-            pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_path, NULL, 0);
+            pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_path, nullptr, 0);
             return 0;
         }
-        if (!walk_filter_pass(real_path)) return 0;
+        if (!walk_filter_pass(real_path)) {
+            return 0;
+        }
         if (s_walk.print_only) {
             printf("  [DELETE] %s\n", real_path);
             return 0;
         }
         if (remove(real_path) == 0 || errno == ENOENT) {
             printf("  \xe2\x9c\x93 [DELETE] %s\n", real_path);
-            s_walk.committed++;
+            ++s_walk.committed;
         } else {
             fprintf(stderr, "  \xe2\x9c\x97 failed to delete: %s\n", real_path);
-            s_walk.errors++;
+            ++s_walk.errors;
         }
         return 0;
     }
 
-    /* Skip runtime sockets, FIFOs, and non-regular device nodes (e.g. UNIX sockets in ~/.local/share) */
-    if (typeflag == FTW_F && !S_ISREG(sb->st_mode)) return 0;
+    // Skip runtime sockets, FIFOs, and non-regular device nodes
+    if (typeflag == FTW_F && !S_ISREG(sb->st_mode)) {
+        return 0;
+    }
 
-    /* Regular file or symlink: copy to real FS */
+    // Regular file or symlink: copy to real FS
     struct stat real_st;
-    int is_new = ((typeflag == FTW_SL ? lstat(real_path, &real_st) : stat(real_path, &real_st)) != 0);
+    int is_new = (typeflag == FTW_SL ? lstat(real_path, &real_st) : stat(real_path, &real_st)) != 0;
     int is_conflict = 0;
 
     if (!is_new && typeflag == FTW_SL) {
         char up_lnk[4096], rl_lnk[4096];
         ssize_t un = readlink(fpath, up_lnk, sizeof(up_lnk) - 1);
         ssize_t rn = readlink(real_path, rl_lnk, sizeof(rl_lnk) - 1);
-        if (un > 0 && un == rn && memcmp(up_lnk, rl_lnk, (size_t)un) == 0)
+        if (un > 0 && un == rn && memcmp(up_lnk, rl_lnk, (size_t)un) == 0) {
             return 0;
+        }
     } else if (!is_new && typeflag != FTW_SL) {
         uint32_t upper_hash = crc32_file(fpath);
         uint32_t real_hash = crc32_file(real_path);
-        if (upper_hash == real_hash) return 0;
-        if (real_st.st_mtim.tv_sec > sb->st_mtim.tv_sec) {
+        if (upper_hash == real_hash) {
+            return 0;
+        }
+        if (real_st.st_mtime > sb->st_mtime) {
             is_conflict = 1;
         }
     }
@@ -976,17 +1405,18 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
         return 0;
     }
 
-    if (!walk_filter_pass(real_path)) return 0;
+    if (!walk_filter_pass(real_path)) {
+        return 0;
+    }
 
     if (s_walk.print_only) {
         printf("  [%s] %s\n", is_new ? "NEW     " : (is_conflict ? "CONFLICT" : "MODIFY  "), real_path);
         return 0;
     }
 
-    /* Ensure parent directory exists */
+    // Ensure parent directory exists
     char parent[4096];
-    strncpy(parent, real_path, sizeof(parent) - 1);
-    parent[sizeof(parent) - 1] = '\0';
+    snprintf(parent, sizeof(parent), "%s", real_path);
     char *sl = strrchr(parent, '/');
     if (sl && sl > parent) {
         *sl = '\0';
@@ -994,18 +1424,17 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
     }
 
     if (typeflag == FTW_SL) {
-        /* Recreate symlink */
         char link_target[4096];
         ssize_t n = readlink(fpath, link_target, sizeof(link_target) - 1);
         if (n > 0) {
             link_target[n] = '\0';
-            remove(real_path); /* remove any existing file/link */
+            remove(real_path);
             if (symlink(link_target, real_path) == 0) {
                 printf("  \xe2\x9c\x93 [%s] %s -> %s\n", is_new ? "NEW   " : "MODIFY", real_path, link_target);
-                s_walk.committed++;
+                ++s_walk.committed;
             } else {
                 fprintf(stderr, "  \xe2\x9c\x97 failed symlink: %s\n", real_path);
-                s_walk.errors++;
+                ++s_walk.errors;
             }
         }
         return 0;
@@ -1014,83 +1443,87 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
     SbConflictResolution res = SB_CONFLICT_REPLACE;
     if (is_conflict) {
         res = get_conflict_res(real_path);
-        if (res == SB_CONFLICT_SKIP) return 0;
+        if (res == SB_CONFLICT_SKIP) {
+            return 0;
+        }
     }
 
     if (apply_file_commit(fpath, real_path, res, is_conflict) == 0) {
         const char *tag;
-        if (is_new)
+        if (is_new) {
             tag = "NEW     ";
-        else if (!is_conflict)
+        } else if (!is_conflict) {
             tag = "MODIFY  ";
-        else if (res == SB_CONFLICT_TOP)
+        } else if (res == SB_CONFLICT_TOP) {
             tag = "CONFLICT: TOP    ";
-        else if (res == SB_CONFLICT_END)
+        } else if (res == SB_CONFLICT_END) {
             tag = "CONFLICT: END    ";
-        else if (res == SB_CONFLICT_WORDS)
+        } else if (res == SB_CONFLICT_WORDS) {
             tag = "CONFLICT: WORDS  ";
-        else if (res == SB_CONFLICT_MARKERS)
+        } else if (res == SB_CONFLICT_MARKERS) {
             tag = "CONFLICT: MARKERS";
-        else
+        } else {
             tag = "CONFLICT: REPLACE";
+        }
 
         printf("  \xe2\x9c\x93 [%s] %s\n", tag, real_path);
-        s_walk.committed++;
+        ++s_walk.committed;
     } else {
         fprintf(stderr, "  \xe2\x9c\x97 failed: %s\n", real_path);
-        s_walk.errors++;
+        ++s_walk.errors;
     }
     return 0;
 }
 
 /**
  * Walk all overlay upper directories inside sandbox_root and apply their
- * contents to the real filesystem.  Called as Phase 0 of Sandbox_commit()
- * and Sandbox_print_pending().
+ * contents to the real filesystem.
  */
 static void commit_overlay_upper(const char *sandbox_root, int print_only) {
     char upper_root[4096 + 8];
     snprintf(upper_root, sizeof(upper_root), "%s/upper", sandbox_root);
 
     struct stat st;
-    if (stat(upper_root, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    if (stat(upper_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return;
+    }
 
-    /* Prefix length to strip from fpath to get real_path */
     s_overlay_prefix_len = strlen(upper_root);
     s_walk.print_only = print_only;
 
+#ifdef FTW_ACTIONRETVAL
     nftw(upper_root, overlay_walk_cb, 64, FTW_PHYS | FTW_ACTIONRETVAL);
+#else
+    nftw(upper_root, overlay_walk_cb, 64, FTW_PHYS);
+#endif
 }
 
-static int sandbox_walk_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf) {
-    (void)ftwbuf;
-    if (typeflag != FTW_F) return 0; /* directories are handled implicitly */
+static int sandbox_walk_cb(const char *fpath, [[maybe_unused]] const struct stat *sb, int typeflag, [[maybe_unused]] struct FTW *ftwbuf) {
+    if (typeflag != FTW_F) {
+        return 0;
+    }
 
-    /* Skip internal sandbox infrastructure directories.
-     *   .sandbox_meta/ — CRC-32 sidecar files  (change detection)
-     *   upper/         — overlayfs upper dirs   (committed via Phase 0)
-     *   .work/         — overlayfs scratch dirs (kernel internal state)
-     *   .sandbox_bin/  — fake sudo wrapper      (injected into child PATH) */
-    if (strstr(fpath, "/.sandbox_meta/")) return 0;
-    if (strstr(fpath, "/upper/")) return 0;
-    if (strstr(fpath, "/.work/")) return 0;
-    if (strstr(fpath, "/.sandbox_bin/")) return 0;
-    if (strstr(fpath, "/.snapshots/")) return 0;
+    if (strstr(fpath, "/.sandbox_meta/")) {
+        return 0;
+    }
+    if (strstr(fpath, "/upper/")) {
+        return 0;
+    }
+    if (strstr(fpath, "/.work/")) {
+        return 0;
+    }
+    if (strstr(fpath, "/.sandbox_bin/")) {
+        return 0;
+    }
+    if (strstr(fpath, "/.snapshots/")) {
+        return 0;
+    }
 
-    /* Real path = sandbox path with sandbox_root prefix stripped.
-     * e.g. /tmp/sandbox.../mnt/d/WORK/.../test.txt  ->  /mnt/d/WORK/.../test.txt */
     const char *real_path = fpath + s_walk.root_len;
-    if (!real_path || *real_path != '/') return 0;
+    if (!real_path || *real_path != '/') {
+        return 0;
+    }
 
-    /*
-     * Change detection (content-hash based, with mtime fallback)
-     * mirror_hash: CRC-32 of the real file at the time we mirrored it.
-     * Stored in the sidecar written by populate_sandbox_mirror.
-     * sandbox_hash: CRC-32 of the current sandbox copy.
-     * real_hash:    CRC-32 of the current real file.
-     * Commit if the sandbox copy differs from what we mirrored  (user changed it).
-     * Warn  if the real file also changed since we mirrored it  (conflict).
-     */
     struct stat real_st;
     int real_exists = (stat(real_path, &real_st) == 0);
     int is_new = !real_exists;
@@ -1099,18 +1532,7 @@ static int sandbox_walk_cb(const char *fpath, const struct stat *sb, int typefla
     int is_conflict = 0;
 
     if (!is_new) {
-        /*
-         * Detection strategy:
-         * sidecar present → hash-based (content-aware, timing-independent)
-         * sidecar absent  → mtime fallback (file created inside sandbox,
-         * never mirrored from real FS, no baseline hash)
-         * IMPORTANT: CRC-32 of an empty file is 0, which is the same value
-         * returned by read_sidecar_crc when NO sidecar exists.  We therefore
-         * check sidecar_exists() FIRST to avoid treating an empty-file
-         * baseline as "no sidecar".
-         */
         if (sidecar_exists(s_walk.sandbox_root, real_path)) {
-            /* Hash-based detection — works for empty files and any content */
             uint32_t mirror_hash = read_sidecar_crc(s_walk.sandbox_root, real_path);
             uint32_t sandbox_hash = crc32_file(fpath);
 
@@ -1120,38 +1542,37 @@ static int sandbox_walk_cb(const char *fpath, const struct stat *sb, int typefla
                 is_conflict = (real_hash != mirror_hash && sandbox_hash != real_hash);
             }
         } else {
-            /* No baseline sidecar exists: the file did NOT exist in this sandbox's mirror
-             * when the session began, but it DOES exist on the real filesystem now.
-             * Compare content between sandbox copy and real copy to detect conflict. */
             uint32_t sandbox_hash = crc32_file(fpath);
             uint32_t real_hash = crc32_file(real_path);
             if (sandbox_hash != real_hash) {
                 is_modified = 1;
-                is_conflict = 1; /* created in sandbox AND created/committed externally */
+                is_conflict = 1;
             } else {
-                /* Exact same content: already matches real filesystem */
                 is_modified = 0;
             }
         }
     }
 
-    if (!is_new && !is_modified) return 0; /* unchanged — skip */
+    if (!is_new && !is_modified) {
+        return 0;
+    }
 
-    SbPendingKind pending_kind = is_new ? SB_PENDING_NEW : (is_conflict ? SB_PENDING_CONFLICT : SB_PENDING_MODIFY);
+    SbPendingKind pending_kind = is_new ? SB_PENDING_NEW : is_conflict ? SB_PENDING_CONFLICT : SB_PENDING_MODIFY;
 
     if (s_walk.collect_mode) {
         pending_push(s_walk.collect_list, pending_kind, real_path, fpath, 0);
         return 0;
     }
 
-    if (!walk_filter_pass(real_path)) return 0;
-
-    if (s_walk.print_only) {
-        printf("  [%s] %s\n", is_new ? "NEW     " : (is_conflict ? "CONFLICT" : "MODIFY  "), real_path);
+    if (!walk_filter_pass(real_path)) {
         return 0;
     }
 
-    /* Warn about concurrent modification */
+    if (s_walk.print_only) {
+        printf("  [%s] %s\n", is_new ? "NEW     " : is_conflict ? "CONFLICT" : "MODIFY  ", real_path);
+        return 0;
+    }
+
     if (is_conflict) {
         fprintf(stderr,
                 "  ! conflict: '%s' was also modified by another committer.\n"
@@ -1159,10 +1580,8 @@ static int sandbox_walk_cb(const char *fpath, const struct stat *sb, int typefla
                 real_path);
     }
 
-    /* Ensure parent directory exists in real FS */
     char parent[4096];
-    strncpy(parent, real_path, sizeof(parent) - 1);
-    parent[sizeof(parent) - 1] = '\0';
+    snprintf(parent, sizeof(parent), "%s", real_path);
     char *slash = strrchr(parent, '/');
     if (slash && slash > parent) {
         *slash = '\0';
@@ -1172,97 +1591,89 @@ static int sandbox_walk_cb(const char *fpath, const struct stat *sb, int typefla
     SbConflictResolution res = SB_CONFLICT_REPLACE;
     if (is_conflict) {
         res = get_conflict_res(real_path);
-        if (res == SB_CONFLICT_SKIP) return 0;
+        if (res == SB_CONFLICT_SKIP) {
+            return 0;
+        }
     }
 
     if (apply_file_commit(fpath, real_path, res, is_conflict) == 0) {
         const char *tag;
-        if (is_new)
+        if (is_new) {
             tag = "NEW     ";
-        else if (!is_conflict)
+        } else if (!is_conflict) {
             tag = "MODIFY  ";
-        else if (res == SB_CONFLICT_TOP)
+        } else if (res == SB_CONFLICT_TOP) {
             tag = "CONFLICT: TOP    ";
-        else if (res == SB_CONFLICT_END)
+        } else if (res == SB_CONFLICT_END) {
             tag = "CONFLICT: END    ";
-        else if (res == SB_CONFLICT_WORDS)
+        } else if (res == SB_CONFLICT_WORDS) {
             tag = "CONFLICT: WORDS  ";
-        else if (res == SB_CONFLICT_MARKERS)
+        } else if (res == SB_CONFLICT_MARKERS) {
             tag = "CONFLICT: MARKERS";
-        else
+        } else {
             tag = "CONFLICT: REPLACE";
-
+        }
         printf("  \xe2\x9c\x93 [%s] %s\n", tag, real_path);
-        s_walk.committed++;
+        ++s_walk.committed;
         write_sidecar_crc(s_walk.sandbox_root, real_path, crc32_file(real_path));
     } else {
         fprintf(stderr, "  \xe2\x9c\x97 failed: %s\n", real_path);
-        s_walk.errors++;
+        ++s_walk.errors;
     }
     return 0;
 }
 
-/**
- * Walk the .sandbox_meta directory and detect files that were deleted inside
- * the sandbox (sidecar exists, but the sandbox mirror file does not).
- *
- * For each deleted file:
- *   - print_only=1: print  "  [DELETE] <real_path>"
- *   - print_only=0: remove the real file and increment s_walk.committed
- *
- * Sidecar path format:  <sandbox_root>/.sandbox_meta<real_path>.crc32
- * e.g.:  /tmp/sandbox_XXX/.sandbox_meta/mnt/d/WORK/foo.txt.crc32
- *           → sandbox mirror:  /tmp/sandbox_XXX/mnt/d/WORK/foo.txt
- *           → real path:       /mnt/d/WORK/foo.txt
- */
-static int deletion_walk_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf) {
-    (void)sb;
-    (void)ftwbuf;
-    if (typeflag != FTW_F) return 0;
+static int deletion_walk_cb(const char *fpath, [[maybe_unused]] const struct stat *sb, int typeflag, [[maybe_unused]] struct FTW *ftwbuf) {
+    if (typeflag != FTW_F) {
+        return 0;
+    }
 
-    /* Only process .crc32 sidecar files */
     size_t flen = strlen(fpath);
-    if (flen < 6 || strcmp(fpath + flen - 6, ".crc32") != 0) return 0;
+    if (flen < 6 || strcmp(fpath + flen - 6, ".crc32") != 0) {
+        return 0;
+    }
 
-    /* Derive real_path:
-     *   fpath        = <sandbox_root>/.sandbox_meta<real_path>.crc32
-     *   meta_prefix  = <sandbox_root>/.sandbox_meta
-     *   real_path    = fpath[strlen(meta_prefix) .. flen-6]  (strip .crc32)
-     */
     char meta_prefix[4096 + 16];
     snprintf(meta_prefix, sizeof(meta_prefix), "%s/.sandbox_meta", s_walk.sandbox_root);
     size_t meta_len = strlen(meta_prefix);
 
-    if (strncmp(fpath, meta_prefix, meta_len) != 0) return 0;
-
-    /* real_path starts at fpath + meta_len, ends before .crc32 */
-    size_t rp_len = flen - meta_len - 6; /* subtract ".crc32" */
-    if (rp_len == 0 || rp_len >= 4096) return 0;
-
-    char real_path[4096];
-    strncpy(real_path, fpath + meta_len, rp_len);
-    real_path[rp_len] = '\0';
-
-    /* Only consider paths that look absolute */
-    if (real_path[0] != '/') return 0;
-
-    /* Does the real file still exist? (if not, nothing to delete) */
-    struct stat real_st;
-    if (stat(real_path, &real_st) != 0) return 0;
-
-    /* Does the sandbox mirror copy still exist? */
-    char sandbox_copy[8192];
-    snprintf(sandbox_copy, sizeof(sandbox_copy), "%s%s", s_walk.sandbox_root, real_path);
-    struct stat sb_st;
-    if (stat(sandbox_copy, &sb_st) == 0) return 0; /* still exists — not deleted */
-
-    /* Sandbox copy is gone but real file exists → user deleted it in sandbox */
-    if (s_walk.collect_mode) {
-        pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_path, NULL, 0);
+    if (strncmp(fpath, meta_prefix, meta_len) != 0) {
         return 0;
     }
 
-    if (!walk_filter_pass(real_path)) return 0;
+    size_t rp_len = flen - meta_len - 6;
+    if (rp_len == 0 || rp_len >= 4096) {
+        return 0;
+    }
+
+    char real_path[4096];
+    memcpy(real_path, fpath + meta_len, rp_len);
+    real_path[rp_len] = '\0';
+
+    if (real_path[0] != '/') {
+        return 0;
+    }
+
+    struct stat real_st;
+    if (stat(real_path, &real_st) != 0) {
+        return 0;
+    }
+
+    char sandbox_copy[8192];
+    snprintf(sandbox_copy, sizeof(sandbox_copy), "%s%s", s_walk.sandbox_root, real_path);
+    struct stat sb_st;
+    if (stat(sandbox_copy, &sb_st) == 0) {
+        return 0;
+    }
+
+    if (s_walk.collect_mode) {
+        pending_push(s_walk.collect_list, SB_PENDING_DELETE, real_path, nullptr, 0);
+        return 0;
+    }
+
+    if (!walk_filter_pass(real_path)) {
+        return 0;
+    }
 
     if (s_walk.print_only) {
         printf("  [DELETE] %s\n", real_path);
@@ -1271,42 +1682,45 @@ static int deletion_walk_cb(const char *fpath, const struct stat *sb, int typefl
 
     if (remove(real_path) == 0) {
         printf("  \xe2\x9c\x93 [DELETE] %s\n", real_path);
-        s_walk.committed++;
+        ++s_walk.committed;
     } else {
         fprintf(stderr, "  \xe2\x9c\x97 failed to delete: %s\n", real_path);
-        s_walk.errors++;
+        ++s_walk.errors;
     }
     return 0;
 }
 
 void Sandbox_print_pending(Sandbox *sandbox) {
-    if (!sandbox) return;
+    if (!sandbox) {
+        return;
+    }
     s_walk.sandbox_root = sandbox->sandbox_root;
     s_walk.root_len = strlen(sandbox->sandbox_root);
     s_walk.print_only = 1;
     s_walk.collect_mode = 0;
-    s_walk.collect_list = NULL;
-    s_walk.filter_paths = NULL;
+    s_walk.collect_list = nullptr;
+    s_walk.filter_paths = nullptr;
     s_walk.filter_count = 0;
 
-    /* Phase 0: overlay upper dirs (system packages, HOME changes) */
     commit_overlay_upper(sandbox->sandbox_root, 1);
-
-    /* Phase 1: CWD mirror (DrvFS / Windows paths) */
     nftw(sandbox->sandbox_root, sandbox_walk_cb, 64, FTW_PHYS);
-    /* Phase 2: deletions via sidecar walk */
     char meta_dir[4096 + 16];
     snprintf(meta_dir, sizeof(meta_dir), "%s/.sandbox_meta", sandbox->sandbox_root);
     struct stat mst;
-    if (stat(meta_dir, &mst) == 0)
+    if (stat(meta_dir, &mst) == 0) {
         nftw(meta_dir, deletion_walk_cb, 64, FTW_PHYS);
+    }
     s_walk.print_only = 0;
 }
 
 int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password) {
-    if (!sandbox || !username || !password) return -1;
+    if (!sandbox || !username || !password) {
+        return -1;
+    }
 
-    if (!sandbox_verify_password(username, password)) return -1;
+    if (!sandbox_verify_password(username, password)) {
+        return -1;
+    }
 
     s_walk.sandbox_root = sandbox->sandbox_root;
     s_walk.root_len = strlen(sandbox->sandbox_root);
@@ -1315,48 +1729,54 @@ int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password)
     s_walk.errors = 0;
     s_walk.print_only = 0;
     s_walk.collect_mode = 0;
-    s_walk.collect_list = NULL;
-    s_walk.active_list = NULL;
-    s_walk.filter_paths = NULL;
+    s_walk.collect_list = nullptr;
+    s_walk.active_list = nullptr;
+    s_walk.filter_paths = nullptr;
     s_walk.filter_count = 0;
 
-    /* Phase 0: apply overlay upper dirs (system packages, HOME, /usr, …) */
     commit_overlay_upper(sandbox->sandbox_root, 0);
 
-    /* Phase 1: commit new/modified files from CWD mirror (DrvFS paths) */
     if (nftw(sandbox->sandbox_root, sandbox_walk_cb, 64, FTW_PHYS) != 0) {
         perror("nftw");
         return -1;
     }
 
-    /* Phase 2: commit deletions */
     char meta_dir[4096 + 16];
     snprintf(meta_dir, sizeof(meta_dir), "%s/.sandbox_meta", sandbox->sandbox_root);
     struct stat mst;
-    if (stat(meta_dir, &mst) == 0)
+    if (stat(meta_dir, &mst) == 0) {
         nftw(meta_dir, deletion_walk_cb, 64, FTW_PHYS);
+    }
 
     return s_walk.committed;
 }
 
 int Sandbox_verify_password(const char *username, const char *password) {
-    if (!username || !password) return 0;
+    if (!username || !password) {
+        return 0;
+    }
     return sandbox_verify_password(username, password);
 }
 
 void Sandbox_write_mirror_hash(Sandbox *sandbox, const char *real_path) {
-    if (!sandbox || !real_path) return;
+    if (!sandbox || !real_path) {
+        return;
+    }
     uint32_t crc = crc32_file(real_path);
     write_sidecar_crc(sandbox->sandbox_root, real_path, crc);
 }
 
 int Sandbox_has_sidecar(Sandbox *sandbox, const char *real_path) {
-    if (!sandbox || !real_path) return 0;
+    if (!sandbox || !real_path) {
+        return 0;
+    }
     return sidecar_exists(sandbox->sandbox_root, real_path);
 }
 
 uint32_t Sandbox_read_sidecar_crc(Sandbox *sandbox, const char *real_path) {
-    if (!sandbox || !real_path) return 0;
+    if (!sandbox || !real_path) {
+        return 0;
+    }
     return read_sidecar_crc(sandbox->sandbox_root, real_path);
 }
 
@@ -1365,52 +1785,51 @@ uint32_t Sandbox_calc_crc(const char *path) {
 }
 
 void Sandbox_remove_sidecar(Sandbox *sandbox, const char *real_path) {
-    if (!sandbox || !real_path) return;
+    if (!sandbox || !real_path) {
+        return;
+    }
     char sc[8448];
     sidecar_path(sandbox->sandbox_root, real_path, sc, sizeof(sc));
     unlink(sc);
 }
 
-/*
- * Sandbox_collect_pending
- * Collect all pending changes (new/modified/deleted files) into a heap-
- * allocated PendingList.  The caller owns the list and must free it with
- * PendingList_destroy().
- */
 PendingList *Sandbox_collect_pending(Sandbox *sandbox) {
-    if (!sandbox) return NULL;
+    if (!sandbox) {
+        return nullptr;
+    }
 
     PendingList *pl = calloc(1, sizeof(PendingList));
-    if (!pl) return NULL;
+    if (!pl) {
+        return nullptr;
+    }
 
     s_walk.sandbox_root = sandbox->sandbox_root;
     s_walk.root_len = strlen(sandbox->sandbox_root);
     s_walk.collect_mode = 1;
     s_walk.collect_list = pl;
     s_walk.print_only = 0;
-    s_walk.filter_paths = NULL;
+    s_walk.filter_paths = nullptr;
     s_walk.filter_count = 0;
 
-    /* Phase 0: overlay upper dirs */
     commit_overlay_upper(sandbox->sandbox_root, 0);
-
-    /* Phase 1: CWD mirror */
     nftw(sandbox->sandbox_root, sandbox_walk_cb, 64, FTW_PHYS);
 
-    /* Phase 2: deletions */
     char meta_dir[4096 + 16];
     snprintf(meta_dir, sizeof(meta_dir), "%s/.sandbox_meta", sandbox->sandbox_root);
     struct stat mst;
-    if (stat(meta_dir, &mst) == 0)
+    if (stat(meta_dir, &mst) == 0) {
         nftw(meta_dir, deletion_walk_cb, 64, FTW_PHYS);
+    }
 
     s_walk.collect_mode = 0;
-    s_walk.collect_list = NULL;
+    s_walk.collect_list = nullptr;
     return pl;
 }
 
 void PendingList_destroy(PendingList *pl) {
-    if (!pl) return;
+    if (!pl) {
+        return;
+    }
     free(pl->items);
     free(pl);
 }
@@ -1420,40 +1839,365 @@ int PendingList_count(const PendingList *pl) {
 }
 
 const PendingEntry *PendingList_get(const PendingList *pl, int i) {
-    if (!pl || i < 0 || i >= pl->count) return NULL;
+    if (!pl || i < 0 || i >= pl->count) {
+        return nullptr;
+    }
     return &pl->items[i];
 }
 
 void PendingList_set_resolution(PendingList *pl, int i, SbConflictResolution res) {
-    if (!pl || i < 0 || i >= pl->count) return;
+    if (!pl || i < 0 || i >= pl->count) {
+        return;
+    }
     pl->items[i].conflict_resolution = res;
 }
 
 void PendingList_set_all_resolution(PendingList *pl, SbConflictResolution res) {
-    if (!pl) return;
-    for (int i = 0; i < pl->count; i++) {
+    if (!pl) {
+        return;
+    }
+    for (int i = 0; i < pl->count; ++i) {
         pl->items[i].conflict_resolution = res;
     }
 }
 
-/*
- * Sandbox_commit_selected
- * Authenticate, then commit only the entries whose indices appear in
- * `selected[]` (0-based into `list->items`).
- * Returns the number of files committed, or -1 on auth failure.
- */
+int64_t PendingList_total_size_delta(const PendingList *pl, int64_t *out_added, int64_t *out_removed) {
+    int64_t net = 0;
+    int64_t added = 0;
+    int64_t removed = 0;
+
+    if (pl) {
+        for (int i = 0; i < pl->count; ++i) {
+            int64_t d = pl->items[i].size_delta;
+            net += d;
+            if (d > 0) {
+                added += d;
+            } else if (d < 0) {
+                removed += -d;
+            }
+        }
+    }
+
+    if (out_added) {
+        *out_added = added;
+    }
+    if (out_removed) {
+        *out_removed = removed;
+    }
+    return net;
+}
+
+static void fmt_bytes_abs(int64_t bytes, char *buf, size_t sz) {
+    int64_t b = bytes < 0 ? -bytes : bytes;
+    if (b < 1024) {
+        snprintf(buf, sz, "%lld B", (long long)b);
+    } else if (b < 1024LL * 1024) {
+        snprintf(buf, sz, "%.2f KB", (double)b / 1024.0);
+    } else if (b < 1024LL * 1024 * 1024) {
+        snprintf(buf, sz, "%.2f MB", (double)b / (1024.0 * 1024.0));
+    } else {
+        snprintf(buf, sz, "%.2f GB", (double)b / (1024.0 * 1024.0 * 1024.0));
+    }
+}
+
+typedef struct {
+    const char *ptr;
+    size_t len;
+} SbLine;
+
+static SbLine *split_lines(const char *data, size_t data_len, size_t *out_count) {
+    *out_count = 0;
+    if (!data || data_len == 0) {
+        return nullptr;
+    }
+    size_t cap = 64;
+    size_t count = 0;
+    SbLine *lines = malloc(cap * sizeof(SbLine));
+    if (!lines) {
+        return nullptr;
+    }
+    size_t i = 0;
+    while (i < data_len) {
+        size_t start = i;
+        while (i < data_len && data[i] != '\n') {
+            ++i;
+        }
+        size_t len = i - start;
+        if (i < data_len && data[i] == '\n') {
+            ++i;
+        }
+        if (count >= cap) {
+            cap *= 2;
+            SbLine *tmp = realloc(lines, cap * sizeof(SbLine));
+            if (!tmp) {
+                free(lines);
+                return nullptr;
+            }
+            lines = tmp;
+        }
+        lines[count].ptr = data + start;
+        lines[count].len = len;
+        ++count;
+    }
+    *out_count = count;
+    return lines;
+}
+
+void Sandbox_print_entry_diff(const PendingEntry *e) {
+    if (!e) {
+        return;
+    }
+
+    const char *status_str =
+        e->kind == SB_PENDING_DELETE     ? "\033[31mDELETE\033[0m"
+        : e->kind == SB_PENDING_CONFLICT ? "\033[35mCONFLICT\033[0m"
+        : e->kind == SB_PENDING_MODIFY   ? "\033[33mMODIFY\033[0m"
+                                         : "\033[32mNEW\033[0m";
+
+    char old_s[32], new_s[32], delta_s[32];
+    fmt_bytes_abs(e->old_size, old_s, sizeof(old_s));
+    fmt_bytes_abs(e->new_size, new_s, sizeof(new_s));
+    fmt_bytes_abs(e->size_delta, delta_s, sizeof(delta_s));
+    const char *sign = e->size_delta < 0 ? "\033[31m-" : "\033[32m+";
+
+    printf("\n\033[1mFile  :\033[0m %s\n", e->real_path);
+    printf("\033[1mStatus:\033[0m %s   \033[1mSize:\033[0m %s -> %s (%s%s\033[0m)\n",
+           status_str, old_s, new_s, sign, delta_s);
+
+    if (e->is_symlink) {
+        char old_lnk[4096], new_lnk[4096];
+        if (e->kind != SB_PENDING_NEW) {
+            ssize_t n = readlink(e->real_path, old_lnk, sizeof(old_lnk) - 1);
+            if (n >= 0) {
+                old_lnk[n] = '\0';
+                printf("\033[31m- symlink -> %s\033[0m\n", old_lnk);
+            }
+        }
+        if (e->kind != SB_PENDING_DELETE && e->src_path[0]) {
+            ssize_t n = readlink(e->src_path, new_lnk, sizeof(new_lnk) - 1);
+            if (n >= 0) {
+                new_lnk[n] = '\0';
+                printf("\033[32m+ symlink -> %s\033[0m\n", new_lnk);
+            }
+        }
+        return;
+    }
+
+    constexpr size_t MAX_PREVIEW_LINES = 200;
+
+    if (e->kind == SB_PENDING_NEW) {
+        size_t len = 0;
+        char *data = read_entire_file(e->src_path, &len);
+        if (!data) {
+            printf("  (unable to read sandbox file)\n");
+            return;
+        }
+        if (len == 0) {
+            printf("  (empty file)\n");
+            free(data);
+            return;
+        }
+        if (memchr(data, '\0', len)) {
+            printf("  [Binary file created: %s]\n", new_s);
+            free(data);
+            return;
+        }
+        size_t nlines = 0;
+        SbLine *lines = split_lines(data, len, &nlines);
+        size_t limit = nlines < MAX_PREVIEW_LINES ? nlines : MAX_PREVIEW_LINES;
+        for (size_t i = 0; i < limit; ++i) {
+            printf("\033[32m+ %4zu | %.*s\033[0m\n", i + 1, (int)lines[i].len, lines[i].ptr);
+        }
+        if (nlines > limit) {
+            printf("\033[2m... (%zu more lines omitted)\033[0m\n", nlines - limit);
+        }
+        printf("\033[32m+%zu line(s) added\033[0m\n", nlines);
+        free(lines);
+        free(data);
+        return;
+    }
+
+    if (e->kind == SB_PENDING_DELETE) {
+        size_t len = 0;
+        char *data = read_entire_file(e->real_path, &len);
+        if (!data) {
+            printf("  (deleted file content unavailable)\n");
+            return;
+        }
+        if (len == 0) {
+            printf("  (empty file deleted)\n");
+            free(data);
+            return;
+        }
+        if (memchr(data, '\0', len)) {
+            printf("  [Binary file deleted: %s]\n", old_s);
+            free(data);
+            return;
+        }
+        size_t nlines = 0;
+        SbLine *lines = split_lines(data, len, &nlines);
+        size_t limit = nlines < MAX_PREVIEW_LINES ? nlines : MAX_PREVIEW_LINES;
+        for (size_t i = 0; i < limit; ++i) {
+            printf("\033[31m- %4zu | %.*s\033[0m\n", i + 1, (int)lines[i].len, lines[i].ptr);
+        }
+        if (nlines > limit) {
+            printf("\033[2m... (%zu more lines omitted)\033[0m\n", nlines - limit);
+        }
+        printf("\033[31m-%zu line(s) removed\033[0m\n", nlines);
+        free(lines);
+        free(data);
+        return;
+    }
+
+    /* SB_PENDING_MODIFY or SB_PENDING_CONFLICT */
+    size_t old_len = 0, new_len = 0;
+    char *old_data = read_entire_file(e->real_path, &old_len);
+    char *new_data = read_entire_file(e->src_path, &new_len);
+    if (!old_data || !new_data) {
+        printf("  (unable to read files for diff)\n");
+        free(old_data);
+        free(new_data);
+        return;
+    }
+    if (memchr(old_data, '\0', old_len) || memchr(new_data, '\0', new_len)) {
+        printf("  [Binary file modified: %s -> %s (%s%s\033[0m)]\n", old_s, new_s, sign, delta_s);
+        free(old_data);
+        free(new_data);
+        return;
+    }
+
+    size_t m = 0, n = 0;
+    SbLine *old_lines = split_lines(old_data, old_len, &m);
+    SbLine *new_lines = split_lines(new_data, new_len, &n);
+
+    if (m * n > 2000000 || m > 2000 || n > 2000) {
+        char *diff_argv[] = {"diff", "-u", "--color=always", (char *)e->real_path, (char *)e->src_path, nullptr};
+        run_argv(diff_argv);
+        free(old_lines);
+        free(new_lines);
+        free(old_data);
+        free(new_data);
+        return;
+    }
+
+    int *dp = calloc((m + 1) * (n + 1), sizeof(int));
+    if (!dp) {
+        free(old_lines);
+        free(new_lines);
+        free(old_data);
+        free(new_data);
+        return;
+    }
+
+    for (int i = (int)m - 1; i >= 0; --i) {
+        for (int j = (int)n - 1; j >= 0; --j) {
+            if (old_lines[i].len == new_lines[j].len &&
+                memcmp(old_lines[i].ptr, new_lines[j].ptr, old_lines[i].len) == 0) {
+                dp[(size_t)i * (n + 1) + (size_t)j] = 1 + dp[(size_t)(i + 1) * (n + 1) + (size_t)(j + 1)];
+            } else {
+                int down = dp[(size_t)(i + 1) * (n + 1) + (size_t)j];
+                int right = dp[(size_t)i * (n + 1) + (size_t)(j + 1)];
+                dp[(size_t)i * (n + 1) + (size_t)j] = (down > right) ? down : right;
+            }
+        }
+    }
+
+    typedef struct {
+        char op;
+        size_t old_ln;
+        size_t new_ln;
+        const char *ptr;
+        size_t len;
+    } DiffOp;
+
+    DiffOp *ops = malloc((m + n + 1) * sizeof(DiffOp));
+    if (ops) {
+        size_t nops = 0;
+        size_t i = 0, j = 0;
+        size_t added_cnt = 0, removed_cnt = 0;
+        while (i < m && j < n) {
+            if (old_lines[i].len == new_lines[j].len &&
+                memcmp(old_lines[i].ptr, new_lines[j].ptr, old_lines[i].len) == 0) {
+                ops[nops++] = (DiffOp){' ', i + 1, j + 1, old_lines[i].ptr, old_lines[i].len};
+                ++i;
+                ++j;
+            } else if (dp[(i + 1) * (n + 1) + j] >= dp[i * (n + 1) + (j + 1)]) {
+                ops[nops++] = (DiffOp){'-', i + 1, 0, old_lines[i].ptr, old_lines[i].len};
+                ++removed_cnt;
+                ++i;
+            } else {
+                ops[nops++] = (DiffOp){'+', 0, j + 1, new_lines[j].ptr, new_lines[j].len};
+                ++added_cnt;
+                ++j;
+            }
+        }
+        while (i < m) {
+            ops[nops++] = (DiffOp){'-', i + 1, 0, old_lines[i].ptr, old_lines[i].len};
+            ++removed_cnt;
+            ++i;
+        }
+        while (j < n) {
+            ops[nops++] = (DiffOp){'+', 0, j + 1, new_lines[j].ptr, new_lines[j].len};
+            ++added_cnt;
+            ++j;
+        }
+
+        const size_t ctx = 3;
+        int in_hunk = 0;
+        for (size_t k = 0; k < nops; ++k) {
+            int near_change = 0;
+            size_t lo = k > ctx ? k - ctx : 0;
+            size_t hi = (k + ctx < nops) ? k + ctx : (nops > 0 ? nops - 1 : 0);
+            for (size_t t = lo; t <= hi; ++t) {
+                if (ops[t].op != ' ') {
+                    near_change = 1;
+                    break;
+                }
+            }
+            if (!near_change) {
+                in_hunk = 0;
+                continue;
+            }
+            if (!in_hunk) {
+                printf("\033[36m@@ -%zu +%zu @@\033[0m\n",
+                       ops[k].old_ln ? ops[k].old_ln : 1,
+                       ops[k].new_ln ? ops[k].new_ln : 1);
+                in_hunk = 1;
+            }
+            if (ops[k].op == '-') {
+                printf("\033[31m- %4zu      | %.*s\033[0m\n", ops[k].old_ln, (int)ops[k].len, ops[k].ptr);
+            } else if (ops[k].op == '+') {
+                printf("\033[32m+      %4zu | %.*s\033[0m\n", ops[k].new_ln, (int)ops[k].len, ops[k].ptr);
+            } else {
+                printf("\033[2m  %4zu %4zu | %.*s\033[0m\n", ops[k].old_ln, ops[k].new_ln, (int)ops[k].len, ops[k].ptr);
+            }
+        }
+        printf("\033[32m+%zu line(s) added\033[0m, \033[31m-%zu line(s) removed\033[0m\n", added_cnt, removed_cnt);
+        free(ops);
+    }
+
+    free(dp);
+    free(old_lines);
+    free(new_lines);
+    free(old_data);
+    free(new_data);
+}
+
 int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *password, PendingList *list, const int *selected, int n_selected) {
-    if (!sandbox || !username || !password || !list || !selected || n_selected <= 0)
+    if (!sandbox || !username || !password || !list || !selected || n_selected <= 0) {
         return -1;
+    }
 
-    if (!sandbox_verify_password(username, password)) return -1;
+    if (!sandbox_verify_password(username, password)) {
+        return -1;
+    }
 
-    /* Build the filter: array of real_path pointers from selected entries.
-     * We borrow the pointers from list->items (no extra allocation needed). */
     const char **filter = malloc((size_t)n_selected * sizeof(char *));
-    if (!filter) return -1;
+    if (!filter) {
+        return -1;
+    }
 
-    for (int i = 0; i < n_selected; i++) {
+    for (int i = 0; i < n_selected; ++i) {
         int idx = selected[i];
         if (idx < 0 || idx >= list->count) {
             free(filter);
@@ -1473,92 +2217,116 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
     s_walk.filter_paths = filter;
     s_walk.filter_count = n_selected;
 
-    /* Phase 0: overlay upper dirs */
     commit_overlay_upper(sandbox->sandbox_root, 0);
-
-    /* Phase 1: CWD mirror */
     nftw(sandbox->sandbox_root, sandbox_walk_cb, 64, FTW_PHYS);
 
-    /* Phase 2: deletions */
     char meta_dir[4096 + 16];
     snprintf(meta_dir, sizeof(meta_dir), "%s/.sandbox_meta", sandbox->sandbox_root);
     struct stat mst;
-    if (stat(meta_dir, &mst) == 0)
+    if (stat(meta_dir, &mst) == 0) {
         nftw(meta_dir, deletion_walk_cb, 64, FTW_PHYS);
+    }
 
-    s_walk.filter_paths = NULL;
+    s_walk.filter_paths = nullptr;
     s_walk.filter_count = 0;
-    s_walk.active_list = NULL;
+    s_walk.active_list = nullptr;
     free(filter);
 
     return s_walk.committed;
 }
 
-/* =========================================================================
+/*
  * Snapshot & Rollback Subsystem
- * ========================================================================= */
+ */
+
+static bool is_snapshot_skip_entry(const char *name) {
+    return strcmp(name, ".") == 0 ||
+           strcmp(name, "..") == 0 ||
+           strcmp(name, ".snapshots") == 0 ||
+           strcmp(name, ".work") == 0 ||
+           strcmp(name, ".sandbox_bin") == 0;
+}
 
 static int snapshot_capture(const char *sandbox_root, const char *snap_dir) {
-    char cmd[16384];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", snap_dir, snap_dir);
-    if (system(cmd) != 0) return -1;
-
-    char upper[4096];
-    snprintf(upper, sizeof(upper), "%s/upper", sandbox_root);
-    struct stat st;
-    if (stat(upper, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", upper, snap_dir);
-        system(cmd);
+    if (rm_rf_safe(snap_dir) != 0) {
+        return -1;
+    }
+    if (mkdir_p_local(snap_dir) != 0) {
+        return -1;
     }
 
-    char mnt[4096];
-    snprintf(mnt, sizeof(mnt), "%s/mnt", sandbox_root);
-    if (stat(mnt, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", mnt, snap_dir);
-        system(cmd);
+    DIR *dir = opendir(sandbox_root);
+    if (!dir) {
+        return -1;
     }
 
-    char meta[4096];
-    snprintf(meta, sizeof(meta), "%s/.sandbox_meta", sandbox_root);
-    if (stat(meta, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", meta, snap_dir);
-        system(cmd);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (is_snapshot_skip_entry(ent->d_name)) {
+            continue;
+        }
+        char src_entry[8192];
+        int n = snprintf(src_entry, sizeof(src_entry), "%s/%s", sandbox_root, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(src_entry)) {
+            continue;
+        }
+        char *cp_argv[] = {"cp", "-a", src_entry, (char *)snap_dir, nullptr};
+        run_argv(cp_argv);
     }
-
+    closedir(dir);
     return 0;
 }
 
 static int snapshot_restore(const char *sandbox_root, const char *snap_dir) {
     struct stat st;
-    if (stat(snap_dir, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-
-    char cmd[16384];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s/upper' '%s/mnt' '%s/.sandbox_meta' '%s/.work'", sandbox_root, sandbox_root, sandbox_root, sandbox_root);
-    system(cmd);
-
-    snprintf(cmd, sizeof(cmd), "mkdir -p '%s/.work'", sandbox_root);
-    system(cmd);
-
-    char snap_upper[4096];
-    snprintf(snap_upper, sizeof(snap_upper), "%s/upper", snap_dir);
-    if (stat(snap_upper, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", snap_upper, sandbox_root);
-        system(cmd);
+    if (stat(snap_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
     }
 
-    char snap_mnt[4096];
-    snprintf(snap_mnt, sizeof(snap_mnt), "%s/mnt", snap_dir);
-    if (stat(snap_mnt, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", snap_mnt, sandbox_root);
-        system(cmd);
+    /* Remove all non-infrastructure entries (and .work) from sandbox_root */
+    DIR *dir = opendir(sandbox_root);
+    if (!dir) {
+        return -1;
     }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 ||
+            strcmp(ent->d_name, "..") == 0 ||
+            strcmp(ent->d_name, ".snapshots") == 0 ||
+            strcmp(ent->d_name, ".sandbox_bin") == 0) {
+            continue;
+        }
+        char to_remove[8192];
+        int n = snprintf(to_remove, sizeof(to_remove), "%s/%s", sandbox_root, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(to_remove)) {
+            continue;
+        }
+        rm_rf_safe(to_remove);
+    }
+    closedir(dir);
 
-    char snap_meta[4096];
-    snprintf(snap_meta, sizeof(snap_meta), "%s/.sandbox_meta", snap_dir);
-    if (stat(snap_meta, &st) == 0 && S_ISDIR(st.st_mode)) {
-        snprintf(cmd, sizeof(cmd), "cp -a '%s' '%s/'", snap_meta, sandbox_root);
-        system(cmd);
+    char work_dir[4096 + 16];
+    snprintf(work_dir, sizeof(work_dir), "%s/.work", sandbox_root);
+    mkdir_p_local(work_dir);
+
+    /* Restore all captured entries from snap_dir back into sandbox_root */
+    DIR *sdir = opendir(snap_dir);
+    if (!sdir) {
+        return -1;
     }
+    while ((ent = readdir(sdir)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char src_entry[8192];
+        int n = snprintf(src_entry, sizeof(src_entry), "%s/%s", snap_dir, ent->d_name);
+        if (n < 0 || (size_t)n >= sizeof(src_entry)) {
+            continue;
+        }
+        char *cp_argv[] = {"cp", "-a", src_entry, (char *)sandbox_root, nullptr};
+        run_argv(cp_argv);
+    }
+    closedir(sdir);
 
     return 0;
 }
@@ -1566,20 +2334,24 @@ static int snapshot_restore(const char *sandbox_root, const char *snap_dir) {
 static int s_savepoint_counter = 0;
 
 int Sandbox_savepoint_create(Sandbox *sandbox, const char *name, char *out_id, size_t out_id_size) {
-    if (!sandbox) return -1;
+    if (!sandbox) {
+        return -1;
+    }
 
     char id_buf[64];
     if (name && name[0] != '\0') {
-        strncpy(id_buf, name, sizeof(id_buf) - 1);
-        id_buf[sizeof(id_buf) - 1] = '\0';
+        if (!is_valid_savepoint_name(name)) {
+            fprintf(stderr, "savepoint: invalid name '%s' (allowed: [A-Za-z0-9_.-], no '..' or leading '-')\n", name);
+            return -1;
+        }
+        snprintf(id_buf, sizeof(id_buf), "%s", name);
     } else {
-        s_savepoint_counter++;
+        ++s_savepoint_counter;
         snprintf(id_buf, sizeof(id_buf), "%d", s_savepoint_counter);
     }
 
     if (out_id && out_id_size > 0) {
-        strncpy(out_id, id_buf, out_id_size - 1);
-        out_id[out_id_size - 1] = '\0';
+        snprintf(out_id, out_id_size, "%s", id_buf);
     }
 
     char snap_dir[4096 + 128];
@@ -1587,14 +2359,15 @@ int Sandbox_savepoint_create(Sandbox *sandbox, const char *name, char *out_id, s
     return snapshot_capture(sandbox->sandbox_root, snap_dir);
 }
 
-#define MAX_HISTORY_SNAPSHOTS 30
+static constexpr int MAX_HISTORY_SNAPSHOTS = 30;
 static int s_hist_counter = 0;
 
-int Sandbox_checkpoint_history(Sandbox *sandbox, const char *cmd_str) {
-    if (!sandbox) return -1;
-    (void)cmd_str;
+int Sandbox_checkpoint_history(Sandbox *sandbox, [[maybe_unused]] const char *cmd_str) {
+    if (!sandbox) {
+        return -1;
+    }
 
-    s_hist_counter++;
+    ++s_hist_counter;
     char snap_dir[4096 + 128];
     snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/hist_%d", sandbox->sandbox_root, s_hist_counter);
 
@@ -1604,16 +2377,16 @@ int Sandbox_checkpoint_history(Sandbox *sandbox, const char *cmd_str) {
         int old_idx = s_hist_counter - MAX_HISTORY_SNAPSHOTS;
         char old_dir[4096 + 128];
         snprintf(old_dir, sizeof(old_dir), "%s/.snapshots/hist_%d", sandbox->sandbox_root, old_idx);
-        char cmd[16384];
-        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", old_dir);
-        system(cmd);
+        rm_rf_safe(old_dir);
     }
 
-    return (rc == 0) ? s_hist_counter : -1;
+    return rc == 0 ? s_hist_counter : -1;
 }
 
 int Sandbox_rollback_all(Sandbox *sandbox) {
-    if (!sandbox) return -1;
+    if (!sandbox) {
+        return -1;
+    }
 
     char snap_dir[4096 + 128];
     snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/clean", sandbox->sandbox_root);
@@ -1622,40 +2395,46 @@ int Sandbox_rollback_all(Sandbox *sandbox) {
 }
 
 int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name) {
-    if (!sandbox || !name || name[0] == '\0') return -1;
+    if (!sandbox || !name || name[0] == '\0') {
+        return -1;
+    }
+    if (!is_valid_savepoint_name(name)) {
+        return -1;
+    }
 
     char snap_dir[4096 + 128];
     snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/sp_%s", sandbox->sandbox_root, name);
 
     struct stat st;
     if (stat(snap_dir, &st) != 0) {
-        if (strncmp(name, "sp_", 3) == 0) {
+        if (strncmp(name, "sp_", 3) == 0 && is_valid_savepoint_name(name + 3)) {
             snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/sp_%s", sandbox->sandbox_root, name + 3);
-        } else if (strncmp(name, "sp", 2) == 0 && isdigit((unsigned char)name[2])) {
+        } else if (strncmp(name, "sp", 2) == 0 && isdigit((unsigned char)name[2]) && is_valid_savepoint_name(name + 2)) {
             snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/sp_%s", sandbox->sandbox_root, name + 2);
         }
-        if (stat(snap_dir, &st) != 0) return -1;
+        if (stat(snap_dir, &st) != 0) {
+            return -1;
+        }
     }
 
     return snapshot_restore(sandbox->sandbox_root, snap_dir);
 }
 
 int Sandbox_rollback_history(Sandbox *sandbox, int steps) {
-    if (!sandbox || steps <= 0) return -1;
-
+    if (!sandbox || steps <= 0) {
+        return -1;
+    }
     int target_idx = s_hist_counter - steps + 1;
     if (target_idx <= 0) {
         return Sandbox_rollback_all(sandbox);
     }
-
     char snap_dir[4096 + 128];
     snprintf(snap_dir, sizeof(snap_dir), "%s/.snapshots/hist_%d", sandbox->sandbox_root, target_idx);
-
     struct stat st;
     if (stat(snap_dir, &st) != 0) {
         return -1;
     }
-
     s_hist_counter = target_idx - 1;
     return snapshot_restore(sandbox->sandbox_root, snap_dir);
 }
+
