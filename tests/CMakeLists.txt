@@ -1,33 +1,33 @@
-find_package(CMocka REQUIRED)
+enable_language(CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_executable(test_parser test_parser.c)
-target_link_libraries(test_parser PRIVATE parser_lib cmocka)
-add_test(NAME test_parser COMMAND test_parser)
+find_package(GTest QUIET)
+if(NOT GTest_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.18.0
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+endif()
 
-add_executable(test_tokenizer test_tokenizer.c)
-target_link_libraries(test_tokenizer PRIVATE parser_lib cmocka)
-add_test(NAME test_tokenizer COMMAND test_tokenizer)
+include(GoogleTest)
 
-add_executable(test_sandbox test_sandbox.c)
-target_link_libraries(test_sandbox PRIVATE sandbox_lib)
-add_test(NAME test_sandbox COMMAND test_sandbox)
+function(add_sandbox_gtest target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name} PRIVATE ${ARGN} GTest::gtest_main)
+    gtest_discover_tests(${target_name})
+endfunction()
 
-add_executable(test_transaction test_transaction.c)
-target_link_libraries(test_transaction PRIVATE sandbox_lib)
-add_test(NAME test_transaction COMMAND test_transaction)
-
-add_executable(test_cli_args test_cli_args.c)
-target_link_libraries(test_cli_args PRIVATE cli_lib)
-add_test(NAME test_cli_args COMMAND test_cli_args)
-
-add_executable(test_autocomplete test_autocomplete.c)
-target_link_libraries(test_autocomplete PRIVATE completion_lib)
-add_test(NAME test_autocomplete COMMAND test_autocomplete)
-
-add_executable(test_integration test_integration.c)
-target_link_libraries(test_integration PRIVATE sandbox_lib)
-add_test(NAME test_integration COMMAND test_integration)
-
-add_executable(test_container test_container.c)
-target_link_libraries(test_container PRIVATE sandbox_lib cmocka)
-add_test(NAME test_container COMMAND test_container)
+add_sandbox_gtest(test_parser test_parser.cpp parser_lib)
+add_sandbox_gtest(test_tokenizer test_tokenizer.cpp parser_lib)
+add_sandbox_gtest(test_sandbox test_sandbox.cpp sandbox_lib)
+add_sandbox_gtest(test_transaction test_transaction.cpp sandbox_lib)
+add_sandbox_gtest(test_cli_args test_cli_args.cpp cli_lib)
+add_sandbox_gtest(test_autocomplete test_autocomplete.cpp completion_lib)
+add_sandbox_gtest(test_integration test_integration.cpp sandbox_lib)
+add_sandbox_gtest(test_container test_container.cpp sandbox_lib)
