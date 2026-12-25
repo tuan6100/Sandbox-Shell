@@ -50,6 +50,10 @@ typedef struct {
     int can_newuser;
     int can_newns;
     int can_newuts;
+    int can_newnet;
+    int can_newipc;
+    int can_newpid;
+    int strict_mode;
 } Container;
 
 /**
@@ -58,6 +62,18 @@ typedef struct {
  * @return Heap-allocated Container pointer (never NULL under normal memory conditions).
  */
 Container *Container_create(const char *sandbox_root);
+
+/**
+ * @brief Enable or disable hardened strict/untrusted isolation mode.
+ * When enabled, Container_enter() activates CLONE_NEWNET, CLONE_NEWIPC,
+ * CLONE_NEWPID (with fresh /proc and automatic child reaping on exit),
+ * masks /run, /dev/shm, /var/tmp, GUI sockets and sensitive $HOME credential
+ * paths, drops GUI/agent environment variables, sets PR_SET_NO_NEW_PRIVS,
+ * and installs a seccomp-bpf syscall filter.
+ * @param c       Pointer to Container struct.
+ * @param enable  Non-zero to enable strict mode, 0 for default dev mode.
+ */
+void Container_set_strict(Container *c, int enable);
 
 /**
  * @brief Enter the isolated container environment.
