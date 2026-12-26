@@ -517,10 +517,10 @@ SandboxError Sandbox_copy_file(Sandbox *sandbox, const char *real_path, const ch
 
     if (S_ISDIR(stat_buf.st_mode)) {
         char *argv[] = {"cp", "-r", (char *)real_path, full_sandbox_path, nullptr};
-        return (run_argv(argv) == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
+        return run_argv(argv) == 0 ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
     }
     char *argv[] = {"cp", (char *)real_path, full_sandbox_path, nullptr};
-    return (run_argv(argv) == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
+    return run_argv(argv) == 0 ? SANDBOX_SUCCESS : SANDBOX_ERROR_COPY;
 }
 
 SandboxError Sandbox_execute(Sandbox *sandbox, char *const *argv) {
@@ -553,7 +553,6 @@ SandboxError Sandbox_execute(Sandbox *sandbox, char *const *argv) {
         }
     }
     sandbox->sandbox_pid = -1;
-
     return WIFEXITED(status) ? SANDBOX_SUCCESS : SANDBOX_ERROR_EXECUTE;
 }
 
@@ -589,15 +588,12 @@ SandboxError Sandbox_destroy(Sandbox *sandbox) {
     if (!sandbox) {
         return SANDBOX_SUCCESS;
     }
-
     int rm_rc = rm_rf_safe(sandbox->sandbox_root);
-
     for (int i = 0; i < sandbox->allowed_write_count; ++i) {
         free(sandbox->allowed_writes[i]);
     }
-
     free(sandbox);
-    return (rm_rc == 0) ? SANDBOX_SUCCESS : SANDBOX_ERROR_CLEANUP;
+    return rm_rc == 0 ? SANDBOX_SUCCESS : SANDBOX_ERROR_CLEANUP;
 }
 
 const char *Sandbox_strerror(SandboxError error) {
@@ -624,7 +620,7 @@ const char *Sandbox_strerror(SandboxError error) {
 /* Walk sandbox tree and commit changes to real filesystem. */
 
 /**
- * Try to authenticate username + password via the unix_chkpwd(8) helper.
+ * @brief Try to authenticate username + password via the unix_chkpwd(8) helper.
  * @return 1 = correct, 0 = wrong, -1 = helper not available/runnable
  */
 static int verify_via_chkpwd(const char *username, const char *password) {
@@ -1181,12 +1177,12 @@ static void pending_push(PendingList *pl, SbPendingKind kind, const char *real_p
     struct stat st;
     if (kind != SB_PENDING_NEW) {
         if ((is_symlink ? lstat(real_path, &st) : stat(real_path, &st)) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
-            old_sz = (int64_t)st.st_size;
+            old_sz = st.st_size;
         }
     }
     if (kind != SB_PENDING_DELETE && src_path && src_path[0]) {
         if ((is_symlink ? lstat(src_path, &st) : stat(src_path, &st)) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
-            new_sz = (int64_t)st.st_size;
+            new_sz = st.st_size;
         }
     }
     e->old_size = old_sz;
@@ -1229,7 +1225,7 @@ static int commit_mkdir_p(const char *path) {
                 int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
                 if (dfd >= 0) {
                     if (fchown(dfd, parent_uid, parent_gid) != 0) {
-                        /* Best-effort ownership preservation */
+                        // Best-effort ownership preservation
                     }
                     close(dfd);
                 }
@@ -1253,7 +1249,7 @@ static int commit_mkdir_p(const char *path) {
         int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         if (dfd >= 0) {
             if (fchown(dfd, parent_uid, parent_gid) != 0) {
-                /* Best-effort ownership preservation */
+                // Best-effort ownership preservation
             }
             close(dfd);
         }
@@ -1410,7 +1406,7 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
     }
 
     if (s_walk.print_only) {
-        printf("  [%s] %s\n", is_new ? "NEW     " : (is_conflict ? "CONFLICT" : "MODIFY  "), real_path);
+        printf("  [%s] %s\n", is_new ? "NEW     " : is_conflict ? "CONFLICT" : "MODIFY  ", real_path);
         return 0;
     }
 
@@ -1525,7 +1521,7 @@ static int sandbox_walk_cb(const char *fpath, [[maybe_unused]] const struct stat
     }
 
     struct stat real_st;
-    int real_exists = (stat(real_path, &real_st) == 0);
+    int real_exists = stat(real_path, &real_st) == 0;
     int is_new = !real_exists;
 
     int is_modified = 0;
@@ -1536,10 +1532,10 @@ static int sandbox_walk_cb(const char *fpath, [[maybe_unused]] const struct stat
             uint32_t mirror_hash = read_sidecar_crc(s_walk.sandbox_root, real_path);
             uint32_t sandbox_hash = crc32_file(fpath);
 
-            is_modified = (sandbox_hash != mirror_hash);
+            is_modified = sandbox_hash != mirror_hash;
             if (is_modified) {
                 uint32_t real_hash = crc32_file(real_path);
-                is_conflict = (real_hash != mirror_hash && sandbox_hash != real_hash);
+                is_conflict = real_hash != mirror_hash && sandbox_hash != real_hash;
             }
         } else {
             uint32_t sandbox_hash = crc32_file(fpath);

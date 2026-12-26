@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "container.h"
+#include "unotify.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,9 +13,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-#ifdef __linux__
 #include <linux/audit.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sched.h>
@@ -32,7 +32,7 @@ static bool ovl_mkdir_p(const char *path);
  * @param flag  Bitwise flag for unshare(2), e.g. CLONE_NEWUSER or CLONE_NEWNS.
  * @return 1 if the namespace flag is permitted; 0 if denied or unsupported.
  */
-static constexpr int MAX_MOUNTED_ROOTS = 16;
+static constexpr int MAX_MOUNTED_ROOTS = 256;
 
 static bool probe_unshare(int flag) {
     pid_t pid = fork();
@@ -210,13 +210,30 @@ static bool is_path_under(const char *path, const char *prefix) {
 }
 
 /**
+ * @brief Mount an OverlayFS overlay using explicit lowerdir/upperdir/workdir paths.
+ */
+static int mount_overlay_explicit(const char *lower, const char *upper, const char *work, const char *target) {
+    char opts[20480];
+    int n = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s,userxattr", lower, upper, work);
+    if (n > 0 && (size_t)n < sizeof(opts) && mount("overlay", target, "overlay", 0, opts) == 0) {
+        return 0;
+    }
+    n = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work);
+    if (n > 0 && (size_t)n < sizeof(opts)) {
+        return mount("overlay", target, "overlay", 0, opts);
+    }
+    return -1;
+}
+
+/**
  * @brief Mount an OverlayFS filesystem over a system directory.
  * @param sandbox_root   Path to the sandbox root directory.
  * @param real_dir       Host directory to overlay (e.g. "/usr", "/etc", "/tmp").
  * @param is_userns      true if running inside an unprivileged user namespace, false if real root.
+ * @param prepop_depth   Maximum recursion depth when pre-populating upperdir in userns mode.
  * @return 0 on success, -1 on failure.
  */
-static int mount_overlay(const char *sandbox_root, const char *real_dir, bool is_userns) {
+static int mount_overlay_depth(const char *sandbox_root, const char *real_dir, bool is_userns, int prepop_depth) {
     if (!sandbox_root || !real_dir ||
         is_path_under(sandbox_root, real_dir) ||
         is_path_under(real_dir, sandbox_root)) {
@@ -239,51 +256,286 @@ static int mount_overlay(const char *sandbox_root, const char *real_dir, bool is
     ovl_mkdir_p(work);
 
     int ufd = open(upper, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (ufd >= 0) {
+    if (ufd >= 0 && has_st && (st.st_mode & S_ISVTX) != 0) {
         /* Preserve sticky-bit directory permissions (e.g. 01777 on /tmp) so tools
          * checking temporary directory permissions continue to work inside overlay. */
-        if (has_st && (st.st_mode & S_ISVTX) != 0) {
-            fchmod(ufd, st.st_mode & 07777);
-        }
-        /* Pre-create upper dirs BEFORE mount when inside an unprivileged user
-         * namespace so copy-up is never triggered on directories owned by
-         * unmapped host-root (65534). When running as real root (is_userns == false),
-         * skip pre-population so user directories keep their native ownership. */
-        if (is_userns && need_prepopulate) {
-            pre_populate_upper_dirs_fd(rfd, ufd, 3);
-        } else {
-            close(rfd);
+        fchmod(ufd, st.st_mode & 07777);
+    }
+
+    /* Try mounting FIRST before pre-populating upper dirs. If mount() fails
+     * (e.g. /usr on WSL2 due to locked submounts), return immediately without
+     * polluting upper/<dir> so child subtree overlays still pre-populate cleanly. */
+    if (mount_overlay_explicit(real_dir, upper, work, real_dir) != 0) {
+        if (ufd >= 0) {
             close(ufd);
         }
-    } else {
         close(rfd);
+        if (need_prepopulate) {
+            rmdir(upper);
+        }
+        return -1;
     }
 
-    char opts[20480];
-    /* userxattr is required for unprivileged user-namespace overlay (>=5.11) */
-    snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s,userxattr", real_dir, upper, work);
-    if (mount("overlay", real_dir, "overlay", 0, opts) == 0) {
-        return 0;
+    int rc = 0;
+    /* Pre-create upper dirs ONCE per sandbox session when inside an unprivileged
+     * user namespace so copy-up / file creation is never blocked on host-root
+     * directories owned by unmapped UID 65534 (nobody). Unmount briefly while
+     * populating upperdir (mutating upperdir while mounted is undefined in overlayfs),
+     * then re-mount with a fresh workdir. */
+    if (is_userns && need_prepopulate && prepop_depth > 0 && ufd >= 0) {
+        umount2(real_dir, MNT_DETACH);
+        pre_populate_upper_dirs_fd(rfd, ufd, prepop_depth);
+        char work2[8192];
+        int wn = snprintf(work2, sizeof(work2), "%s/.work/%d_p%s", sandbox_root, (int)getpid(), real_dir);
+        if (wn > 0 && (size_t)wn < sizeof(work2)) {
+            ovl_mkdir_p(work2);
+            rc = mount_overlay_explicit(real_dir, upper, work2, real_dir);
+        } else {
+            rc = mount_overlay_explicit(real_dir, upper, work, real_dir);
+        }
     }
-    /* Fallback: without userxattr (root or older kernel) */
-    snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", real_dir, upper, work);
-    return mount("overlay", real_dir, "overlay", 0, opts);
+
+    if (ufd >= 0) {
+        close(ufd);
+    }
+    close(rfd);
+    return rc;
 }
 
-/**
- * @brief Mount an OverlayFS overlay using explicit lowerdir/upperdir/workdir paths.
- */
-static int mount_overlay_explicit(const char *lower, const char *upper, const char *work, const char *target) {
-    char opts[20480];
-    int n = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s,userxattr", lower, upper, work);
-    if (n > 0 && (size_t)n < sizeof(opts) && mount("overlay", target, "overlay", 0, opts) == 0) {
-        return 0;
+static int mount_overlay(const char *sandbox_root, const char *real_dir, bool is_userns) {
+    return mount_overlay_depth(sandbox_root, real_dir, is_userns, 4);
+}
+
+static void record_mounted_root(char mounted_roots[][256], int *n_mounted, const char *path) {
+    if (!mounted_roots || !n_mounted || !path || *n_mounted >= MAX_MOUNTED_ROOTS) {
+        return;
     }
-    n = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work);
-    if (n > 0 && (size_t)n < sizeof(opts)) {
-        return mount("overlay", target, "overlay", 0, opts);
+    snprintf(mounted_roots[*n_mounted], 256, "%s", path);
+    ++(*n_mounted);
+}
+
+/* Recursively overlay `dir` (or its writable subdirectories when `dir` contains
+ * `sandbox_root` or locked submounts such as WSL2 mounts under /usr/lib). */
+static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
+                                   bool is_userns, int prepop_depth, int split_depth,
+                                   char mounted_roots[][256], int *n_mounted) {
+    if (!sandbox_root || !dir || is_path_under(dir, sandbox_root)) {
+        return;
     }
-    return -1;
+    /* /var/log is mounted as a volatile tmpfs separately. */
+    if (strcmp(dir, "/var/log") == 0) {
+        return;
+    }
+
+    bool contains_sandbox = is_path_under(sandbox_root, dir);
+    if (!contains_sandbox) {
+        if (mount_overlay_depth(sandbox_root, dir, is_userns, prepop_depth) == 0) {
+            record_mounted_root(mounted_roots, n_mounted, dir);
+            return;
+        }
+    }
+    if (split_depth <= 0) {
+        return;
+    }
+
+    int pfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (pfd < 0) {
+        return;
+    }
+    DIR *dp = fdopendir(pfd);
+    if (!dp) {
+        close(pfd);
+        return;
+    }
+
+    int child_prepop = contains_sandbox
+                           ? prepop_depth
+                           : ((split_depth <= 1 && prepop_depth > 3) ? 3 : prepop_depth);
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(pfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+        char child[4096];
+        int n = snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
+        if (n > 0 && (size_t)n < sizeof(child)) {
+            mount_overlay_adaptive(sandbox_root, child, is_userns,
+                                   child_prepop, split_depth - 1,
+                                   mounted_roots, n_mounted);
+        }
+    }
+    closedir(dp);
+}
+
+/* Dynamically discover and overlay real top-level system directories under "/"
+ * without hardcoding distro layouts (covers both usrmerge distros and
+ * non-usrmerge distros where /bin, /sbin, /lib, /lib64 are real directories). */
+static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns,
+                                        char mounted_roots[][256], int *n_mounted) {
+    static const char *const skip_top[] = {
+        "proc", "sys", "dev", "run", "tmp",
+        "mnt", "media", "home", "root",
+        "lost+found", "boot", "snap",
+        nullptr
+    };
+
+    int rfd = open("/", O_RDONLY | O_DIRECTORY);
+    if (rfd < 0) {
+        return;
+    }
+    DIR *dp = fdopendir(rfd);
+    if (!dp) {
+        close(rfd);
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        bool skip = false;
+        for (int i = 0; skip_top[i] != nullptr; ++i) {
+            if (strcmp(ent->d_name, skip_top[i]) == 0) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(rfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+        char path[4096];
+        int n = snprintf(path, sizeof(path), "/%s", ent->d_name);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            mount_overlay_adaptive(sandbox_root, path, is_userns, 4, 2, mounted_roots, n_mounted);
+        }
+    }
+    closedir(dp);
+}
+
+/* Check whether a directory subtree contains any UNIX domain socket so host
+ * daemon IPC directories under /run are never hidden behind OverlayFS. */
+static bool dir_contains_socket_fd(int dirfd, int depth) {
+    if (dirfd < 0 || depth < 0) {
+        return false;
+    }
+    int dupfd = dup(dirfd);
+    if (dupfd < 0) {
+        return false;
+    }
+    DIR *dp = fdopendir(dupfd);
+    if (!dp) {
+        close(dupfd);
+        return false;
+    }
+    bool found = false;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(dupfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        if (S_ISSOCK(st.st_mode)) {
+            found = true;
+            break;
+        }
+        if (S_ISDIR(st.st_mode) && depth > 0) {
+            int subfd = openat(dupfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (subfd >= 0) {
+                if (dir_contains_socket_fd(subfd, depth - 1)) {
+                    found = true;
+                }
+                close(subfd);
+                if (found) {
+                    break;
+                }
+            }
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+/* Dynamically overlay non-socket subdirectories under /run using volatile
+ * upperdirs under <sandbox_root>/.work/<pid>_run/ so package managers and tools
+ * on any distro can create runtime locks/PID files without touching host /run,
+ * breaking host IPC sockets, or polluting upper/ commit diffs. */
+static void mount_volatile_run_overlays(const char *sandbox_root) {
+    static const char *const skip_run[] = {
+        "user", "systemd", "udev", "dbus",
+        "wsl", "WSL", "mount", "shm", "credentials",
+        "docker", "podman", "containerd",
+        "postgresql", "mysqld", "X11", "wayland", "sudo",
+        nullptr
+    };
+
+    int rfd = open("/run", O_RDONLY | O_DIRECTORY);
+    if (rfd < 0) {
+        return;
+    }
+    DIR *dp = fdopendir(rfd);
+    if (!dp) {
+        close(rfd);
+        return;
+    }
+    pid_t pid = getpid();
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        bool skip = false;
+        for (int i = 0; skip_run[i] != nullptr; ++i) {
+            if (strcmp(ent->d_name, skip_run[i]) == 0) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(rfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+        int cfd = openat(rfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (cfd < 0) {
+            continue;
+        }
+        bool has_sock = dir_contains_socket_fd(cfd, 2);
+        close(cfd);
+        if (has_sock) {
+            continue;
+        }
+
+        char target[4096], upper[8192], work[8192];
+        int tn = snprintf(target, sizeof(target), "/run/%s", ent->d_name);
+        int un = snprintf(upper, sizeof(upper), "%s/.work/%d_run/upper/%s", sandbox_root, (int)pid, ent->d_name);
+        int wn = snprintf(work, sizeof(work), "%s/.work/%d_run/work/%s", sandbox_root, (int)pid, ent->d_name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target) ||
+            un <= 0 || (size_t)un >= sizeof(upper) ||
+            wn <= 0 || (size_t)wn >= sizeof(work)) {
+            continue;
+        }
+        ovl_mkdir_p(upper);
+        ovl_mkdir_p(work);
+        if (mount_overlay_explicit(target, upper, work, target) != 0) {
+            if (strcmp(ent->d_name, "lock") == 0) {
+                mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755");
+            }
+        }
+    }
+    closedir(dp);
 }
 
 /**
@@ -486,7 +738,7 @@ static constexpr char FAKE_SUDO[] =
     "    if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
     "        exec unshare -U -r -- \"${SHELL:-/bin/sh}\"\n"
     "    fi\n"
-    "    exec unshare -U -r -- \"$@\"\n"
+    "    exec unshare -U -r -- \"${0%/*}/sudo\" -- \"$@\"\n"
     "fi\n"
     "if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
     "    exec \"${SHELL:-/bin/sh}\"\n"
@@ -589,8 +841,26 @@ static void write_shim_script(const char *bin_dir, const char *name, const char 
     close(fd);
 }
 
+static void bind_mount_shim(const char *bin_dir, const char *name, const char *target) {
+    char src[8192];
+    int n = snprintf(src, sizeof(src), "%s/%s", bin_dir, name);
+    if (n < 0 || (size_t)n >= sizeof(src)) {
+        return;
+    }
+    if (mount(src, target, nullptr, MS_BIND, nullptr) == 0) {
+        mount(nullptr, target, nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr);
+    }
+}
+
 /**
- * @brief Install fake sudo/su/runuser wrapper scripts into <sandbox_root>/.sandbox_bin and prepend to PATH.
+ * @brief Install fake sudo/su/runuser wrapper scripts into <sandbox_root>/.sandbox_bin,
+ * bind-mount them over /usr/bin/{sudo,su,runuser} (and /bin/su on non-usrmerge
+ * distros) in the private mount namespace, and prepend .sandbox_bin to PATH.
+ *
+ * Bind-mounting directly onto system paths ensures shells that reorder or reset
+ * PATH (such as fish's fish_user_paths or login profiles under `su $USER`) and
+ * scripts calling /usr/bin/sudo directly still hit the sandbox shims without
+ * touching upper/usr or host binaries.
  */
 static void install_fake_sudo(const char *sandbox_root) {
     /* Place the wrappers in a hidden infrastructure directory that is
@@ -604,12 +874,164 @@ static void install_fake_sudo(const char *sandbox_root) {
     write_shim_script(bin_dir, "sudo", FAKE_SUDO, sizeof(FAKE_SUDO) - 1);
     write_shim_script(bin_dir, "su", FAKE_SU_RUNUSER, sizeof(FAKE_SU_RUNUSER) - 1);
     write_shim_script(bin_dir, "runuser", FAKE_SU_RUNUSER, sizeof(FAKE_SU_RUNUSER) - 1);
+
+    /* Bind-mount shims over system binaries in our private mount namespace
+     * (after system overlays are active) so PATH resets under `su $USER` cannot
+     * shadow them with the unmapped host setuid binaries. */
+    bind_mount_shim(bin_dir, "sudo", "/usr/bin/sudo");
+    bind_mount_shim(bin_dir, "su", "/usr/bin/su");
+    bind_mount_shim(bin_dir, "runuser", "/usr/bin/runuser");
+    /* On non-usrmerge distros where /bin is a real directory, bind /bin/su too. */
+    int bin_fd = open("/bin", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (bin_fd >= 0) {
+        close(bin_fd);
+        bind_mount_shim(bin_dir, "su", "/bin/su");
+    }
+
     // Prepend .sandbox_bin to PATH so every subprocess finds it first
     const char *cur_path = getenv("PATH");
     char new_path[8192];
     int pn = snprintf(new_path, sizeof(new_path), "%s:%s", bin_dir, cur_path ? cur_path : "/usr/local/bin:/usr/bin:/bin");
     if (pn > 0 && (size_t)pn < sizeof(new_path)) {
         setenv("PATH", new_path, 1 /* overwrite */);
+    }
+}
+
+/* Locate libsandbox_preload.so next to the running binary, copy it atomically
+ * into <sandbox_root>/.sandbox_bin/libsandbox_preload.so, and prepend it to
+ * LD_PRELOAD. Used automatically as a distro-agnostic fallback when
+ * SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY (e.g. WSL2 / nested containers). */
+static void install_preload_shim(const char *sandbox_root) {
+    if (!sandbox_root || sandbox_root[0] == '\0') {
+        return;
+    }
+    char bin_dir[8192];
+    int bn = snprintf(bin_dir, sizeof(bin_dir), "%s/.sandbox_bin", sandbox_root);
+    if (bn <= 0 || (size_t)bn >= sizeof(bin_dir)) {
+        return;
+    }
+    ovl_mkdir_p(bin_dir);
+
+    char dst_path[8192];
+    int dn = snprintf(dst_path, sizeof(dst_path), "%s/libsandbox_preload.so", bin_dir);
+    if (dn <= 0 || (size_t)dn >= sizeof(dst_path)) {
+        return;
+    }
+
+    int existing = open(dst_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (existing >= 0) {
+        close(existing);
+    } else {
+        char exe_path[4096];
+        ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+        if (rl <= 0 || (size_t)rl >= sizeof(exe_path)) {
+            return;
+        }
+        exe_path[rl] = '\0';
+        char *slash = strrchr(exe_path, '/');
+        if (!slash) {
+            return;
+        }
+        *slash = '\0';
+
+        static const char *const rel_candidates[] = {
+            "libsandbox_preload.so",
+            "../lib/libsandbox_preload.so",
+            "src/sandbox/libsandbox_preload.so",
+            nullptr
+        };
+
+        int src_fd = -1;
+        for (int i = 0; rel_candidates[i] != nullptr; ++i) {
+            char cand[4608];
+            int cn = snprintf(cand, sizeof(cand), "%s/%s", exe_path, rel_candidates[i]);
+            if (cn > 0 && (size_t)cn < sizeof(cand)) {
+                src_fd = open(cand, O_RDONLY | O_CLOEXEC);
+                if (src_fd >= 0) {
+                    break;
+                }
+            }
+        }
+        if (src_fd < 0) {
+            return;
+        }
+
+        int bfd = open(bin_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (bfd < 0) {
+            close(src_fd);
+            return;
+        }
+        char tmp_name[128];
+        snprintf(tmp_name, sizeof(tmp_name), ".preload_%d.tmp", (int)getpid());
+        int dst_fd = openat(bfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+        if (dst_fd < 0) {
+            close(bfd);
+            close(src_fd);
+            return;
+        }
+
+        bool ok = true;
+        char buf[65536];
+        for (;;) {
+            ssize_t nr = read(src_fd, buf, sizeof(buf));
+            if (nr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if (nr == 0) {
+                break;
+            }
+            size_t off = 0;
+            while (off < (size_t)nr) {
+                ssize_t nw = write(dst_fd, buf + off, (size_t)nr - off);
+                if (nw < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                off += (size_t)nw;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        fchmod(dst_fd, 0755);
+        close(src_fd);
+        if (close(dst_fd) != 0) {
+            ok = false;
+        }
+        if (ok) {
+            if (renameat(bfd, tmp_name, bfd, "libsandbox_preload.so") != 0) {
+                unlinkat(bfd, tmp_name, 0);
+                close(bfd);
+                return;
+            }
+        } else {
+            unlinkat(bfd, tmp_name, 0);
+            close(bfd);
+            return;
+        }
+        close(bfd);
+    }
+
+    const char *cur_preload = getenv("LD_PRELOAD");
+    if (cur_preload && strstr(cur_preload, dst_path) != nullptr) {
+        return;
+    }
+    char new_preload[8704];
+    int pn = 0;
+    if (cur_preload && cur_preload[0] != '\0') {
+        pn = snprintf(new_preload, sizeof(new_preload), "%s:%s", dst_path, cur_preload);
+    } else {
+        pn = snprintf(new_preload, sizeof(new_preload), "%s", dst_path);
+    }
+    if (pn > 0 && (size_t)pn < sizeof(new_preload)) {
+        setenv("LD_PRELOAD", new_preload, 1);
     }
 }
 
@@ -674,6 +1096,13 @@ static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
         mask_dir_ro_tmpfs(sandbox_root);
     }
 
+    /* Mask sensitive system shadow files and remount /sys read-only if permitted */
+    mask_file_devnull("/etc/shadow");
+    mask_file_devnull("/etc/gshadow");
+    if (mount("/sys", "/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
+        mount(nullptr, "/sys", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
+    }
+
     /* Mask sensitive credential directories and files inside $HOME */
     const char *home = getenv("HOME");
     if (home && home[0] == '/') {
@@ -714,8 +1143,33 @@ static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
 }
 
 /**
+ * @brief Drop all Linux capabilities (bounding, ambient, effective, permitted,
+ * inheritable) in strict mode so the untrusted child holds zero kernel privileges.
+ */
+static void drop_all_caps() {
+#ifdef PR_CAP_AMBIENT_CLEAR_ALL
+    prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+#ifdef PR_CAPBSET_DROP
+    for (unsigned long cap = 0; cap <= 63; ++cap) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 && errno == EINVAL) {
+            break;
+        }
+    }
+#endif
+#if defined(_LINUX_CAPABILITY_VERSION_3) && defined(SYS_capset)
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    struct __user_cap_data_struct data[2] = {0};
+    syscall(SYS_capset, &hdr, data);
+#endif
+}
+
+/**
  * @brief Install PR_SET_NO_NEW_PRIVS and a seccomp-bpf filter denying high-risk
- * kernel/escape syscalls (ptrace, bpf, io_uring, mount, unshare, module load, etc.).
+ * kernel/escape syscalls (ptrace, bpf, io_uring, mount/fsopen, mknod, unshare, etc.).
  */
 static void install_strict_seccomp() {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
@@ -783,6 +1237,27 @@ static void install_strict_seccomp() {
 #ifdef SYS_umount2
         SYS_umount2,
 #endif
+#ifdef SYS_fsopen
+        SYS_fsopen,
+#endif
+#ifdef SYS_fsconfig
+        SYS_fsconfig,
+#endif
+#ifdef SYS_fsmount
+        SYS_fsmount,
+#endif
+#ifdef SYS_move_mount
+        SYS_move_mount,
+#endif
+#ifdef SYS_open_tree
+        SYS_open_tree,
+#endif
+#ifdef SYS_fspick
+        SYS_fspick,
+#endif
+#ifdef SYS_mount_setattr
+        SYS_mount_setattr,
+#endif
 #ifdef SYS_pivot_root
         SYS_pivot_root,
 #endif
@@ -795,6 +1270,18 @@ static void install_strict_seccomp() {
 #ifdef SYS_setns
         SYS_setns,
 #endif
+#ifdef SYS_mknod
+        SYS_mknod,
+#endif
+#ifdef SYS_mknodat
+        SYS_mknodat,
+#endif
+#ifdef SYS_iopl
+        SYS_iopl,
+#endif
+#ifdef SYS_ioperm
+        SYS_ioperm,
+#endif
 #ifdef SYS_open_by_handle_at
         SYS_open_by_handle_at,
 #endif
@@ -806,6 +1293,24 @@ static void install_strict_seccomp() {
 #endif
 #ifdef SYS_request_key
         SYS_request_key,
+#endif
+#ifdef SYS_quotactl
+        SYS_quotactl,
+#endif
+#ifdef SYS_quotactl_fd
+        SYS_quotactl_fd,
+#endif
+#ifdef SYS_syslog
+        SYS_syslog,
+#endif
+#ifdef SYS_vhangup
+        SYS_vhangup,
+#endif
+#ifdef SYS_sethostname
+        SYS_sethostname,
+#endif
+#ifdef SYS_setdomainname
+        SYS_setdomainname,
 #endif
 #ifdef SYS_reboot
         SYS_reboot,
@@ -833,17 +1338,14 @@ static void install_strict_seccomp() {
      * Tail:   1 instruction (allow) */
     struct sock_filter filter[4 + n_blocked * 2 + 1];
     size_t idx = 0;
-
     filter[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
     filter[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, EXPECTED_ARCH, 1, 0);
     filter[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     filter[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
-
     for (size_t i = 0; i < n_blocked; ++i) {
         filter[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)blocked_syscalls[i], 0, 1);
         filter[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
     }
-
     filter[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
     struct sock_fprog prog = {
@@ -854,7 +1356,6 @@ static void install_strict_seccomp() {
         // Non-fatal if kernel was compiled without CONFIG_SECCOMP_FILTER
     }
 }
-#endif /* __linux__ */
 
 Container *Container_create(const char *sandbox_root) {
     Container *c = calloc(1, sizeof(Container));
@@ -905,27 +1406,7 @@ int Container_enter(Container *c) {
     if (!c) {
         return 0;
     }
-#ifndef __linux__
-    /* Non-Linux fallback: mirror directory chdir when sandbox_root is configured. */
-    if (c->sandbox_root[0] != '\0') {
-        char raw_cwd[4096] = {0};
-        if (getcwd(raw_cwd, sizeof(raw_cwd)) != nullptr) {
-            size_t rlen = strlen(c->sandbox_root);
-            if (!(rlen > 0 && strncmp(raw_cwd, c->sandbox_root, rlen) == 0)) {
-                char mirror_cwd[8192];
-                int mn = snprintf(mirror_cwd, sizeof(mirror_cwd), "%s%s", c->sandbox_root, raw_cwd);
-                if (mn > 0 && (size_t)mn < sizeof(mirror_cwd)) {
-                    if (chdir(mirror_cwd) != 0 && errno != ENOENT && errno != ENOTDIR) {
-                        perror("sandbox: chdir mirror");
-                    }
-                }
-            }
-        }
-    }
-    setenv("SANDBOXSHELL_ACTIVE", "1", 1);
-    return 0;
-#else
-    /* Capture real UID/GID before unshare */
+    // Capture real UID/GID before unshare
     uid_t real_uid = getuid();
     gid_t real_gid = getgid();
     int flags = 0;
@@ -1001,20 +1482,17 @@ int Container_enter(Container *c) {
         if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
             perror("sandbox: mount MS_PRIVATE");
         }
-        if (is_userns && !strict) {
-            install_fake_sudo(c->sandbox_root);
-        }
 
-        const char *mounted_roots[MAX_MOUNTED_ROOTS];
+        char mounted_roots[MAX_MOUNTED_ROOTS][256];
         int n_mounted = 0;
 
         // When running as root, overlay /root and /home so all user directories are sandboxed
         if (real_uid == 0) {
-            if (mount_overlay(c->sandbox_root, "/root", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-                mounted_roots[n_mounted++] = "/root";
+            if (mount_overlay(c->sandbox_root, "/root", is_userns) == 0) {
+                record_mounted_root(mounted_roots, &n_mounted, "/root");
             }
-            if (mount_overlay(c->sandbox_root, "/home", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-                mounted_roots[n_mounted++] = "/home";
+            if (mount_overlay(c->sandbox_root, "/home", is_userns) == 0) {
+                record_mounted_root(mounted_roots, &n_mounted, "/home");
             }
         }
 
@@ -1027,49 +1505,35 @@ int Container_enter(Container *c) {
                     break;
                 }
             }
-            if (!home_covered && mount_overlay(c->sandbox_root, home, is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-                mounted_roots[n_mounted++] = home;
+            if (!home_covered && mount_overlay(c->sandbox_root, home, is_userns) == 0) {
+                record_mounted_root(mounted_roots, &n_mounted, home);
             }
         }
 
-        if (mount_overlay(c->sandbox_root, "/usr", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/usr";
-        } else if (mount_overlay(c->sandbox_root, "/usr/local", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/usr/local";
+        /* Dynamically discover and overlay all writable top-level system
+         * directories (/usr, /etc, /opt, /var/*, plus /bin, /sbin, /lib on
+         * non-usrmerge distros), automatically splitting directories that
+         * contain sandbox_root or locked submounts. */
+        mount_dynamic_root_overlays(c->sandbox_root, is_userns, mounted_roots, &n_mounted);
+
+        if (is_userns && !strict) {
+            install_fake_sudo(c->sandbox_root);
         }
 
-        if (mount_overlay(c->sandbox_root, "/opt", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/opt";
-        }
-        if (mount_overlay(c->sandbox_root, "/etc", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/etc";
-        }
-        if (mount_overlay(c->sandbox_root, "/var/lib", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/var/lib";
-        }
-        if (mount_overlay(c->sandbox_root, "/var/cache", is_userns) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/var/cache";
-        }
         /* Isolate /tmp with OverlayFS whenever sandbox_root lives outside /tmp
          * (the default under /var/tmp). Host sockets like /tmp/.X11-unix remain
          * visible in normal mode, while strict mode uses an empty lowerdir. */
-        if (mount_isolated_tmp(c->sandbox_root, virt_cwd, is_userns, strict) == 0 && n_mounted < MAX_MOUNTED_ROOTS) {
-            mounted_roots[n_mounted++] = "/tmp";
+        if (mount_isolated_tmp(c->sandbox_root, virt_cwd, is_userns, strict) == 0) {
+            record_mounted_root(mounted_roots, &n_mounted, "/tmp");
         }
 
-        /* Volatile memory-backed temporary paths.
-         * NOTE: Do NOT mount tmpfs over /var/cache as package managers (dnf, apt)
-         * store large repodata, solv blobs, and packages there exceeding tmpfs RAM limits.
-         * NOTE: Do NOT mount tmpfs over /run (or /var/run) because host services
-         * and daemons expose UNIX domain communication sockets there (e.g.
-         * PostgreSQL at /var/run/postgresql, Docker at /var/run/docker.sock,
-         * D-Bus, ssh-agent). Covering /run with a blank tmpfs breaks these clients. */
-        static const char *var_tmpfs[] = {
-            "/var/log",
-            nullptr
-        };
-        for (int i = 0; var_tmpfs[i]; ++i) {
-            mount_tmpfs(var_tmpfs[i]);
+        /* Volatile memory-backed log path. Do NOT mount tmpfs over /var/cache
+         * (package managers store large caches there) or /run itself (host
+         * daemons expose UNIX sockets there). Instead, dynamically overlay
+         * non-socket /run subdirectories with volatile upperdirs. */
+        mount_tmpfs("/var/log");
+        if (!strict) {
+            mount_volatile_run_overlays(c->sandbox_root);
         }
         // Mount OverlayFS over CWD if not already covered by an existing mount
         if (virt_cwd[0] != '\0') {
@@ -1162,12 +1626,17 @@ int Container_enter(Container *c) {
                 }
                 _exit(EXIT_FAILURE);
             }
-            if (c->can_newns && mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) != 0) {
-                // Non-fatal if kernel restricts procfs mount
+            if (c->can_newns && mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == 0) {
+                /* Remount /proc/sys read-only so kernel tunables cannot be modified */
+                if (mount("/proc/sys", "/proc/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
+                    mount(nullptr, "/proc/sys", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
+                }
             }
         }
 
-        // Apply PR_SET_NO_NEW_PRIVS and seccomp-bpf LAST (after all mounts/fork)
+        /* Drop all Linux capabilities and apply PR_SET_NO_NEW_PRIVS + seccomp-bpf
+         * LAST (after all mounts, /proc setup, and PID-1 fork are complete). */
+        drop_all_caps();
         install_strict_seccomp();
     } else {
         /* Setup Wayland, X11, and audio environment for GUI applications.
@@ -1212,13 +1681,23 @@ int Container_enter(Container *c) {
         if (!getenv("PULSE_SERVER") && access("/mnt/wslg/PulseServer", F_OK) == 0) {
             setenv("PULSE_SERVER", "unix:/mnt/wslg/PulseServer", 1);
         }
+
+        /* Install distro-agnostic seccomp_unotify copy-up and ownership
+         * virtualization supervisor LAST (after all overlays and shims are in
+         * place) so any write-open/chown/chmod on unmapped host-root lowerdir
+         * files works identically across all Linux distributions. When
+         * SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY (e.g. WSL2 or nested
+         * containers with an existing outer listener), transparently fall back
+         * to our distro-agnostic LD_PRELOAD interceptor library. */
+        if (is_userns && c->can_newns && c->sandbox_root[0] != '\0') {
+            if (unotify_install_supervisor() != 0) {
+                install_preload_shim(c->sandbox_root);
+            }
+        }
     }
 
     setenv("SANDBOXSHELL_ACTIVE", "1", 1);
     return 0;
-
-
-#endif /* __linux__ */
 }
 
 void Container_destroy(Container *c) {
