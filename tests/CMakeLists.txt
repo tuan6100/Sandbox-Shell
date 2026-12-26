@@ -1,3 +1,7 @@
+# Originally based on kerang (https://github.com/secona/kerang),
+# licensed under the Apache License, Version 2.0.
+# Modified by Tuan Anh Ho (2026) for SandboxShell.
+
 enable_language(CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

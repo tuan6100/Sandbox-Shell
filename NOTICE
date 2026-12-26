@@ -1,0 +1,15 @@
+SandboxShell
+Copyright 2026 Tuan Anh Ho
+
+This product includes and modifies software originally developed by secona
+(kerang: https://github.com/secona/kerang), licensed under the Apache License,
+Version 2.0.
+
+Modified files derived from kerang include:
+  - src/main.c
+  - src/parser/parser.c, src/parser/parser.h
+  - src/parser/tokenizer.c, src/parser/tokenizer.h
+  - CMakeLists.txt, src/CMakeLists.txt, tests/CMakeLists.txt
+
+Development/test dependency (fetched at build time, not bundled in source):
+  - GoogleTest (https://github.com/google/googletest), BSD 3-Clause License

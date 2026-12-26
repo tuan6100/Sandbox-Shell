@@ -1,3 +1,9 @@
+/*
+ * Originally based on kerang (https://github.com/secona/kerang),
+ * licensed under the Apache License, Version 2.0.
+ * Modified by Tuan Anh Ho (2026) for SandboxShell.
+ */
+
 #ifndef SANDBOX_PARSER_PARSER_H_
 #define SANDBOX_PARSER_PARSER_H_
 

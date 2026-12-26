@@ -12,6 +12,9 @@ _deps
 CMakeUserPresets.json
 
 /.ccls-cache
+/.cache/
 /build**
 .idea
 .vscode
+.vs
+.DS_Store
