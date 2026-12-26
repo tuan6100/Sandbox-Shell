@@ -15,6 +15,7 @@
 #include <pwd.h>
 #include <unistd.h>
 #endif
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -796,6 +797,9 @@ typedef struct {
     int pfd;
     char tmp_name[128];
     char leaf[4096];
+    bool dst_existed;
+    uid_t dst_uid;
+    gid_t dst_gid;
 } AtomicDest;
 
 static int split_parent_and_leaf(const char *path, char *parent_out, size_t parent_sz,
@@ -843,11 +847,26 @@ static void apply_src_mode_fd(const char *src, int dst_fd) {
     struct stat st;
     if (fstat(sfd, &st) == 0) {
         fchmod(dst_fd, st.st_mode & 0777);
-        if (fchown(dst_fd, st.st_uid, st.st_gid) != 0) {
-            // Best-effort ownership preservation when running as root
-        }
     }
     close(sfd);
+}
+
+static void apply_dest_owner_if_root(int dst_fd, int pfd, bool dst_existed, uid_t dst_uid, gid_t dst_gid) {
+    if (geteuid() != 0) {
+        return;
+    }
+    if (dst_existed) {
+        if (fchown(dst_fd, dst_uid, dst_gid) != 0) {
+            // Best-effort ownership preservation
+        }
+        return;
+    }
+    struct stat pst;
+    if (pfd >= 0 && fstat(pfd, &pst) == 0) {
+        if (fchown(dst_fd, pst.st_uid, pst.st_gid) != 0) {
+            // Best-effort parent ownership inheritance
+        }
+    }
 }
 
 /**
@@ -859,9 +878,14 @@ static int atomic_dest_open(const char *dst, AtomicDest *ad) {
     ad->pfd = -1;
 
     struct stat dst_st;
-    if (lstat(dst, &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
-        errno = ELOOP;
-        return -1;
+    if (lstat(dst, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode)) {
+            errno = ELOOP;
+            return -1;
+        }
+        ad->dst_existed = true;
+        ad->dst_uid = dst_st.st_uid;
+        ad->dst_gid = dst_st.st_gid;
     }
 
     char parent_dir[4096];
@@ -920,6 +944,7 @@ static int atomic_dest_commit(AtomicDest *ad, const char *src_for_mode) {
         return -1;
     }
     apply_src_mode_fd(src_for_mode, fileno(ad->fp));
+    apply_dest_owner_if_root(fileno(ad->fp), ad->pfd, ad->dst_existed, ad->dst_uid, ad->dst_gid);
     if (fclose(ad->fp) != 0) {
         ad->fp = nullptr;
         atomic_dest_abort(ad);
@@ -970,10 +995,14 @@ static int atomic_replace_symlink(const char *target, const char *dst) {
  */
 static int copy_file_native(const char *src, const char *dst) {
     struct stat dst_st;
-    if (lstat(dst, &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
-        errno = ELOOP;
-        perror("commit: destination is symlink");
-        return -1;
+    bool dst_existed = false;
+    if (lstat(dst, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode)) {
+            errno = ELOOP;
+            perror("commit: destination is symlink");
+            return -1;
+        }
+        dst_existed = true;
     }
 
     int sfd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -1045,9 +1074,7 @@ static int copy_file_native(const char *src, const char *dst) {
 
     if (ok) {
         fchmod(dfd, final_mode);
-        if (has_st && fchown(dfd, st.st_uid, st.st_gid) != 0) {
-            // Best-effort ownership preservation when running as root
-        }
+        apply_dest_owner_if_root(dfd, pfd, dst_existed, dst_st.st_uid, dst_st.st_gid);
     }
 
     close(sfd);
@@ -1435,7 +1462,9 @@ static struct {
     int filter_count;
 } s_walk;
 
-/* mkdir -p for real-FS parent directories during commit */
+/* mkdir -p for real-FS parent directories during commit.
+ * Checks existing directories BEFORE calling mkdir() so read-only or restricted
+ * ancestor mounts never return spurious EACCES/EROFS. */
 static int commit_mkdir_p(const char *path) {
     char tmp[4096];
     snprintf(tmp, sizeof(tmp), "%s", path);
@@ -1444,46 +1473,43 @@ static int commit_mkdir_p(const char *path) {
         tmp[len - 1] = '\0';
     }
 
-    uid_t parent_uid = getuid();
-    gid_t parent_gid = getgid();
+    uid_t parent_uid = geteuid();
+    gid_t parent_gid = getegid();
 
-    for (char *p = tmp + 1; *p; ++p) {
-        if (*p == '/') {
+    for (char *p = tmp + 1; ; ++p) {
+        bool at_end = (*p == '\0');
+        if (*p == '/' || at_end) {
+            char saved = *p;
             *p = '\0';
-            if (mkdir(tmp, 0755) == 0) {
-                int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-                if (dfd >= 0) {
-                    if (fchown(dfd, parent_uid, parent_gid) != 0) {
-                        // Best-effort ownership preservation
+            struct stat st;
+            if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) {
+                parent_uid = st.st_uid;
+                parent_gid = st.st_gid;
+            } else if (mkdir(tmp, 0755) == 0) {
+                if (geteuid() == 0) {
+                    int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    if (dfd >= 0) {
+                        if (fchown(dfd, parent_uid, parent_gid) != 0) {
+                            // Best-effort ownership preservation
+                        }
+                        close(dfd);
                     }
-                    close(dfd);
                 }
             } else if (errno == EEXIST) {
-                int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-                if (dfd >= 0) {
-                    struct stat pst;
-                    if (fstat(dfd, &pst) == 0) {
-                        parent_uid = pst.st_uid;
-                        parent_gid = pst.st_gid;
-                    }
-                    close(dfd);
+                if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    parent_uid = st.st_uid;
+                    parent_gid = st.st_gid;
+                } else {
+                    return -1;
                 }
             } else {
                 return -1;
             }
-            *p = '/';
-        }
-    }
-    if (mkdir(tmp, 0755) == 0) {
-        int dfd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-        if (dfd >= 0) {
-            if (fchown(dfd, parent_uid, parent_gid) != 0) {
-                // Best-effort ownership preservation
+            *p = saved;
+            if (at_end) {
+                break;
             }
-            close(dfd);
         }
-    } else if (errno != EEXIST) {
-        return -1;
     }
     return 0;
 }
@@ -2263,6 +2289,332 @@ static int sandbox_commit_entries_locked(Sandbox *sandbox, PendingList *list,
     return committed;
 }
 
+static bool entry_needs_root_privilege(const PendingEntry *e) {
+    if (!e || geteuid() == 0) {
+        return false;
+    }
+    char anc[4096];
+    snprintf(anc, sizeof(anc), "%s", e->real_path);
+    char *sl = strrchr(anc, '/');
+    if (sl) {
+        if (sl == anc) {
+            anc[1] = '\0';
+        } else {
+            *sl = '\0';
+        }
+    }
+    /* Walk up to the nearest existing ancestor directory */
+    struct stat pst;
+    while (anc[0] == '/') {
+        if (stat(anc, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+            break;
+        }
+        char *prev = strrchr(anc, '/');
+        if (!prev) {
+            break;
+        }
+        if (prev == anc) {
+            anc[1] = '\0';
+            if (stat(anc, &pst) != 0) {
+                return true;
+            }
+            break;
+        }
+        *prev = '\0';
+    }
+    if (access(anc, W_OK | X_OK) != 0) {
+        return true;
+    }
+
+    struct stat dst_st;
+    if (lstat(e->real_path, &dst_st) == 0) {
+        if ((pst.st_mode & S_ISVTX) != 0 &&
+            dst_st.st_uid != geteuid() &&
+            pst.st_uid != geteuid()) {
+            return true;
+        }
+        if (S_ISREG(dst_st.st_mode) && access(e->real_path, R_OK) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool batch_needs_root_privilege(const PendingList *list, const int *selected, int n_selected) {
+    if (geteuid() == 0 || !list || !selected) {
+        return false;
+    }
+    for (int i = 0; i < n_selected; ++i) {
+        const PendingEntry *e = &list->items[selected[i]];
+        if (e->kind == SB_PENDING_CONFLICT && e->conflict_resolution == SB_CONFLICT_SKIP) {
+            continue;
+        }
+        if (entry_needs_root_privilege(e)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static constexpr uint32_t COMMIT_MANIFEST_MAGIC = 0x5342434DU; /* "SBCM" */
+static constexpr uint32_t COMMIT_MANIFEST_VERSION = 1U;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uid_t orig_uid;
+    gid_t orig_gid;
+    int64_t baseline_sec;
+    int64_t baseline_nsec;
+    int verify_toctou;
+    int count;
+} CommitManifestHeader;
+
+static bool write_all_fd(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool read_all_fd(int fd, void *buf, size_t len) {
+    char *p = (char *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+/* Invoke `sudo -S <self> --internal-commit-helper` ONCE for the whole batch
+ * when committing paths outside user-writable directories. Password is fed
+ * via an anonymous pipe (never in argv/env/files) and zero shell is used. */
+static int sandbox_commit_via_sudo_helper(Sandbox *sandbox, PendingList *list,
+                                          const int *selected, int n_selected,
+                                          bool verify_toctou, const char *password) {
+    char exe_path[4096];
+    ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (rl <= 0 || (size_t)rl >= sizeof(exe_path)) {
+        return SB_COMMIT_ERR_PERM;
+    }
+    exe_path[rl] = '\0';
+
+    char work_dir[4128];
+    snprintf(work_dir, sizeof(work_dir), "%s/.work", sandbox->sandbox_root);
+    mkdir_p_local(work_dir);
+
+    char manifest_path[4200];
+    char result_path[4224];
+    pid_t self_pid = getpid();
+    snprintf(manifest_path, sizeof(manifest_path), "%s/commit_man_%d", work_dir, (int)self_pid);
+    snprintf(result_path, sizeof(result_path), "%s.res", manifest_path);
+    unlink(manifest_path);
+    unlink(result_path);
+
+    int mfd = open(manifest_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (mfd < 0) {
+        return SB_COMMIT_ERR_IO;
+    }
+    CommitManifestHeader hdr = {
+        .magic = COMMIT_MANIFEST_MAGIC,
+        .version = COMMIT_MANIFEST_VERSION,
+        .orig_uid = getuid(),
+        .orig_gid = getgid(),
+        .baseline_sec = sandbox->baseline_sec,
+        .baseline_nsec = sandbox->baseline_nsec,
+        .verify_toctou = verify_toctou ? 1 : 0,
+        .count = n_selected,
+    };
+    bool ok = write_all_fd(mfd, &hdr, sizeof(hdr));
+    for (int i = 0; ok && i < n_selected; ++i) {
+        ok = write_all_fd(mfd, &list->items[selected[i]], sizeof(PendingEntry));
+    }
+    if (close(mfd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        unlink(manifest_path);
+        return SB_COMMIT_ERR_IO;
+    }
+
+    int rfd = open(result_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (rfd < 0) {
+        unlink(manifest_path);
+        return SB_COMMIT_ERR_IO;
+    }
+    close(rfd);
+
+    int pw_pipe[2];
+    if (pipe(pw_pipe) != 0) {
+        unlink(manifest_path);
+        unlink(result_path);
+        return SB_COMMIT_ERR_IO;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pw_pipe[0]);
+        close(pw_pipe[1]);
+        unlink(manifest_path);
+        unlink(result_path);
+        return SB_COMMIT_ERR_IO;
+    }
+    if (pid == 0) {
+        close(pw_pipe[1]);
+        if (dup2(pw_pipe[0], STDIN_FILENO) < 0) {
+            _exit(126);
+        }
+        close(pw_pipe[0]);
+        char *sudo_argv[] = {
+            "sudo", "-S", "-p", "",
+            exe_path, "--internal-commit-helper",
+            sandbox->sandbox_root, manifest_path,
+            nullptr
+        };
+        execvp("sudo", sudo_argv);
+        _exit(127);
+    }
+
+    close(pw_pipe[0]);
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+    if (password && password[0] != '\0') {
+        size_t plen = strlen(password);
+        (void)write_all_fd(pw_pipe[1], password, plen);
+        (void)write_all_fd(pw_pipe[1], "\n", 1);
+    }
+    close(pw_pipe[1]);
+    signal(SIGPIPE, old_sigpipe);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        // retry
+    }
+
+    int helper_result = SB_COMMIT_ERR_PERM;
+    int res_fd = open(result_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (res_fd >= 0) {
+        int val = 0;
+        if (read_all_fd(res_fd, &val, sizeof(val))) {
+            helper_result = val;
+        }
+        close(res_fd);
+    }
+
+    unlink(manifest_path);
+    unlink(result_path);
+
+    if (helper_result >= 0) {
+        sandbox_refresh_baseline(sandbox);
+    }
+    return helper_result;
+}
+
+int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_path) {
+    if (!sandbox_root || !manifest_path || sandbox_root[0] != '/') {
+        return 1;
+    }
+    /* Defense in depth: ensure manifest lives strictly inside <sandbox_root>/.work/ */
+    char expected_prefix[4128];
+    snprintf(expected_prefix, sizeof(expected_prefix), "%s/.work/", sandbox_root);
+    if (strncmp(manifest_path, expected_prefix, strlen(expected_prefix)) != 0 ||
+        strstr(manifest_path, "..") != nullptr) {
+        return 1;
+    }
+
+    int mfd = open(manifest_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (mfd < 0) {
+        return 1;
+    }
+    CommitManifestHeader hdr;
+    if (!read_all_fd(mfd, &hdr, sizeof(hdr)) ||
+        hdr.magic != COMMIT_MANIFEST_MAGIC ||
+        hdr.version != COMMIT_MANIFEST_VERSION ||
+        hdr.count < 0 || hdr.count > 1000000) {
+        close(mfd);
+        return 1;
+    }
+
+    PendingList list = {0};
+    list.count = hdr.count;
+    list.capacity = hdr.count;
+    int *selected = nullptr;
+    if (hdr.count > 0) {
+        list.items = calloc((size_t)hdr.count, sizeof(PendingEntry));
+        selected = malloc((size_t)hdr.count * sizeof(int));
+        if (!list.items || !selected) {
+            free(list.items);
+            free(selected);
+            close(mfd);
+            return 1;
+        }
+        for (int i = 0; i < hdr.count; ++i) {
+            if (!read_all_fd(mfd, &list.items[i], sizeof(PendingEntry))) {
+                free(list.items);
+                free(selected);
+                close(mfd);
+                return 1;
+            }
+            selected[i] = i;
+        }
+    }
+    close(mfd);
+
+    Sandbox sb;
+    memset(&sb, 0, sizeof(sb));
+    snprintf(sb.sandbox_root, sizeof(sb.sandbox_root), "%s", sandbox_root);
+    sb.baseline_sec = hdr.baseline_sec;
+    sb.baseline_nsec = hdr.baseline_nsec;
+    sb.is_active = 1;
+
+    int res = sandbox_commit_entries_locked(&sb, &list, selected, hdr.count, hdr.verify_toctou != 0);
+
+    /* Ensure any updated sidecars under .sandbox_meta stay owned by orig_uid */
+    if (res > 0 && geteuid() == 0) {
+        for (int i = 0; i < hdr.count; ++i) {
+            char sc[8448];
+            sidecar_path(sandbox_root, list.items[i].real_path, sc, sizeof(sc));
+            int sfd = open(sc, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (sfd >= 0) {
+                if (fchown(sfd, hdr.orig_uid, hdr.orig_gid) != 0) {
+                    // Best effort
+                }
+                close(sfd);
+            }
+        }
+    }
+
+    free(list.items);
+    free(selected);
+
+    char result_path[4224];
+    snprintf(result_path, sizeof(result_path), "%s.res", manifest_path);
+    int rfd = open(result_path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd >= 0) {
+        (void)write_all_fd(rfd, &res, sizeof(res));
+        close(rfd);
+    }
+    return res >= 0 ? 0 : 1;
+}
+
 int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password) {
     if (!sandbox || !username || !password) {
         return SB_COMMIT_ERR_AUTH;
@@ -2300,7 +2652,9 @@ int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password)
         all_idx[i] = i;
     }
 
-    int result = sandbox_commit_entries_locked(sandbox, pl, all_idx, n, false);
+    int result = batch_needs_root_privilege(pl, all_idx, n)
+                     ? sandbox_commit_via_sudo_helper(sandbox, pl, all_idx, n, false, password)
+                     : sandbox_commit_entries_locked(sandbox, pl, all_idx, n, false);
     free(all_idx);
     PendingList_destroy(pl);
     Sandbox_release_commit_lock(lock_fd);
@@ -2762,7 +3116,9 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
         return SB_COMMIT_ERR_BUSY;
     }
 
-    int result = sandbox_commit_entries_locked(sandbox, list, selected, n_selected, true);
+    int result = batch_needs_root_privilege(list, selected, n_selected)
+                     ? sandbox_commit_via_sudo_helper(sandbox, list, selected, n_selected, true, password)
+                     : sandbox_commit_entries_locked(sandbox, list, selected, n_selected, true);
     Sandbox_release_commit_lock(lock_fd);
     return result;
 }
@@ -2969,5 +3325,108 @@ int Sandbox_rollback_history(Sandbox *sandbox, int steps) {
     }
     sandbox->hist_counter = target_idx - 1;
     return snapshot_restore(sandbox->sandbox_root, snap_dir);
+}
+
+int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *selected, int n_selected) {
+    if (!sandbox || !list || !selected || n_selected <= 0) {
+        return -1;
+    }
+
+    for (int i = 0; i < n_selected; ++i) {
+        int idx = selected[i];
+        if (idx < 0 || idx >= list->count) {
+            return -1;
+        }
+    }
+
+    char upper_prefix[4096 + 16];
+    snprintf(upper_prefix, sizeof(upper_prefix), "%s/upper/", sandbox->sandbox_root);
+    size_t upper_prefix_len = strlen(upper_prefix);
+
+    int rolled_back = 0;
+    for (int i = 0; i < n_selected; ++i) {
+        const PendingEntry *e = &list->items[selected[i]];
+        bool ok = false;
+
+        /* Case 1: OverlayFS whiteout (DELETE / DELETE conflict) */
+        if (e->whiteout_path[0] != '\0') {
+            if (unlink(e->whiteout_path) == 0 || errno == ENOENT) {
+                ok = true;
+            }
+        }
+        /* Case 2: OverlayFS upperdir file or symlink (NEW / MODIFY / CONFLICT) */
+        else if (e->src_path[0] != '\0' && strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0) {
+            if (unlink(e->src_path) == 0 || errno == ENOENT) {
+                ok = true;
+            }
+        }
+        /* Case 3: Mirror-backed entry (non-OverlayFS workspace) */
+        else {
+            char mirror_path[8192];
+            int mn = snprintf(mirror_path, sizeof(mirror_path), "%s%s", sandbox->sandbox_root, e->real_path);
+            if (mn <= 0 || (size_t)mn >= sizeof(mirror_path)) {
+                continue;
+            }
+
+            if (e->kind == SB_PENDING_NEW) {
+                if (unlink(mirror_path) == 0 || errno == ENOENT) {
+                    Sandbox_remove_sidecar(sandbox, e->real_path);
+                    ok = true;
+                }
+            } else {
+                /* Restore original baseline from .snapshots/clean if available,
+                 * otherwise restore directly from the untouched host file. */
+                char clean_src[8448];
+                int cn = snprintf(clean_src, sizeof(clean_src), "%s/.snapshots/clean%s",
+                                  sandbox->sandbox_root, e->real_path);
+                const char *restore_src = e->real_path;
+                struct stat st;
+                if (cn > 0 && (size_t)cn < sizeof(clean_src) && lstat(clean_src, &st) == 0) {
+                    restore_src = clean_src;
+                } else if (lstat(e->real_path, &st) != 0) {
+                    /* Host file no longer exists: remove mirror copy and sidecar */
+                    unlink(mirror_path);
+                    Sandbox_remove_sidecar(sandbox, e->real_path);
+                    ok = true;
+                    restore_src = nullptr;
+                }
+
+                if (restore_src != nullptr) {
+                    char parent_dir[8192];
+                    snprintf(parent_dir, sizeof(parent_dir), "%s", mirror_path);
+                    char *sl = strrchr(parent_dir, '/');
+                    if (sl && sl > parent_dir) {
+                        *sl = '\0';
+                        mkdir_p_local(parent_dir);
+                    }
+
+                    if (S_ISLNK(st.st_mode)) {
+                        char link_target[4096];
+                        ssize_t rl = readlink(restore_src, link_target, sizeof(link_target) - 1);
+                        if (rl > 0) {
+                            link_target[rl] = '\0';
+                            if (atomic_replace_symlink(link_target, mirror_path) == 0) {
+                                ok = true;
+                            }
+                        }
+                    } else if (S_ISREG(st.st_mode)) {
+                        if (copy_file_native(restore_src, mirror_path) == 0) {
+                            write_sidecar_crc(sandbox->sandbox_root, e->real_path, crc32_file(mirror_path));
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ok) {
+            printf("  \xe2\x9c\x93 [ROLLBACK] %s\n", e->real_path);
+            ++rolled_back;
+        } else {
+            fprintf(stderr, "  \xe2\x9c\x97 failed to rollback: %s\n", e->real_path);
+        }
+    }
+
+    return rolled_back;
 }
 

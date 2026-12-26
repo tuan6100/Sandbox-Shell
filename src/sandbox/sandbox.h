@@ -43,6 +43,7 @@ typedef enum {
     SB_COMMIT_ERR_BUSY = -2, // Commit lock busy (another session is committing)
     SB_COMMIT_ERR_CONFLICT = -3, // Host file modified concurrently after collect
     SB_COMMIT_ERR_IO = -4, // I/O failure during commit (batch rolled back)
+    SB_COMMIT_ERR_PERM = -5, // Root privileges required and elevation via sudo failed
 } SandboxCommitError;
 
 /**
@@ -221,6 +222,15 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms);
 void Sandbox_release_commit_lock(int lock_fd);
 
 /**
+ * @brief Internal entry point invoked via `sudo` to commit system paths that
+ *        require root privileges while preserving atomicity and rollback.
+ * @param sandbox_root  Sandbox root directory path.
+ * @param manifest_path Path to the binary commit manifest inside sandbox_root/.work/.
+ * @return Process exit code (0 if result written, non-zero on fatal error).
+ */
+int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_path);
+
+/**
  * @brief Selectively commit specified pending entries to the real filesystem.
  * @param sandbox Active sandbox.
  * @param username Host OS username.
@@ -382,6 +392,17 @@ int Sandbox_checkpoint_history(Sandbox *sandbox, const char *cmd_str);
  * @return 0 on success, -1 on error.
  */
 int Sandbox_rollback_all(Sandbox *sandbox);
+
+/**
+ * @brief Selectively discard specific staged changes from the sandbox without
+ *        affecting other pending modifications or touching the real host FS.
+ * @param sandbox    Active sandbox.
+ * @param list       Pending list obtained from Sandbox_collect_pending().
+ * @param selected   Array of 0-based indices into list to roll back.
+ * @param n_selected Number of elements in selected array.
+ * @return Number of entries rolled back (>= 0), or -1 on invalid arguments.
+ */
+int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *selected, int n_selected);
 
 /**
  * @brief Roll back the sandbox state to a designated savepoint.

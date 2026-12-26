@@ -396,4 +396,112 @@ TEST_F(SandboxTest, SavepointCountersAreIsolatedPerSandboxInstance) {
     Sandbox_destroy(other);
 }
 
+TEST_F(SandboxTest, CommitHelperRejectsInvalidManifestPaths) {
+    const std::string root = Sandbox_get_root(sandbox_);
+    EXPECT_NE(Sandbox_run_commit_helper(nullptr, "/tmp/bad"), 0);
+    EXPECT_NE(Sandbox_run_commit_helper(root.c_str(), "/tmp/outside_work"), 0);
+    EXPECT_NE(Sandbox_run_commit_helper(root.c_str(), (root + "/.work/../escape").c_str()), 0);
+    EXPECT_NE(Sandbox_run_commit_helper(root.c_str(), (root + "/.work/nonexistent").c_str()), 0);
+}
+
+TEST_F(SandboxTest, SelectiveRollbackRevertsOnlySelectedOverlayAndMirrorEntries) {
+    char tmp_dir[] = "/tmp/sb_sel_rb_XXXXXX";
+    ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+    /* Host baseline files */
+    const std::string host_ovl_mod = std::string(tmp_dir) + "/ovl_mod.txt";
+    const std::string host_ovl_del = std::string(tmp_dir) + "/ovl_del.txt";
+    const std::string host_ovl_keep = std::string(tmp_dir) + "/ovl_keep.txt";
+    const std::string host_mir_mod = std::string(tmp_dir) + "/mir_mod.txt";
+    const std::string host_mir_keep = std::string(tmp_dir) + "/mir_keep.txt";
+    writeFile(host_ovl_mod, "host_ovl_orig\n");
+    writeFile(host_ovl_del, "host_ovl_del_orig\n");
+    writeFile(host_ovl_keep, "host_ovl_keep_orig\n");
+    writeFile(host_mir_mod, "host_mir_orig\n");
+    writeFile(host_mir_keep, "host_mir_keep_orig\n");
+
+    const std::string root = Sandbox_get_root(sandbox_);
+
+    /* Stage OverlayFS upperdir changes: NEW, MODIFY, DELETE whiteout, and a kept MODIFY */
+    const std::string upper_dir = root + "/upper" + tmp_dir;
+    ASSERT_EQ(mkdir((root + "/upper").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir((root + "/upper/tmp").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(upper_dir.c_str(), 0755), 0);
+
+    const std::string host_ovl_new = std::string(tmp_dir) + "/ovl_new.txt";
+    const std::string up_new = upper_dir + "/ovl_new.txt";
+    const std::string up_mod = upper_dir + "/ovl_mod.txt";
+    const std::string up_wh_del = upper_dir + "/.wh.ovl_del.txt";
+    const std::string up_keep = upper_dir + "/ovl_keep.txt";
+    writeFile(up_new, "brand_new\n");
+    writeFile(up_mod, "edited_ovl\n");
+    writeFile(up_wh_del, "");
+    writeFile(up_keep, "keep_this_ovl_edit\n");
+
+    /* Stage Mirror changes: NEW, MODIFY (with sidecar), and a kept MODIFY */
+    const std::string mir_dir = root + tmp_dir;
+    ASSERT_EQ(mkdir((root + "/tmp").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(mir_dir.c_str(), 0755), 0);
+
+    const std::string host_mir_new = std::string(tmp_dir) + "/mir_new.txt";
+    const std::string mir_new = mir_dir + "/mir_new.txt";
+    const std::string mir_mod = mir_dir + "/mir_mod.txt";
+    const std::string mir_keep = mir_dir + "/mir_keep.txt";
+    Sandbox_write_mirror_hash(sandbox_, host_mir_mod.c_str());
+    Sandbox_write_mirror_hash(sandbox_, host_mir_keep.c_str());
+    writeFile(mir_new, "mir_brand_new\n");
+    writeFile(mir_mod, "mir_edited\n");
+    writeFile(mir_keep, "keep_this_mir_edit\n");
+
+    PendingList *pl = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(pl, nullptr);
+    ASSERT_GE(PendingList_count(pl), 7);
+
+    /* Select ONLY ovl_new, ovl_mod, ovl_del, mir_new, mir_mod for rollback;
+     * leave ovl_keep and mir_keep untouched! */
+    int sel_idx[16];
+    int n_sel = 0;
+    for (int i = 0; i < PendingList_count(pl); ++i) {
+        const PendingEntry *e = PendingList_get(pl, i);
+        ASSERT_NE(e, nullptr);
+        const std::string rp = e->real_path;
+        if (rp == host_ovl_new || rp == host_ovl_mod || rp == host_ovl_del ||
+            rp == host_mir_new || rp == host_mir_mod) {
+            sel_idx[n_sel++] = i;
+        }
+    }
+    ASSERT_EQ(n_sel, 5);
+
+    EXPECT_EQ(Sandbox_rollback_selected(sandbox_, pl, sel_idx, n_sel), 5);
+    PendingList_destroy(pl);
+
+    /* Rolled-back OverlayFS entries must be gone from upperdir */
+    EXPECT_FALSE(pathExists(up_new));
+    EXPECT_FALSE(pathExists(up_mod));
+    EXPECT_FALSE(pathExists(up_wh_del));
+    /* Unselected OverlayFS entry must remain intact */
+    EXPECT_TRUE(pathExists(up_keep));
+    EXPECT_EQ(readFile(up_keep), "keep_this_ovl_edit\n");
+
+    /* Rolled-back Mirror NEW must be removed; Mirror MODIFY restored to host original */
+    EXPECT_FALSE(pathExists(mir_new));
+    EXPECT_TRUE(pathExists(mir_mod));
+    EXPECT_EQ(readFile(mir_mod), "host_mir_orig\n");
+    /* Unselected Mirror entry must remain intact */
+    EXPECT_EQ(readFile(mir_keep), "keep_this_mir_edit\n");
+
+    /* Remaining pending list must contain ONLY the 2 unselected entries */
+    PendingList *after = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(PendingList_count(after), 2);
+    PendingList_destroy(after);
+
+    unlink(host_ovl_mod.c_str());
+    unlink(host_ovl_del.c_str());
+    unlink(host_ovl_keep.c_str());
+    unlink(host_mir_mod.c_str());
+    unlink(host_mir_keep.c_str());
+    rmdir(tmp_dir);
+}
+
 } // namespace
