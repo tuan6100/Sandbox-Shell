@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <ftw.h>
 #include <libgen.h>
 #include <pwd.h>
@@ -111,7 +112,7 @@ static int mkdir_p_local(const char *path) {
 }
 
 /**
- *  @brief Recursively remove contents of an already-opened directory fd using *at()
+ * @brief Recursively remove contents of an already-opened directory fd using *at()
  * syscalls only — never follows symlinks and handles mode-0000 OverlayFS
  */
 static int rm_rf_dir_fd(int dirfd) {
@@ -189,7 +190,7 @@ static int rm_rf_safe(const char *path) {
             }
         }
         if (fd < 0) {
-            return (rmdir(path) == 0 || errno == ENOENT) ? 0 : -1;
+            return rmdir(path) == 0 || errno == ENOENT ? 0 : -1;
         }
     }
 
@@ -312,7 +313,7 @@ static int canonicalize_path_safe(const char *path, char *out, size_t out_sz) {
     memcpy(probe, lex, pos + 1);
     char resolved[4096];
     size_t cut = pos;
-    for (;;) {
+    while(true) {
         if (realpath(probe, resolved) != nullptr) {
             const char *suffix = lex + cut;
             int n;
@@ -1422,8 +1423,8 @@ static void pending_push_ex(PendingList *pl, SbPendingKind kind, const char *rea
     struct stat st;
     if (lstat(real_path, &st) == 0) {
         e->host_existed = 1;
-        e->host_mtime_sec = (int64_t)st.st_mtim.tv_sec;
-        e->host_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        e->host_mtime_sec = st.st_mtim.tv_sec;
+        e->host_mtime_nsec = st.st_mtim.tv_nsec;
         if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
             old_sz = st.st_size;
         }
@@ -1451,20 +1452,21 @@ static struct {
     size_t root_len;
     int committed;
     int errors;
-    int print_only;   /* 1 = list pending changes only, do not copy */
-    int deleted;      /* count of files deleted from real FS on commit */
-    int collect_mode; /* 1 = collect into collect_list, don't print/copy */
+    int print_only; // 1 = list pending changes only, do not copy
+    int collect_mode; // 1 = collect into collect_list, don't print/copy
     PendingList *collect_list;
-    PendingList *active_list; /* active list containing conflict_resolution per file */
+    PendingList *active_list; // active list containing conflict_resolution per file
     /* Optional path filter for selective commit:
-     *   nullptr -> commit all   non-null -> commit only paths in the list */
+     * nullptr -> commit all   non-null -> commit only paths in the list */
     const char **filter_paths;
     int filter_count;
 } s_walk;
 
-/* mkdir -p for real-FS parent directories during commit.
+/** 
+ * @brief mkdir -p for real-FS parent directories during commit.
  * Checks existing directories BEFORE calling mkdir() so read-only or restricted
- * ancestor mounts never return spurious EACCES/EROFS. */
+ * ancestor mounts never return spurious EACCES/EROFS. 
+ */
 static int commit_mkdir_p(const char *path) {
     char tmp[4096];
     snprintf(tmp, sizeof(tmp), "%s", path);
@@ -1477,7 +1479,7 @@ static int commit_mkdir_p(const char *path) {
     gid_t parent_gid = getegid();
 
     for (char *p = tmp + 1; ; ++p) {
-        bool at_end = (*p == '\0');
+        bool at_end = *p == '\0';
         if (*p == '/' || at_end) {
             char saved = *p;
             *p = '\0';
@@ -1544,7 +1546,7 @@ static size_t s_overlay_prefix_len;
 
 static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typeflag, [[maybe_unused]] struct FTW *ftwbuf) {
 
-    /* Recover real filesystem path */
+    // Recover real filesystem path
     const char *real_path = fpath + s_overlay_prefix_len;
     if (!real_path || real_path[0] != '/') {
         return 0;
@@ -1606,7 +1608,7 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb, int typefla
         return 0;
     }
 
-    /* Device whiteout: char device (0, 0) -> delete real file */
+    // Device whiteout: char device (0, 0) -> delete real file
     if (typeflag == FTW_F && S_ISCHR(sb->st_mode) && sb->st_rdev == 0) {
         struct stat del_st;
         if (lstat(real_path, &del_st) != 0) {
@@ -2032,7 +2034,7 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms) {
 
     int waited_ms = 0;
     bool notified = false;
-    for (;;) {
+    while(true) {
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             return fd;
         }
@@ -2387,7 +2389,7 @@ static bool write_all_fd(int fd, const void *buf, size_t len) {
 }
 
 static bool read_all_fd(int fd, void *buf, size_t len) {
-    char *p = (char *)buf;
+    char *p = buf;
     size_t off = 0;
     while (off < len) {
         ssize_t n = read(fd, p + off, len - off);
@@ -2578,8 +2580,7 @@ int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_pat
     }
     close(mfd);
 
-    Sandbox sb;
-    memset(&sb, 0, sizeof(sb));
+    Sandbox sb = {0};
     snprintf(sb.sandbox_root, sizeof(sb.sandbox_root), "%s", sandbox_root);
     sb.baseline_sec = hdr.baseline_sec;
     sb.baseline_nsec = hdr.baseline_nsec;
@@ -2771,6 +2772,171 @@ void PendingList_set_all_resolution(PendingList *pl, SbConflictResolution res) {
     for (int i = 0; i < pl->count; ++i) {
         pl->items[i].conflict_resolution = res;
     }
+}
+
+static const char *pending_basename(const char *path) {
+    if (!path) {
+        return "";
+    }
+    const char *sl = strrchr(path, '/');
+    return sl ? sl + 1 : path;
+}
+
+static bool pattern_matches_str(const char *pattern, const char *text) {
+    if (!pattern || pattern[0] == '\0') {
+        return true;
+    }
+    if (!text) {
+        return false;
+    }
+    if (strpbrk(pattern, "*?[") != nullptr) {
+        return fnmatch(pattern, text, 0) == 0;
+    }
+    return strstr(text, pattern) != nullptr;
+}
+
+int PendingList_entry_matches(const PendingEntry *entry, const PendingFilterSort *opts) {
+    if (!entry) {
+        return 0;
+    }
+    if (!opts) {
+        return 1;
+    }
+    if (opts->status_mask != 0) {
+        int bit = 1 << (int)entry->kind;
+        if ((opts->status_mask & bit) == 0) {
+            return 0;
+        }
+    }
+    if (opts->path_filter && opts->path_filter[0] != '\0') {
+        if (!pattern_matches_str(opts->path_filter, entry->real_path)) {
+            return 0;
+        }
+    }
+    if (opts->name_filter && opts->name_filter[0] != '\0') {
+        if (!pattern_matches_str(opts->name_filter, pending_basename(entry->real_path))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static struct {
+    const PendingList *pl;
+    SbSortField sort_by;
+    int sort_desc;
+} s_sort_ctx;
+
+static int status_sort_rank(SbPendingKind k) {
+    switch (k) {
+    case SB_PENDING_CONFLICT:
+        return 0;
+    case SB_PENDING_NEW:
+        return 1;
+    case SB_PENDING_MODIFY:
+        return 2;
+    case SB_PENDING_DELETE:
+        return 3;
+    default:
+        return 4;
+    }
+}
+
+static int compare_pending_indices(const void *pa, const void *pb) {
+    int ia = *(const int *)pa;
+    int ib = *(const int *)pb;
+    const PendingEntry *a = &s_sort_ctx.pl->items[ia];
+    const PendingEntry *b = &s_sort_ctx.pl->items[ib];
+
+    int cmp = 0;
+    switch (s_sort_ctx.sort_by) {
+    case SB_SORT_PATH:
+        cmp = strcmp(a->real_path, b->real_path);
+        break;
+    case SB_SORT_NAME:
+        cmp = strcmp(pending_basename(a->real_path), pending_basename(b->real_path));
+        if (cmp == 0) {
+            cmp = strcmp(a->real_path, b->real_path);
+        }
+        break;
+    case SB_SORT_SIZE:
+        if (a->size_delta < b->size_delta) {
+            cmp = -1;
+        } else if (a->size_delta > b->size_delta) {
+            cmp = 1;
+        } else {
+            cmp = strcmp(a->real_path, b->real_path);
+        }
+        break;
+    case SB_SORT_STATUS: {
+        int ra = status_sort_rank(a->kind);
+        int rb = status_sort_rank(b->kind);
+        if (ra != rb) {
+            cmp = ra - rb;
+        } else {
+            cmp = strcmp(a->real_path, b->real_path);
+        }
+        break;
+    }
+    case SB_SORT_NONE:
+    default:
+        cmp = ia - ib;
+        break;
+    }
+
+    if (s_sort_ctx.sort_desc && s_sort_ctx.sort_by != SB_SORT_NONE) {
+        cmp = -cmp;
+    }
+    return cmp;
+}
+
+int PendingList_build_view(const PendingList *pl, const PendingFilterSort *opts, int *out_indices) {
+    if (!pl || !out_indices) {
+        return 0;
+    }
+    int m = 0;
+    for (int i = 0; i < pl->count; ++i) {
+        if (PendingList_entry_matches(&pl->items[i], opts)) {
+            out_indices[m] = i;
+            ++m;
+        }
+    }
+    if (opts && opts->sort_by != SB_SORT_NONE && m > 1) {
+        s_sort_ctx.pl = pl;
+        s_sort_ctx.sort_by = opts->sort_by;
+        s_sort_ctx.sort_desc = opts->sort_desc;
+        qsort(out_indices, (size_t)m, sizeof(int), compare_pending_indices);
+        s_sort_ctx.pl = nullptr;
+    }
+    return m;
+}
+
+void PendingList_filter_and_sort(PendingList *pl, const PendingFilterSort *opts) {
+    if (!pl || pl->count <= 0 || !opts) {
+        return;
+    }
+    int *order = malloc((size_t)pl->count * sizeof(int));
+    if (!order) {
+        return;
+    }
+    int m = PendingList_build_view(pl, opts, order);
+    if (m == 0) {
+        pl->count = 0;
+        free(order);
+        return;
+    }
+    PendingEntry *reordered = malloc((size_t)m * sizeof(PendingEntry));
+    if (!reordered) {
+        free(order);
+        return;
+    }
+    for (int i = 0; i < m; ++i) {
+        reordered[i] = pl->items[order[i]];
+    }
+    memcpy(pl->items, reordered, (size_t)m * sizeof(PendingEntry));
+    pl->count = m;
+    free(reordered);
+    free(order);
 }
 
 int64_t PendingList_total_size_delta(const PendingList *pl, int64_t *out_added, int64_t *out_removed) {
@@ -3054,12 +3220,12 @@ void Sandbox_print_entry_diff(const PendingEntry *e) {
             ++j;
         }
 
-        const size_t ctx = 3;
         int in_hunk = 0;
         for (size_t k = 0; k < nops; ++k) {
+            constexpr size_t ctx = 3;
             int near_change = 0;
             size_t lo = k > ctx ? k - ctx : 0;
-            size_t hi = (k + ctx < nops) ? k + ctx : (nops > 0 ? nops - 1 : 0);
+            size_t hi = k + ctx < nops ? k + ctx : nops > 0 ? nops - 1 : 0;
             for (size_t t = lo; t <= hi; ++t) {
                 if (ops[t].op != ' ') {
                     near_change = 1;
@@ -3348,19 +3514,19 @@ int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *se
         const PendingEntry *e = &list->items[selected[i]];
         bool ok = false;
 
-        /* Case 1: OverlayFS whiteout (DELETE / DELETE conflict) */
+        // Case 1: OverlayFS whiteout (DELETE / DELETE conflict)
         if (e->whiteout_path[0] != '\0') {
             if (unlink(e->whiteout_path) == 0 || errno == ENOENT) {
                 ok = true;
             }
         }
-        /* Case 2: OverlayFS upperdir file or symlink (NEW / MODIFY / CONFLICT) */
+        // Case 2: OverlayFS upperdir file or symlink (NEW / MODIFY / CONFLICT)
         else if (e->src_path[0] != '\0' && strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0) {
             if (unlink(e->src_path) == 0 || errno == ENOENT) {
                 ok = true;
             }
         }
-        /* Case 3: Mirror-backed entry (non-OverlayFS workspace) */
+        // Case 3: Mirror-backed entry (non-OverlayFS workspace)
         else {
             char mirror_path[8192];
             int mn = snprintf(mirror_path, sizeof(mirror_path), "%s%s", sandbox->sandbox_root, e->real_path);
@@ -3384,7 +3550,7 @@ int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *se
                 if (cn > 0 && (size_t)cn < sizeof(clean_src) && lstat(clean_src, &st) == 0) {
                     restore_src = clean_src;
                 } else if (lstat(e->real_path, &st) != 0) {
-                    /* Host file no longer exists: remove mirror copy and sidecar */
+                    // Host file no longer exists: remove mirror copy and sidecar
                     unlink(mirror_path);
                     Sandbox_remove_sidecar(sandbox, e->real_path);
                     ok = true;

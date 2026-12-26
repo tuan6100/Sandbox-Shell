@@ -1,35 +1,21 @@
-/**
- * ============================================================================
- * Command Grammar Parser Implementation
- * ============================================================================
- *
- * Constructs linked command execution pipelines with associated standard I/O
- * redirections (<, >, >>) and command sequence separators.
- * ============================================================================
- */
-
 #include "parser.h"
-
-/*
- * ----------------------------------------------------------------------------
- * System & Standard Header Dependencies
- * ----------------------------------------------------------------------------
- */
-#include <stdlib.h> /* malloc, free: dynamic AST node allocation */
-#include <string.h> /* memset: memory zeroing                    */
+#include <stdlib.h>
+#include <string.h>             
 
 /**
  * @brief Allocate and zero-initialize a single Command AST node.
- * @return Pointer to new Command, or NULL on allocation failure.
+ * @return Pointer to new Command, or nullptr on allocation failure.
  */
-static Command *alloc_command(void) {
+static Command *alloc_command() {
     Command *cmd = malloc(sizeof(Command));
-    if (!cmd) return NULL;
+    if (!cmd) {
+        return nullptr;
+    }
     cmd->argc = 0;
-    cmd->redir_in = NULL;
-    cmd->redir_out = NULL;
-    cmd->redir_append = NULL;
-    cmd->next = NULL;
+    cmd->redir_in = nullptr;
+    cmd->redir_out = nullptr;
+    cmd->redir_append = nullptr;
+    cmd->next = nullptr;
     memset(cmd->args, 0, sizeof(cmd->args));
     return cmd;
 }
@@ -37,11 +23,12 @@ static Command *alloc_command(void) {
 Command *parse_commands(Tokenizer *tokenizer) {
     Command *first = alloc_command();
     Command *current = first;
-    if (!first) return NULL;
+    if (!first) {
+        return nullptr;
+    }
 
-    while (1) {
+    while (true) {
         Token tok = Tokenizer_next(tokenizer);
-
         switch (tok.type) {
         case TOKEN_WORD:
             if (current->argc < 255) {
@@ -88,26 +75,21 @@ Command *parse_commands(Tokenizer *tokenizer) {
         }
 
         case TOKEN_PIPE:
-            free(tok.value);
-            current->args[current->argc] = NULL;
-            current->next = alloc_command();
-            current = current->next;
-            if (!current) goto done;
-            break;
-
         case TOKEN_SEMICOLON:
         case TOKEN_NEWLINE:
             free(tok.value);
-            current->args[current->argc] = NULL;
+            current->args[current->argc] = nullptr;
             current->next = alloc_command();
             current = current->next;
-            if (!current) goto done;
+            if (!current) {
+                goto done;
+            }
             break;
 
         case TOKEN_EOF:
         case TOKEN_EMPTY:
             free(tok.value);
-            current->args[current->argc] = NULL;
+            current->args[current->argc] = nullptr;
             goto done;
         }
     }
@@ -119,7 +101,7 @@ done:
 void free_commands(Command *cmd) {
     while (cmd) {
         Command *next = cmd->next;
-        for (int i = 0; i < cmd->argc; i++) {
+        for (int i = 0; i < cmd->argc; ++i) {
             free((void *)cmd->args[i]);
         }
         free(cmd->redir_in);

@@ -504,4 +504,134 @@ TEST_F(SandboxTest, SelectiveRollbackRevertsOnlySelectedOverlayAndMirrorEntries)
     rmdir(tmp_dir);
 }
 
+TEST_F(SandboxTest, PendingFilterByPathNameStatusAndSortOrders) {
+    char tmp_dir[] = "/tmp/sb_filt_sort_XXXXXX";
+    ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+    const std::string sub_a = std::string(tmp_dir) + "/alpha";
+    const std::string sub_b = std::string(tmp_dir) + "/beta";
+    ASSERT_EQ(mkdir(sub_a.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(sub_b.c_str(), 0755), 0);
+
+    /* Host baseline files for MODIFY and DELETE */
+    const std::string host_mod = sub_a + "/config.ini";
+    const std::string host_del = sub_b + "/old.log";
+    writeFile(host_mod, "1234567890\n"); /* 11 bytes */
+    writeFile(host_del, "delete_me_1234567890\n"); /* 21 bytes */
+
+    const std::string root = Sandbox_get_root(sandbox_);
+    const std::string up_tmp = root + "/upper" + tmp_dir;
+    const std::string up_a = up_tmp + "/alpha";
+    const std::string up_b = up_tmp + "/beta";
+    ASSERT_EQ(mkdir((root + "/upper").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir((root + "/upper/tmp").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(up_tmp.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(up_a.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(up_b.c_str(), 0755), 0);
+
+    /* Stage 4 entries with distinct paths, names, sizes, and kinds:
+     * 1) alpha/zebra.txt    NEW     +5 bytes
+     * 2) alpha/config.ini   MODIFY  +100 bytes (111 - 11)
+     * 3) beta/app.log       NEW     +40 bytes
+     * 4) beta/old.log       DELETE  -21 bytes
+     */
+    const std::string host_z = sub_a + "/zebra.txt";
+    const std::string host_log = sub_b + "/app.log";
+    writeFile(up_a + "/zebra.txt", "hello");
+    writeFile(up_a + "/config.ini", std::string(111, 'x'));
+    writeFile(up_b + "/app.log", std::string(40, 'a'));
+    writeFile(up_b + "/.wh.old.log", "");
+
+    PendingList *pl = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(pl, nullptr);
+    const int total = PendingList_count(pl);
+    ASSERT_EQ(total, 4);
+
+    int view[8] = {0};
+
+    /* 1. Filter by path substring ("/beta") */
+    PendingFilterSort opts{};
+    opts.path_filter = "/beta";
+    opts.sort_by = SB_SORT_NAME;
+    opts.sort_desc = 0;
+    int vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 2);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_log.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[1])->real_path, host_del.c_str());
+
+    /* 2. Filter by filename glob ("*.log") + sort by size descending */
+    opts = {};
+    opts.name_filter = "*.log";
+    opts.sort_by = SB_SORT_SIZE;
+    opts.sort_desc = 1;
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 2);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_log.c_str());
+    EXPECT_GT(PendingList_get(pl, view[0])->size_delta, 0);
+    EXPECT_STREQ(PendingList_get(pl, view[1])->real_path, host_del.c_str());
+    EXPECT_LT(PendingList_get(pl, view[1])->size_delta, 0);
+
+    /* 3. Filter by path glob + name substring + status mask */
+    opts = {};
+    opts.path_filter = "*/alpha/*";
+    opts.name_filter = "config";
+    opts.status_mask = (1 << SB_PENDING_MODIFY);
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 1);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_mod.c_str());
+
+    /* 4. Sort all by size ascending: -21 (old.log), +5 (zebra.txt), +40 (app.log), +100 (config.ini) */
+    opts = {};
+    opts.sort_by = SB_SORT_SIZE;
+    opts.sort_desc = 0;
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 4);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_del.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[1])->real_path, host_z.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[2])->real_path, host_log.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[3])->real_path, host_mod.c_str());
+
+    /* 5. Sort all by basename ascending: app.log, config.ini, old.log, zebra.txt */
+    opts = {};
+    opts.sort_by = SB_SORT_NAME;
+    opts.sort_desc = 0;
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 4);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_log.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[1])->real_path, host_mod.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[2])->real_path, host_del.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[3])->real_path, host_z.c_str());
+
+    /* 6. Sort all by status priority: NEW (app.log, zebra.txt) -> MODIFY (config.ini) -> DELETE (old.log) */
+    opts = {};
+    opts.sort_by = SB_SORT_STATUS;
+    opts.sort_desc = 0;
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 4);
+    EXPECT_EQ(PendingList_get(pl, view[0])->kind, SB_PENDING_NEW);
+    EXPECT_EQ(PendingList_get(pl, view[1])->kind, SB_PENDING_NEW);
+    EXPECT_EQ(PendingList_get(pl, view[2])->kind, SB_PENDING_MODIFY);
+    EXPECT_EQ(PendingList_get(pl, view[3])->kind, SB_PENDING_DELETE);
+
+    /* 7. Non-mutating guarantee: PendingList still has all 4 entries */
+    EXPECT_EQ(PendingList_count(pl), 4);
+
+    /* 8. In-place filter & sort mutates PendingList */
+    opts = {};
+    opts.path_filter = "/alpha";
+    opts.sort_by = SB_SORT_PATH;
+    opts.sort_desc = 1;
+    PendingList_filter_and_sort(pl, &opts);
+    ASSERT_EQ(PendingList_count(pl), 2);
+    EXPECT_STREQ(PendingList_get(pl, 0)->real_path, host_z.c_str());
+    EXPECT_STREQ(PendingList_get(pl, 1)->real_path, host_mod.c_str());
+
+    PendingList_destroy(pl);
+    unlink(host_mod.c_str());
+    unlink(host_del.c_str());
+    rmdir(sub_a.c_str());
+    rmdir(sub_b.c_str());
+    rmdir(tmp_dir);
+}
+
 } // namespace

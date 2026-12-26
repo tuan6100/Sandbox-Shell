@@ -485,7 +485,7 @@ static bool copy_file_to_mirror_fd(const char *src, int mirror_fd, const char *n
 
     char buf[65536];
     bool ok = true;
-    for (;;) {
+    while(true) {
         ssize_t n = read(sfd, buf, sizeof(buf));
         if (n < 0) {
             if (errno == EINTR) {
@@ -700,8 +700,10 @@ static void populate_sandbox_mirror() {
     }
 }
 
-/* Recover virtual (real-FS) path from a process CWD that may be inside
- * <sandbox_root>/upper<virt> or <sandbox_root><virt>. */
+/**
+ * @brief Recover virtual (real-FS) path from a process CWD that may be inside
+ * <sandbox_root>/upper<virt> or <sandbox_root><virt>.
+ */
 static const char *sandbox_virtual_path(const char *cwd) {
     if (!cwd || !g_sandbox) {
         return cwd;
@@ -782,7 +784,6 @@ static constexpr int RL_BUF_SIZE = 4096;
 static constexpr int RL_UNDO_DEPTH = 64;
 static constexpr int RL_KILL_SIZE = 4096;
 
-/* Cursor navigation helpers */
 static void rl_cursor_fwd(int n) {
     if (n <= 0) {
         return;
@@ -807,7 +808,6 @@ static void rl_cursor_back(int n) {
     }
 }
 
-/* UTF-8 helpers */
 static int utf8_charlen(unsigned char c) {
     if ((c & 0x80) == 0) {
         return 1;
@@ -910,7 +910,6 @@ static void rl_repaint_full(const char *prompt, const char *buf, int len, int cu
     fflush(stdout);
 }
 
-/* Timed read of a single byte */
 static bool rl_read_timed(unsigned char *out, int ms) {
     struct timeval tv = {0, (ms * 1000L)};
     fd_set fds;
@@ -948,7 +947,9 @@ typedef struct {
 static RLSnap rl_undo[RL_UNDO_DEPTH], rl_redo_s[RL_UNDO_DEPTH];
 static int rl_undo_top = 0, rl_redo_top = 0;
 
-/* Push current state as an undo snapshot; clears redo stack. */
+/**
+ * @brief Push current state as an undo snapshot; clears redo stack.
+ */
 static void rl_push_snap(const char *buf, int cur) {
     if (rl_undo_top >= RL_UNDO_DEPTH) {
         memmove(rl_undo, rl_undo + 1, (size_t)(RL_UNDO_DEPTH - 1) * sizeof(RLSnap));
@@ -958,7 +959,7 @@ static void rl_push_snap(const char *buf, int cur) {
     rl_undo[rl_undo_top].buf[RL_BUF_SIZE - 1] = '\0';
     rl_undo[rl_undo_top].cur = cur;
     ++rl_undo_top;
-    rl_redo_top = 0; /* new edit clears redo */
+    rl_redo_top = 0; // new edit clears redo
 }
 static bool rl_undo_step(char *buf, int *len, int *cur) {
     if (!rl_undo_top) {
@@ -2065,7 +2066,7 @@ static bool parse_selection_token(const char *tok, int *sel, int n, int *out_mod
     if (!tok || *tok == '\0') {
         return false;
     }
-    int mode = 0; /* 0 = direct select, +1 = add, -1 = remove */
+    int mode = 0;
     if (*tok == '+') {
         mode = 1;
         ++tok;
@@ -2249,16 +2250,16 @@ static bool parse_status_mask(const char *spec, int *out_mask) {
             tok[--len] = '\0';
         }
         if (strcasecmp(tok, "new") == 0 || strcasecmp(tok, "n") == 0) {
-            mask |= (1 << SB_PENDING_NEW);
+            mask |= 1 << SB_PENDING_NEW;
             any = true;
         } else if (strcasecmp(tok, "modify") == 0 || strcasecmp(tok, "mod") == 0 || strcasecmp(tok, "m") == 0) {
-            mask |= (1 << SB_PENDING_MODIFY);
+            mask |= 1 << SB_PENDING_MODIFY;
             any = true;
         } else if (strcasecmp(tok, "delete") == 0 || strcasecmp(tok, "del") == 0 || strcasecmp(tok, "d") == 0) {
-            mask |= (1 << SB_PENDING_DELETE);
+            mask |= 1 << SB_PENDING_DELETE;
             any = true;
         } else if (strcasecmp(tok, "conflict") == 0 || strcasecmp(tok, "c") == 0) {
-            mask |= (1 << SB_PENDING_CONFLICT);
+            mask |= 1 << SB_PENDING_CONFLICT;
             any = true;
         } else if (strcasecmp(tok, "all") == 0 || strcmp(tok, "*") == 0) {
             *out_mask = 0;
@@ -2812,7 +2813,7 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
     int hist_idx = -1;
     char saved_line[256] = {0};
 
-    for (;;) {
+    while(true) {
         unsigned char c = 0;
         ssize_t nr = read(STDIN_FILENO, &c, 1);
         if (nr < 0 && errno == EINTR) {
@@ -2902,7 +2903,7 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
             if (cur > 0) {
                 int prev = utf8_prev_char(out, cur);
                 memmove(out + prev, out + cur, (size_t)(len - cur));
-                len -= (cur - prev);
+                len -= cur - prev;
                 cur = prev;
                 out[len] = '\0';
                 rl_repaint_full(prompt, out, len, cur);
@@ -2998,13 +2999,13 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
                 }
                 break;
             default:
-                /* Consume KEY_PGUP, KEY_PGDN, KEY_BARE_ESC silently */
+                // Consume KEY_PGUP, KEY_PGDN, KEY_BARE_ESC silently
                 break;
             }
             continue;
         }
 
-        /* Printable ASCII or UTF-8 multibyte character */
+        // Printable ASCII or UTF-8 multibyte character
         int char_len = 1;
         char mb_char[8];
         mb_char[0] = (char)c;
@@ -3235,7 +3236,7 @@ static void display_text_with_pager(const char *buf, size_t len) {
     int top = 0;
     int hscroll = 0;
 
-    for (;;) {
+    while(true) {
         if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
             if (ws.ws_row > 0) {
                 rows = ws.ws_row;
@@ -3417,7 +3418,7 @@ static bool show_pending_diff_paged_view(PendingList *pl, const int *view_idx, i
     size_t used = 0;
     char *buf = malloc(cap);
     char chunk[4096];
-    for (;;) {
+    while(true) {
         ssize_t n = read(pfd[0], chunk, sizeof(chunk));
         if (n < 0) {
             if (errno == EINTR) {
@@ -3518,7 +3519,7 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
         char inspect_hist[32][256];
         int inspect_hist_cnt = 0;
         char line[512];
-        for (;;) {
+        while(true) {
             char prompt_buf[192];
             if (view_n > 0) {
                 snprintf(prompt_buf, sizeof(prompt_buf),
@@ -4779,7 +4780,7 @@ int main(int argc, char **argv) {
     populate_sandbox_mirror();
 
     /* Container namespace isolation
-     *Probes which Linux namespaces the kernel permits and prepares a
+     * Probes which Linux namespaces the kernel permits and prepares a
      * Container struct.  Container_enter() is called inside each child
      * fork() to apply the isolation.  Never returns nullptr.
      */
