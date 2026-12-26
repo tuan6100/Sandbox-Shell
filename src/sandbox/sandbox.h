@@ -35,6 +35,17 @@ typedef enum {
 } SandboxError;
 
 /**
+ * @enum SandboxCommitError
+ * @brief Negative status codes returned by Sandbox_commit / Sandbox_commit_selected.
+ */
+typedef enum {
+    SB_COMMIT_ERR_AUTH = -1, // Authentication failed or invalid arguments
+    SB_COMMIT_ERR_BUSY = -2, // Commit lock busy (another session is committing)
+    SB_COMMIT_ERR_CONFLICT = -3, // Host file modified concurrently after collect
+    SB_COMMIT_ERR_IO = -4, // I/O failure during commit (batch rolled back)
+} SandboxCommitError;
+
+/**
  * @struct Sandbox
  * @brief Represents an active filesystem sandbox instance.
  *
@@ -51,11 +62,15 @@ typedef enum {
  *   PID of active child process inside the sandbox, or 0.
  */
 typedef struct {
-    char sandbox_root[4096];   // Path to sandbox root directory (PATH_MAX)
+    char sandbox_root[4096]; // Path to sandbox root directory (PATH_MAX)
     char *allowed_writes[256]; // Paths allowed to be written to directly
-    int allowed_write_count;   // Count of active allowed to write paths
-    int is_active;             // 1 = active; 0 = inactive / destroyed
-    pid_t sandbox_pid;         // Process ID of sandboxed child
+    int allowed_write_count; // Count of active allowed to write paths
+    int is_active; // 1 = active; 0 = inactive / destroyed
+    pid_t sandbox_pid; // Process ID of sandboxed child
+    int savepoint_counter; // Per-instance savepoint auto-increment counter
+    int hist_counter; // Per-instance command history checkpoint counter
+    int64_t baseline_sec; // Session baseline timestamp (CLOCK_REALTIME sec)
+    int64_t baseline_nsec; // Session baseline timestamp (CLOCK_REALTIME nsec)
 } Sandbox;
 
 /**
@@ -63,9 +78,9 @@ typedef struct {
  * @brief Classification of changes detected within the sandbox mirror.
  */
 typedef enum {
-    SB_PENDING_NEW = 0,     // File created in sandbox; does not exist on host
-    SB_PENDING_MODIFY = 1,  // File exists on host but was modified in sandbox
-    SB_PENDING_DELETE = 2,  // File deleted or marked with OverlayFS whiteout
+    SB_PENDING_NEW = 0, // File created in sandbox; does not exist on host
+    SB_PENDING_MODIFY = 1, // File exists on host but was modified in sandbox
+    SB_PENDING_DELETE = 2, // File deleted or marked with OverlayFS whiteout
     SB_PENDING_CONFLICT = 3 // File modified in sandbox AND changed on host
 } SbPendingKind;
 
@@ -75,11 +90,11 @@ typedef enum {
  */
 typedef enum {
     SB_CONFLICT_REPLACE = 0, // Overwrite real host file with sandbox version
-    SB_CONFLICT_TOP = 1,     // Prepend sandbox content to top of host file
-    SB_CONFLICT_END = 2,     // Append sandbox content to bottom of host file
-    SB_CONFLICT_WORDS = 3,   // Replace differing words using LCS word diff
+    SB_CONFLICT_TOP = 1, // Prepend sandbox content to top of host file
+    SB_CONFLICT_END = 2, // Append sandbox content to bottom of host file
+    SB_CONFLICT_WORDS = 3, // Replace differing words using LCS word diff
     SB_CONFLICT_MARKERS = 4, // Insert git-style <<<<<<< / ======= markers
-    SB_CONFLICT_SKIP = 5     // Skip committing this file; retain pending state
+    SB_CONFLICT_SKIP = 5 // Skip committing this file; retain pending state
 } SbConflictResolution;
 
 /**
@@ -101,11 +116,17 @@ typedef struct {
     SbPendingKind kind;
     SbConflictResolution conflict_resolution;
     char real_path[4096]; // Absolute real-FS destination path (PATH_MAX)
-    char src_path[4096];  // Sandbox source path (empty for DELETE)
-    int is_symlink;       // 1 = symlink; 0 = regular file/directory
-    int64_t old_size;     // Host file size in bytes before change
-    int64_t new_size;     // Sandbox file size in bytes after change
-    int64_t size_delta;   // Net disk size change (new_size - old_size)
+    char src_path[4096]; // Sandbox source path (empty for DELETE)
+    char whiteout_path[4096]; // OverlayFS whiteout path to remove after commit
+    int is_symlink; // 1 = symlink; 0 = regular file/directory
+    int is_delete_conflict; // 1 = DELETE conflicts with concurrent host edit
+    int host_existed; // 1 = host file existed at collect time
+    uint32_t host_crc; // Host regular-file CRC-32 at collect time
+    int64_t host_mtime_sec; // Host mtime seconds at collect time
+    int64_t host_mtime_nsec; // Host mtime nanoseconds at collect time
+    int64_t old_size; // Host file size in bytes before change
+    int64_t new_size; // Sandbox file size in bytes after change
+    int64_t size_delta; // Net disk size change (new_size - old_size)
 } PendingEntry;
 
 /**
@@ -172,8 +193,8 @@ void PendingList_destroy(PendingList *pl);
 
 /**
  * @brief Compute net, increased, and decreased disk size across all pending entries.
- * @param pl          Pointer to PendingList.
- * @param out_added   Optional pointer receiving total bytes added (sum of positive deltas).
+ * @param pl Pointer to PendingList.
+ * @param out_added Optional pointer receiving total bytes added (sum of positive deltas).
  * @param out_removed Optional pointer receiving total bytes removed (sum of negative delta magnitudes).
  * @return Net disk size change in bytes (new_size - old_size).
  */
@@ -186,12 +207,26 @@ int64_t PendingList_total_size_delta(const PendingList *pl, int64_t *out_added, 
 void Sandbox_print_entry_diff(const PendingEntry *e);
 
 /**
+ * @brief Acquire the per-UID global commit lock (non-blocking flock with timeout).
+ * @param sandbox Active sandbox (used to place lock in the same non-overlaid parent dir).
+ * @param timeout_ms Maximum time in milliseconds to wait for another session's commit.
+ * @return Lock file descriptor (>= 0) on success, or -1 on timeout/error.
+ */
+int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms);
+
+/**
+ * @brief Release a commit lock acquired via Sandbox_acquire_commit_lock().
+ * @param lock_fd Lock file descriptor (no-op if < 0).
+ */
+void Sandbox_release_commit_lock(int lock_fd);
+
+/**
  * @brief Selectively commit specified pending entries to the real filesystem.
- * @param sandbox    Active sandbox.
- * @param username   Host OS username.
- * @param password   Host OS password.
- * @param list       Pending list from Sandbox_collect_pending().
- * @param selected   Array of 0-based indices into list to commit.
+ * @param sandbox Active sandbox.
+ * @param username Host OS username.
+ * @param password Host OS password.
+ * @param list Pending list from Sandbox_collect_pending().
+ * @param selected Array of 0-based indices into list to commit.
  * @param n_selected Number of elements in selected array.
  * @return Number of files committed, or -1 on authentication error.
  */
@@ -206,15 +241,15 @@ Sandbox *Sandbox_create();
 /**
  * @brief Register a real host filesystem path for direct (unsandboxed) writes.
  * @param sandbox Active sandbox.
- * @param path    Absolute path on host.
+ * @param path Absolute path on host.
  * @return SANDBOX_SUCCESS, or SANDBOX_ERROR_INVALID_PATH.
  */
 SandboxError Sandbox_allow_write(Sandbox *sandbox, const char *path);
 
 /**
  * @brief Copy a file or directory tree from host into the sandbox mirror.
- * @param sandbox      Active sandbox.
- * @param real_path    Source path on host.
+ * @param sandbox Active sandbox.
+ * @param real_path Source path on host.
  * @param sandbox_path Target destination path inside sandbox mirror.
  * @return SANDBOX_SUCCESS on success, or error code.
  */
@@ -223,7 +258,7 @@ SandboxError Sandbox_copy_file(Sandbox *sandbox, const char *real_path, const ch
 /**
  * @brief Execute a command within the sandboxed filesystem view.
  * @param sandbox Active sandbox.
- * @param argv    NULL-terminated argument vector.
+ * @param argv NULL-terminated argument vector.
  * @return SANDBOX_SUCCESS on success, or execution error code.
  */
 SandboxError Sandbox_execute(Sandbox *sandbox, char *const *argv);
@@ -238,19 +273,13 @@ const char *Sandbox_get_root(Sandbox *sandbox);
 /**
  * @brief Check whether a real host path is allowed to be written directly.
  * @param sandbox Active sandbox.
- * @param path    Path to check.
+ * @param path Path to check.
  * @return 1 if allowed, 0 if sandboxed.
  */
 int Sandbox_can_write(Sandbox *sandbox, const char *path);
 
 /**
  * @brief Clean up and destroy the sandbox environment.
- *
- * Algorithm:
- *   1. Recursively removes sandbox temporary directory tree using nftw(3).
- *   2. Frees all allocated write path strings.
- *   3. Frees Sandbox structure memory.
- *
  * @param sandbox Active sandbox.
  * @return SANDBOX_SUCCESS on success.
  */
@@ -271,7 +300,7 @@ void Sandbox_print_pending(Sandbox *sandbox);
 
 /**
  * @brief Commit all staged changes to the real filesystem after authentication.
- * @param sandbox  Active sandbox.
+ * @param sandbox Active sandbox.
  * @param username Current OS username.
  * @param password User login password.
  * @return Number of files committed on success; -1 on auth failure.
@@ -294,14 +323,14 @@ int Sandbox_verify_password(const char *username, const char *password);
 
 /**
  * @brief Record baseline CRC-32 checksum for a mirrored host file into a sidecar.
- * @param sandbox   Active sandbox.
+ * @param sandbox Active sandbox.
  * @param real_path Absolute host path of mirrored file.
  */
 void Sandbox_write_mirror_hash(Sandbox *sandbox, const char *real_path);
 
 /**
  * @brief Check if a baseline sidecar CRC file exists for real_path.
- * @param sandbox   Active sandbox.
+ * @param sandbox Active sandbox.
  * @param real_path Absolute host path.
  * @return 1 if sidecar exists, 0 otherwise.
  */
@@ -309,7 +338,7 @@ int Sandbox_has_sidecar(Sandbox *sandbox, const char *real_path);
 
 /**
  * @brief Read baseline CRC-32 value from sidecar file.
- * @param sandbox   Active sandbox.
+ * @param sandbox Active sandbox.
  * @param real_path Absolute host path.
  * @return Baseline CRC-32 scalar, or 0 if absent.
  */
@@ -324,16 +353,16 @@ uint32_t Sandbox_calc_crc(const char *path);
 
 /**
  * @brief Remove baseline CRC sidecar for a given path.
- * @param sandbox   Active sandbox.
+ * @param sandbox Active sandbox.
  * @param real_path Absolute host path.
  */
 void Sandbox_remove_sidecar(Sandbox *sandbox, const char *real_path);
 
 /**
  * @brief Create a named savepoint snapshot of the current sandbox state.
- * @param sandbox     Active sandbox.
- * @param name        Savepoint identifier name (or NULL for auto-numbering).
- * @param out_id      Output buffer to receive generated ID string.
+ * @param sandbox Active sandbox.
+ * @param name Savepoint identifier name (or NULL for auto-numbering).
+ * @param out_id Output buffer to receive generated ID string.
  * @param out_id_size Size of out_id buffer.
  * @return 0 on success, -1 on error.
  */
@@ -357,7 +386,7 @@ int Sandbox_rollback_all(Sandbox *sandbox);
 /**
  * @brief Roll back the sandbox state to a designated savepoint.
  * @param sandbox Active sandbox.
- * @param name    Savepoint name or ID string.
+ * @param name Savepoint name or ID string.
  * @return 0 on success, -1 if not found.
  */
 int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name);
@@ -365,7 +394,7 @@ int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name);
 /**
  * @brief Roll back sandbox filesystem state to N commands ago.
  * @param sandbox Active sandbox.
- * @param steps   Number of commands to rewind (e.g. 1 for ~1).
+ * @param steps Number of commands to rewind (e.g. 1 for ~1).
  * @return 0 on success, -1 if steps out of range.
  */
 int Sandbox_rollback_history(Sandbox *sandbox, int steps);

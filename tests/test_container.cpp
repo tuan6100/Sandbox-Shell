@@ -168,7 +168,7 @@ TEST(ContainerTest, StrictModeEnforcesPidSeccompMasksAndEnvScrub) {
         if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
             _exit(14);
         }
-        /* Seccomp must deny ptrace and nested unshare with EPERM */
+        // Seccomp must deny ptrace and nested unshare with EPERM
         errno = 0;
         if (ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) == 0 || errno != EPERM) {
             _exit(15);
@@ -183,7 +183,7 @@ TEST(ContainerTest, StrictModeEnforcesPidSeccompMasksAndEnvScrub) {
             _exit(20);
         }
 #endif
-        /* All effective/permitted/bounding capabilities must be dropped to 0 */
+        // All effective/permitted/bounding capabilities must be dropped to 0
         {
             std::ifstream st_in("/proc/self/status");
             std::string line;
@@ -201,16 +201,16 @@ TEST(ContainerTest, StrictModeEnforcesPidSeccompMasksAndEnvScrub) {
                 _exit(21);
             }
         }
-        /* sandbox_root under /var/tmp must be hidden from child */
+        // sandbox_root under /var/tmp must be hidden from child
         struct stat st{};
         if (root.rfind("/var/tmp/", 0) == 0 && stat(root.c_str(), &st) == 0) {
             _exit(17);
         }
-        /* /tmp/.X11-unix must NOT be exposed in strict mode */
+        // /tmp/.X11-unix must NOT be exposed in strict mode */
         if (stat("/tmp/.X11-unix", &st) == 0) {
             _exit(18);
         }
-        /* /tmp writes must still work and land in isolated upperdir */
+        // /tmp writes must still work and land in isolated upperdir
         std::ofstream out(host_tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) {
             _exit(19);
@@ -275,14 +275,13 @@ TEST(ContainerTest, DistroAgnosticCopyUpAndUnmappedChown) {
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
 
-    /* Verify host /etc/hosts was NOT modified */
+    // Verify host /etc/hosts was NOT modified
     std::ifstream host_in("/etc/hosts");
     ASSERT_TRUE(host_in.is_open());
-    std::string host_content((std::istreambuf_iterator<char>(host_in)),
-                             std::istreambuf_iterator<char>());
+    std::string host_content((std::istreambuf_iterator(host_in)), std::istreambuf_iterator<char>());
     EXPECT_EQ(host_content.find("sandbox_copyup_marker"), std::string::npos);
 
-    /* Verify the copied-up modification landed strictly inside upper/etc/hosts */
+    // Verify the copied-up modification landed strictly inside upper/etc/hosts
     std::ifstream upper_in(upper_hosts);
     ASSERT_TRUE(upper_in.is_open());
     std::string upper_content((std::istreambuf_iterator<char>(upper_in)),
