@@ -17,7 +17,8 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h> 
-#include <string.h> 
+#include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -116,7 +117,7 @@ static int read_password_prompt(const char *prompt, char *out, size_t out_sz) {
     return 0;
 }
 
-static void populate_sandbox_mirror(void);
+static void populate_sandbox_mirror();
 
 /**
  * @brief Automatically commit staged changes after command execution.
@@ -135,7 +136,18 @@ static void auto_commit_run() {
     int committed = Sandbox_commit(g_sandbox, pw->pw_name, g_auto_commit_password);
     if (committed > 0) {
         printf("[auto-commit] Committed %d file(s) to real filesystem.\n", committed);
+        if (g_txlog) {
+            TransactionLog_rollback(g_txlog);
+        }
         populate_sandbox_mirror();
+    } else if (committed == SB_COMMIT_ERR_BUSY) {
+        fprintf(stderr, "[auto-commit] Skipped: another sandbox session is currently committing.\n");
+    } else if (committed == SB_COMMIT_ERR_CONFLICT) {
+        fprintf(stderr, "[auto-commit] Aborted: concurrent host conflict detected.\n");
+    } else if (committed == SB_COMMIT_ERR_IO) {
+        fprintf(stderr, "[auto-commit] Failed: I/O error (all changes rolled back atomically).\n");
+    } else if (committed == SB_COMMIT_ERR_PERM) {
+        fprintf(stderr, "[auto-commit] Failed: root privileges required for system paths (sudo failed).\n");
     }
 }
 
@@ -292,7 +304,7 @@ static void history_load() {
  * We append (not rewrite) so concurrent sessions don't collide.
  * Consecutive duplicates are skipped.
  */
-static void history_save(void) {
+static void history_save() {
     int new_count = g_history.session_added;
     if (new_count <= 0) {
         return;
@@ -525,7 +537,7 @@ static bool copy_file_to_mirror_fd(const char *src, int mirror_fd, const char *n
     return ok;
 }
 
-static void populate_sandbox_mirror(void) {
+static void populate_sandbox_mirror() {
     if (!g_sandbox) {
         return;
     }
@@ -761,7 +773,7 @@ static void handle_term_signal(int sig) {
 }
 
 static void handle_sigint([[maybe_unused]] int sig) {
-    static const char msg[] = "\nUse 'exit' or Ctrl+D to quit the shell.\n";
+    static constexpr char msg[] = "\nUse 'exit' or Ctrl+D to quit the shell.\n";
     [[maybe_unused]] ssize_t ignored = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
 }
 
@@ -1012,13 +1024,13 @@ typedef enum {
     KEY_BARE_ESC
 } RLKey;
 
-static RLKey rl_parse_escape(void) {
+static RLKey rl_parse_escape() {
     unsigned char b;
     if (!rl_read_timed(&b, 50)) {
         return KEY_BARE_ESC;
     }
 
-    /* ESC O <x>  — xterm SS3 */
+    // ESC O <x>  — xterm SS3
     if (b == 'O') {
         if (!rl_read_timed(&b, 50)) {
             return KEY_BARE_ESC;
@@ -1041,7 +1053,7 @@ static RLKey rl_parse_escape(void) {
         }
     }
 
-    /* ESC [ ...  — CSI */
+    // ESC [ ...  — CSI
     if (b == '[') {
         char param[16] = {0};
         int pi = 0;
@@ -1060,7 +1072,7 @@ static RLKey rl_parse_escape(void) {
             return KEY_BARE_ESC;
         }
 
-        /* ESC [ <letter> — no parameters */
+        // ESC [ <letter> — no parameters
         if (!pi) {
             switch (fin) {
             case 'A':
@@ -1076,11 +1088,11 @@ static RLKey rl_parse_escape(void) {
             case 'F':
                 return KEY_END;
             case 'Z':
-                return KEY_BARE_ESC; /* Shift+Tab — ignore */
+                return KEY_BARE_ESC; // Shift+Tab — ignore
             }
         }
 
-        /* ESC [ <n> ~ */
+        // ESC [ <n> ~
         if (fin == '~') {
             int n = parse_int_safe(param, -1);
             switch (n) {
@@ -1099,12 +1111,12 @@ static RLKey rl_parse_escape(void) {
             }
         }
 
-        /* ESC [ 1 ; <mod> <letter>  — modified keys */
+        // ESC [ 1 ; <mod> <letter>  — modified keys
         if (fin == 'C' || fin == 'D' || fin == 'A' || fin == 'B') {
             char *sc = strchr(param, ';');
             if (sc) {
                 int mod = parse_int_safe(sc + 1, -1);
-                /* mod: 2=Shift 3=Alt 5=Ctrl 6=Shift+Ctrl 7=Alt+Ctrl */
+                // mod: 2=Shift 3=Alt 5=Ctrl 6=Shift+Ctrl 7=Alt+Ctrl
                 if (mod == 5 || mod == 6 || mod == 7) {
                     if (fin == 'C') {
                         return KEY_CTRL_RIGHT;
@@ -1125,7 +1137,7 @@ static RLKey rl_parse_escape(void) {
         return KEY_BARE_ESC;
     }
 
-    /* ESC <letter>  — Alt/Meta sequences */
+    // ESC <letter>  — Alt/Meta sequences
     switch (b) {
     case 'b':
     case 'B':
@@ -1143,16 +1155,15 @@ static RLKey rl_parse_escape(void) {
     return KEY_BARE_ESC;
 }
 
-/* readline_with_completion — main entry */
 static char *readline_with_completion(const char *prompt) {
     static char buf[RL_BUF_SIZE];
     int len = 0;
     int cur = 0;
     int tab_cnt = 0;
     int hist_idx = -1;
-    char saved_line[RL_BUF_SIZE] = {0}; /* partial line saved before Up */
+    char saved_line[RL_BUF_SIZE] = {0}; // partial line saved before Up
 
-    /* Undo state tracking: batch consecutive same-type edits */
+    // Undo state tracking: batch consecutive same-type edits
     typedef enum {
         EDIT_NONE,
         EDIT_INSERT,
@@ -1161,7 +1172,7 @@ static char *readline_with_completion(const char *prompt) {
     } EditType;
     EditType last_edit = EDIT_NONE;
 
-    /* Reset undo/redo stacks for each new command */
+    // Reset undo/redo stacks for each new command
     rl_undo_top = 0;
     rl_redo_top = 0;
 
@@ -1173,7 +1184,7 @@ static char *readline_with_completion(const char *prompt) {
     int have_term = (tcgetattr(STDIN_FILENO, &old_term) == 0);
 
     if (!have_term) {
-        /* Non-interactive (pipe / script) */
+        // Non-interactive (pipe / script)
         if (fgets(buf, sizeof(buf), stdin) == nullptr) {
             return nullptr;
         }
@@ -1196,13 +1207,13 @@ static char *readline_with_completion(const char *prompt) {
             last_edit = (et);       \
         }                           \
     } while (0)
-/* Always snapshot (kills, pastes, history) */
+// Always snapshot (kills, pastes, history)
 #define SNAP()                  \
     do {                        \
         rl_push_snap(buf, cur); \
         last_edit = EDIT_KILL;  \
     } while (0)
-/* Word-boundary insert: force a snapshot at space so each word is one step */
+// Word-boundary insert: force a snapshot at space so each word is one step
 #define SNAP_INSERT(ch)                                \
     do {                                               \
         if (last_edit != EDIT_INSERT || (ch) == ' ') { \
@@ -1211,11 +1222,11 @@ static char *readline_with_completion(const char *prompt) {
         last_edit = EDIT_INSERT;                       \
     } while (0)
 
-    for (;;) {
+    while (true) {
         unsigned char c;
         ssize_t nr = read(STDIN_FILENO, &c, 1);
 
-        /* SIGINT / termination signal */
+        // SIGINT / termination signal
         if (nr < 0 && errno == EINTR) {
             if (g_terminate_sig != 0) {
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
@@ -1233,7 +1244,7 @@ static char *readline_with_completion(const char *prompt) {
             fflush(stdout);
             continue;
         }
-        if (nr <= 0) { /* true EOF */
+        if (nr <= 0) { // true EOF
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
             if (len > 0) {
                 buf[len] = '\0';
@@ -1246,7 +1257,7 @@ static char *readline_with_completion(const char *prompt) {
             return nullptr;
         }
 
-        /* Enter */
+        // Enter
         if (c == '\n' || c == '\r') {
             buf[len] = '\0';
             printf("\n");
@@ -1254,13 +1265,13 @@ static char *readline_with_completion(const char *prompt) {
             break;
         }
 
-        /* Escape sequences */
+        // Escape sequences
         if (c == '\x1b') {
             tab_cnt = 0;
             RLKey key = rl_parse_escape();
             switch (key) {
 
-            case KEY_UP: { /* older history */
+            case KEY_UP: { // older history
                 int nidx = hist_idx + 1;
                 const char *entry = history_get(nidx);
                 if (entry) {
@@ -1275,12 +1286,12 @@ static char *readline_with_completion(const char *prompt) {
                 }
                 break;
             }
-            case KEY_DOWN: { /* newer history */
+            case KEY_DOWN: { // newer history
                 if (hist_idx < 0) {
                     break;
                 }
                 --hist_idx;
-                const char *src = (hist_idx < 0) ? saved_line : history_get(hist_idx);
+                const char *src = hist_idx < 0 ? saved_line : history_get(hist_idx);
                 strncpy(buf, src ? src : "", RL_BUF_SIZE - 1);
                 buf[RL_BUF_SIZE - 1] = '\0';
                 len = cur = (int)strlen(buf);
@@ -1331,7 +1342,7 @@ static char *readline_with_completion(const char *prompt) {
                 cur = len;
                 break;
             }
-            case KEY_DEL: /* Delete — forward delete */
+            case KEY_DEL: // Delete — forward delete
                 if (cur < len) {
                     int next = utf8_next_char(buf, len, cur);
                     int clen = next - cur;
@@ -1344,8 +1355,8 @@ static char *readline_with_completion(const char *prompt) {
                 break;
             case KEY_PGUP:
             case KEY_PGDN:
-                break;        /* ignore */
-            case KEY_ALT_D: { /* kill word forward */
+                break;
+            case KEY_ALT_D: { //kill word forward
                 int nc = rl_word_fwd(buf, len, cur);
                 if (nc > cur) {
                     SNAP();
@@ -1357,7 +1368,7 @@ static char *readline_with_completion(const char *prompt) {
                 }
                 break;
             }
-            case KEY_ALT_BACKSPACE: { /* kill word backward */
+            case KEY_ALT_BACKSPACE: { // kill word backward
                 int nc = rl_word_back(buf, cur);
                 if (nc < cur) {
                     int cols = utf8_str_width(buf + nc, cur - nc);
@@ -1379,9 +1390,9 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Control characters */
+        // Control characters
 
-        /* Ctrl+D: EOF on empty line; delete-forward otherwise */
+        // Ctrl+D: EOF on empty line; delete-forward otherwise
         if (c == 4) {
             if (len == 0) {
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
@@ -1402,7 +1413,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+C: cancel line */
+        // Ctrl+C: cancel line
         if (c == 3) {
             write(STDOUT_FILENO, "^C\n", 3);
             len = cur = 0;
@@ -1417,7 +1428,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Backspace / Ctrl+H */
+        // Backspace / Ctrl+H
         if (c == 127 || c == 8) {
             if (cur > 0) {
                 int prev = utf8_prev_char(buf, cur);
@@ -1435,7 +1446,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+A — BOL */
+        // Ctrl+A — BOL
         if (c == 1) {
             int cols = utf8_str_width(buf, cur);
             rl_cursor_back(cols);
@@ -1443,7 +1454,7 @@ static char *readline_with_completion(const char *prompt) {
             tab_cnt = 0;
             continue;
         }
-        /* Ctrl+B — char back */
+        // Ctrl+B — char back
         if (c == 2) {
             if (cur > 0) {
                 int prev = utf8_prev_char(buf, cur);
@@ -1454,7 +1465,7 @@ static char *readline_with_completion(const char *prompt) {
             tab_cnt = 0;
             continue;
         }
-        /* Ctrl+E — EOL */
+        // Ctrl+E — EOL
         if (c == 5) {
             int cols = utf8_str_width(buf + cur, len - cur);
             rl_cursor_fwd(cols);
@@ -1462,7 +1473,7 @@ static char *readline_with_completion(const char *prompt) {
             tab_cnt = 0;
             continue;
         }
-        /* Ctrl+F — char forward */
+        // Ctrl+F — char forward
         if (c == 6) {
             if (cur < len) {
                 int next = utf8_next_char(buf, len, cur);
@@ -1474,7 +1485,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+K — kill to end of line */
+        // Ctrl+K — kill to end of line
         if (c == 11) {
             if (cur < len) {
                 SNAP();
@@ -1487,9 +1498,9 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+L — clear screen, redraw */
+        // Ctrl+L — clear screen, redraw
         if (c == 12) {
-            write(STDOUT_FILENO, "\x1b[H\x1b[2J", 7); /* cursor home + clear */
+            write(STDOUT_FILENO, "\x1b[H\x1b[2J", 7); // cursor home + clear
             printf("%s%.*s", prompt, len, buf);
             if (len > cur) {
                 int cols = utf8_str_width(buf + cur, len - cur);
@@ -1500,11 +1511,11 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+N — next history */
+        // Ctrl+N — next history
         if (c == 14) {
             if (hist_idx >= 0) {
                 hist_idx--;
-                const char *src = (hist_idx < 0) ? saved_line
+                const char *src = hist_idx < 0 ? saved_line
                                                  : history_get(hist_idx);
                 strncpy(buf, src ? src : "", RL_BUF_SIZE - 1);
                 buf[RL_BUF_SIZE - 1] = '\0';
@@ -1515,7 +1526,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+P — previous history */
+        // Ctrl+P — previous history
         if (c == 16) {
             int nidx = hist_idx + 1;
             const char *entry = history_get(nidx);
@@ -1533,7 +1544,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+U — kill to beginning of line */
+        // Ctrl+U — kill to beginning of line
         if (c == 21) {
             if (cur > 0) {
                 int cols = utf8_str_width(buf, cur);
@@ -1550,7 +1561,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+W — kill word to the left */
+        // Ctrl+W — kill word to the left
         if (c == 23) {
             int nc = rl_word_back(buf, cur);
             if (nc < cur) {
@@ -1568,7 +1579,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+Y — yank (paste kill ring) */
+        // Ctrl+Y — yank (paste kill ring)
         if (c == 25) {
             int kl = (int)strlen(rl_kill);
             if (kl > 0 && len + kl < RL_BUF_SIZE - 1) {
@@ -1586,7 +1597,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+Z — undo */
+        // Ctrl+Z — undo
         if (c == 26) {
             if (rl_undo_step(buf, &len, &cur)) {
                 rl_repaint_full(prompt, buf, len, cur);
@@ -1596,7 +1607,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Ctrl+G — redo */
+        // Ctrl+G — redo
         if (c == 7) {
             if (rl_redo_step(buf, &len, &cur)) {
                 rl_repaint_full(prompt, buf, len, cur);
@@ -1606,7 +1617,7 @@ static char *readline_with_completion(const char *prompt) {
             continue;
         }
 
-        /* Tab completion: path completion or command/history completion */
+        // Tab completion: path completion or command/history completion
         if (c == '\t') {
             buf[cur] = '\0';
 
@@ -1615,14 +1626,14 @@ static char *readline_with_completion(const char *prompt) {
                 --ws;
             }
             const char *prefix = buf + ws;
-            int is_first_word = (ws == 0);
+            int is_first_word = ws == 0;
             char saved_ch = buf[cur];
 
-            /* Path completion */
-            int is_path = (strchr(prefix, '/') != nullptr || prefix[0] == '~' || (prefix[0] == '.' && prefix[1] == '/'));
+            // Path completion
+            int is_path = strchr(prefix, '/') != nullptr || prefix[0] == '~' || (prefix[0] == '.' && prefix[1] == '/');
 
             if (is_path) {
-                /* Expand leading ~ to $HOME */
+                // Expand leading ~ to $HOME
                 char expanded[RL_BUF_SIZE];
                 const char *pfx = prefix;
                 if (pfx[0] == '~') {
@@ -1633,14 +1644,14 @@ static char *readline_with_completion(const char *prompt) {
                     }
                 }
 
-                /* Split into dir + basename */
+                // Split into dir + basename
                 char dir_part[RL_BUF_SIZE] = ".";
                 char base_part[RL_BUF_SIZE] = "";
                 const char *slash = strrchr(pfx, '/');
                 if (slash) {
                     size_t dl = (size_t)(slash - pfx);
                     if (dl == 0) {
-                        dl = 1; /* root "/" */
+                        dl = 1; // root "/"
                     }
                     if (dl >= sizeof(dir_part)) {
                         dl = sizeof(dir_part) - 1;
@@ -1654,24 +1665,25 @@ static char *readline_with_completion(const char *prompt) {
                     base_part[RL_BUF_SIZE - 1] = '\0';
                 }
 
-                /* Collect matching directory entries */
+                // Collect matching directory entries
                 char **matches = nullptr;
-                int nmatch = 0, mcap = 0;
+                int nmatch = 0;
                 size_t blen = strlen(base_part);
                 DIR *dp = opendir(dir_part);
                 if (dp) {
+                    int mcap = 0;
                     struct dirent *ent;
                     while ((ent = readdir(dp)) != nullptr) {
                         if (ent->d_name[0] == '.' && base_part[0] != '.') {
-                            continue; /* hide dot-files unless asked */
+                            continue; // hide dot-files unless asked
                         }
                         if (strncmp(ent->d_name, base_part, blen) != 0) {
                             continue;
                         }
-                        /* Build the full candidate (as typed, not expanded) */
+                        // Build the full candidate (as typed, not expanded)
                         char cand[RL_BUF_SIZE];
                         if (slash) {
-                            /* Reconstruct using the original (non-expanded) dir */
+                            // Reconstruct using the original (non-expanded) dir
                             const char *orig_slash = strrchr(prefix, '/');
                             if (orig_slash) {
                                 size_t orig_dl = (size_t)(orig_slash - prefix);
@@ -1686,7 +1698,7 @@ static char *readline_with_completion(const char *prompt) {
                             strncpy(cand, ent->d_name, RL_BUF_SIZE - 1);
                             cand[RL_BUF_SIZE - 1] = '\0';
                         }
-                        /* Append '/' for directories */
+                        // Append '/' for directories
                         char full[RL_BUF_SIZE];
                         snprintf(full, sizeof(full), "%s/%s", dir_part, ent->d_name);
                         struct stat st;
@@ -1714,14 +1726,14 @@ static char *readline_with_completion(const char *prompt) {
                 buf[cur] = saved_ch;
 
                 if (nmatch == 0) {
-                    /* No matches — just ring the bell */
+                    // No matches — just ring the bell
                     write(STDOUT_FILENO, "\a", 1);
                     tab_cnt = 0;
                     continue;
                 }
 
                 if (nmatch == 1 || tab_cnt == 0) {
-                    /* Compute LCP of all matches */
+                    // Compute LCP of all matches
                     int lcp = (int)strlen(matches[0]);
                     for (int i = 1; i < nmatch && lcp > 0; ++i) {
                         int j = 0;
@@ -1733,7 +1745,7 @@ static char *readline_with_completion(const char *prompt) {
                     char *best_path = strndup(matches[0], (size_t)lcp);
 
                     if (best_path && strcmp(best_path, prefix) != 0) {
-                        /* Insert the LCP */
+                        // Insert the LCP
                         SNAP();
                         int bl = (int)strlen(best_path);
                         int suffix = len - cur;
@@ -1751,21 +1763,21 @@ static char *readline_with_completion(const char *prompt) {
                             rl_cursor_back(back_cols2);
                             cur = nc2;
                         }
-                        tab_cnt = (nmatch > 1) ? 1 : 0;
+                        tab_cnt = nmatch > 1 ? 1 : 0;
                     } else {
-                        /* Already at LCP — bump counter for listing */
+                        // Already at LCP — bump counter for listing
                         ++tab_cnt;
                     }
                     free(best_path);
                 } else {
-                    /* Second Tab — list candidates in columns */
+                    // Second Tab — list candidates in columns
                     const char *cols_env = getenv("COLUMNS");
                     int term_w = cols_env ? parse_int_safe(cols_env, 80) : 80;
                     if (term_w <= 0) {
                         term_w = 80;
                     }
 
-                    /* Find the longest match for column width */
+                    // Find the longest match for column width
                     int max_w = 0;
                     for (int i = 0; i < nmatch; ++i) {
                         int l = utf8_str_width(matches[i], (int)strlen(matches[i]));
@@ -1799,9 +1811,9 @@ static char *readline_with_completion(const char *prompt) {
                 }
                 free(matches);
                 continue;
-            } /* end TIER 1 */
+            } // end TIER 1
 
-            /* Command and history completion */
+            // Command and history completion
             {
                 /* Build a combined candidate set:
                  *   - History ring matches (most-recent first)
@@ -1809,7 +1821,7 @@ static char *readline_with_completion(const char *prompt) {
                 char **cands = nullptr;
                 int ncands = 0, ccap = 0;
 
-                /* Helper to append (owns the string) */
+                // Helper to append (owns the string)
 #define PUSH_CAND(s)                                                  \
     do {                                                              \
         char *_val = (s);                                             \
@@ -1833,7 +1845,7 @@ static char *readline_with_completion(const char *prompt) {
 
                 size_t pfxlen = strlen(prefix);
 
-                /* Deduplicate helper: O(n) linear scan is fine for ≤500 */
+                // Deduplicate helper: O(n) linear scan is fine for ≤500
 #define ALREADY_HAVE(s) ({                                         \
     int _found = 0;                                                \
     for (int _i = 0; _i < ncands && !_found; ++_i) {               \
@@ -1843,7 +1855,7 @@ static char *readline_with_completion(const char *prompt) {
     }                                                              \
     _found; })
 
-                /* history ring scan */
+                // history ring scan
                 for (int hi = 0; hi < g_history.count; ++hi) {
                     const char *hcmd = history_get(hi);
                     if (!hcmd) {
@@ -1851,7 +1863,7 @@ static char *readline_with_completion(const char *prompt) {
                     }
 
                     if (is_first_word) {
-                        /* Extract first token */
+                        // Extract first token
                         char tok[256];
                         if (sscanf(hcmd, "%255s", tok) != 1) {
                             continue;
@@ -1863,14 +1875,15 @@ static char *readline_with_completion(const char *prompt) {
                             PUSH_CAND(strdup(tok));
                         }
                     } else {
-                        /* Look at the argument in the same position as cursor */
-                        /* Simple heuristic: match ANY token in the cmd line  */
+                        /* Look at the argument in the same position as cursor
+                         * Simple heuristic: match ANY token in the cmd line
+                         */
                         char line_copy[RL_BUF_SIZE];
                         strncpy(line_copy, hcmd, RL_BUF_SIZE - 1);
                         line_copy[RL_BUF_SIZE - 1] = '\0';
                         char *sp = nullptr;
                         char *tok = strtok_r(line_copy, " \t", &sp);
-                        tok = strtok_r(nullptr, " \t", &sp); /* skip cmd */
+                        tok = strtok_r(nullptr, " \t", &sp); // skip cmd
                         while (tok) {
                             if (strncmp(tok, prefix, pfxlen) == 0 && !ALREADY_HAVE(tok)) {
                                 PUSH_CAND(strdup(tok));
@@ -1880,7 +1893,6 @@ static char *readline_with_completion(const char *prompt) {
                     }
                 }
 
-                /* trie candidates */
                 if (g_autocomplete) {
                     int tcount = 0;
                     char **tresults = Autocomplete_query(
@@ -1903,12 +1915,12 @@ static char *readline_with_completion(const char *prompt) {
                 buf[cur] = saved_ch;
 
                 if (ncands == 0) {
-                    write(STDOUT_FILENO, "\a", 1); /* bell — no match */
+                    write(STDOUT_FILENO, "\a", 1); // bell — no match
                     tab_cnt = 0;
                     continue;
                 }
 
-                /* Compute LCP across all candidates */
+                // Compute LCP across all candidates
                 int lcp = (int)strlen(cands[0]);
                 for (int i = 1; i < ncands && lcp > 0; ++i) {
                     int j = 0;
@@ -1920,7 +1932,6 @@ static char *readline_with_completion(const char *prompt) {
                 char *best = strndup(cands[0], (size_t)lcp);
 
                 if (best && strcmp(best, prefix) != 0) {
-                    /* Expand to LCP */
                     SNAP();
                     int bl = (int)strlen(best);
                     int suffix = len - cur;
@@ -1938,12 +1949,12 @@ static char *readline_with_completion(const char *prompt) {
                         rl_cursor_back(back_cols2);
                         cur = new_cur;
                     }
-                    tab_cnt = (ncands > 1) ? 1 : 0;
+                    tab_cnt = ncands > 1 ? 1 : 0;
                 } else {
-                    /* Already at LCP or single exact match */
+                    // Already at LCP or single exact match
                     ++tab_cnt;
                     if (tab_cnt >= 2) {
-                        /* List candidates in columns */
+                        // List candidates in columns
                         const char *cols_env = getenv("COLUMNS");
                         int term_w = cols_env ? parse_int_safe(cols_env, 80) : 80;
                         if (term_w <= 0) {
@@ -1964,7 +1975,6 @@ static char *readline_with_completion(const char *prompt) {
 
                         printf("\n");
                         for (int i = 0; i < ncands; ++i) {
-                            /* Dim history-only entries slightly */
                             printf("  %-*s", col_w - 2, cands[i]);
                             if ((i + 1) % ncols == 0 || i == ncands - 1) {
                                 printf("\n");
@@ -1984,17 +1994,17 @@ static char *readline_with_completion(const char *prompt) {
                 }
                 free(cands);
                 continue;
-            } /* end TIER 2/3 */
-        } /* end Tab */
+            } // end TIER 2/3
+        } // end Tab
 
-        /* Printable character or multibyte UTF-8 sequence — insert */
+        // Printable character or multibyte UTF-8 sequence — insert
         int char_len = 1;
         char mb_char[8];
         mb_char[0] = (char)c;
         int is_valid_char = 0;
 
-        if ((unsigned char)c >= 0x80) {
-            char_len = utf8_charlen((unsigned char)c);
+        if (c >= 0x80) {
+            char_len = utf8_charlen(c);
             int ok = 1;
             for (int i = 1; i < char_len; ++i) {
                 unsigned char b;
@@ -2010,7 +2020,7 @@ static char *readline_with_completion(const char *prompt) {
             if (ok) {
                 is_valid_char = 1;
             }
-        } else if (isprint((unsigned char)c)) {
+        } else if (isprint(c)) {
             mb_char[1] = '\0';
             is_valid_char = 1;
         }
@@ -2039,26 +2049,58 @@ static char *readline_with_completion(const char *prompt) {
     return buf;
 }
 
-/* Built-in: commit staged changes with interactive file selection and authentication */
+/*
+ * Built-in: commit staged changes with interactive file selection and authentication
+ */
 
-/* Toggle entries according to a single "3" or "2-5" token.
- * sel[] is 1/0 per entry, n is the total count.  Returns false on bad input. */
-static bool parse_selection_token(const char *tok, int *sel, int n) {
+/**
+ * @brief Parse a selection token ("3", "2-5", "+3", "+2-5", "-3", "-2-5", "!3").
+ * @param tok      Token string.
+ * @param sel      Selection array (1 = selected, 0 = unselected).
+ * @param n        Total number of entries.
+ * @param out_mode Receives 0 for direct select, +1 for explicit add (+), -1 for explicit remove (-/!).
+ * @return true on valid token, false on invalid input.
+ */
+static bool parse_selection_token(const char *tok, int *sel, int n, int *out_mode) {
+    if (!tok || *tok == '\0') {
+        return false;
+    }
+    int mode = 0; /* 0 = direct select, +1 = add, -1 = remove */
+    if (*tok == '+') {
+        mode = 1;
+        ++tok;
+    } else if (*tok == '-' || *tok == '!') {
+        mode = -1;
+        ++tok;
+    }
+    if (out_mode) {
+        *out_mode = mode;
+    }
+    if (*tok == '\0') {
+        return false;
+    }
+
+    int target_val = (mode == -1) ? 0 : 1;
     int a = 0, b = 0;
-    if (sscanf(tok, "%d-%d", &a, &b) == 2) {
+    char tail = '\0';
+    if (sscanf(tok, "%d-%d%c", &a, &b, &tail) == 2) {
         if (a < 1 || b > n || a > b) {
             return false;
         }
-        for (int i = a - 1; i < b; ++i) {
-            sel[i] = !sel[i];
+        if (sel) {
+            for (int i = a - 1; i < b; ++i) {
+                sel[i] = target_val;
+            }
         }
         return true;
     }
-    if (sscanf(tok, "%d", &a) == 1) {
+    if (sscanf(tok, "%d%c", &a, &tail) == 1) {
         if (a < 1 || a > n) {
             return false;
         }
-        sel[a - 1] = !sel[a - 1];
+        if (sel) {
+            sel[a - 1] = target_val;
+        }
         return true;
     }
     return false;
@@ -2079,18 +2121,528 @@ static void format_size_bytes(int64_t b, char *buf, size_t sz) {
     }
 }
 
-static void print_pending_table(PendingList *pl, const int *sel) {
-    int n = PendingList_count(pl);
+typedef struct {
+    char path_filter[256];
+    char name_filter[256];
+    int status_mask;
+    SbSortField sort_by;
+    bool sort_desc;
+} PendingViewState;
+
+static void view_state_to_opts(const PendingViewState *vs, PendingFilterSort *out) {
+    memset(out, 0, sizeof(*out));
+    if (!vs) {
+        return;
+    }
+    out->path_filter = (vs->path_filter[0] != '\0') ? vs->path_filter : nullptr;
+    out->name_filter = (vs->name_filter[0] != '\0') ? vs->name_filter : nullptr;
+    out->status_mask = vs->status_mask;
+    out->sort_by = vs->sort_by;
+    out->sort_desc = vs->sort_desc ? 1 : 0;
+}
+
+static bool view_state_is_filtered(const PendingViewState *vs) {
+    return vs && (vs->path_filter[0] != '\0' || vs->name_filter[0] != '\0' || vs->status_mask != 0);
+}
+
+static bool view_state_is_active(const PendingViewState *vs) {
+    return view_state_is_filtered(vs) || (vs && vs->sort_by != SB_SORT_NONE);
+}
+
+static const char *sort_field_name(SbSortField field) {
+    switch (field) {
+    case SB_SORT_PATH:
+        return "path";
+    case SB_SORT_NAME:
+        return "name";
+    case SB_SORT_SIZE:
+        return "size";
+    case SB_SORT_STATUS:
+        return "status";
+    case SB_SORT_NONE:
+    default:
+        return "none";
+    }
+}
+
+static bool parse_sort_spec(const char *spec, SbSortField *out_field, bool *out_desc, bool *out_explicit_dir) {
+    if (!spec || *spec == '\0' || !out_field || !out_desc) {
+        return false;
+    }
+
+    bool desc = false;
+    bool explicit_dir = false;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", spec);
+
+    char *field_s = buf;
+    if (field_s[0] == '-') {
+        desc = true;
+        explicit_dir = true;
+        ++field_s;
+    } else if (field_s[0] == '+') {
+        desc = false;
+        explicit_dir = true;
+        ++field_s;
+    }
+
+    char *colon = strchr(field_s, ':');
+    if (colon) {
+        *colon = '\0';
+        const char *dir = colon + 1;
+        if (strcasecmp(dir, "desc") == 0 || strcasecmp(dir, "d") == 0) {
+            desc = true;
+            explicit_dir = true;
+        } else if (strcasecmp(dir, "asc") == 0 || strcasecmp(dir, "a") == 0) {
+            desc = false;
+            explicit_dir = true;
+        } else {
+            return false;
+        }
+    }
+
+    SbSortField f = SB_SORT_NONE;
+    if (strcasecmp(field_s, "none") == 0 || strcasecmp(field_s, "default") == 0 || strcasecmp(field_s, "off") == 0 || strcasecmp(field_s, "reset") == 0) {
+        f = SB_SORT_NONE;
+        desc = false;
+    } else if (strcasecmp(field_s, "path") == 0 || strcasecmp(field_s, "p") == 0) {
+        f = SB_SORT_PATH;
+    } else if (strcasecmp(field_s, "name") == 0 || strcasecmp(field_s, "n") == 0 || strcasecmp(field_s, "file") == 0) {
+        f = SB_SORT_NAME;
+    } else if (strcasecmp(field_s, "size") == 0 || strcasecmp(field_s, "s") == 0 || strcasecmp(field_s, "delta") == 0) {
+        f = SB_SORT_SIZE;
+    } else if (strcasecmp(field_s, "status") == 0 || strcasecmp(field_s, "kind") == 0 || strcasecmp(field_s, "k") == 0 || strcasecmp(field_s, "type") == 0) {
+        f = SB_SORT_STATUS;
+    } else {
+        return false;
+    }
+
+    *out_field = f;
+    *out_desc = desc;
+    if (out_explicit_dir) {
+        *out_explicit_dir = explicit_dir;
+    }
+    return true;
+}
+
+static bool parse_status_mask(const char *spec, int *out_mask) {
+    if (!spec || !out_mask) {
+        return false;
+    }
+    if (*spec == '\0' || strcasecmp(spec, "all") == 0 || strcmp(spec, "*") == 0) {
+        *out_mask = 0;
+        return true;
+    }
+
+    char copy[128];
+    snprintf(copy, sizeof(copy), "%s", spec);
+    int mask = 0;
+    bool any = false;
+    char *sp = nullptr;
+    char *tok = strtok_r(copy, ",|", &sp);
+    while (tok) {
+        while (*tok == ' ' || *tok == '\t') {
+            ++tok;
+        }
+        size_t len = strlen(tok);
+        while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t')) {
+            tok[--len] = '\0';
+        }
+        if (strcasecmp(tok, "new") == 0 || strcasecmp(tok, "n") == 0) {
+            mask |= (1 << SB_PENDING_NEW);
+            any = true;
+        } else if (strcasecmp(tok, "modify") == 0 || strcasecmp(tok, "mod") == 0 || strcasecmp(tok, "m") == 0) {
+            mask |= (1 << SB_PENDING_MODIFY);
+            any = true;
+        } else if (strcasecmp(tok, "delete") == 0 || strcasecmp(tok, "del") == 0 || strcasecmp(tok, "d") == 0) {
+            mask |= (1 << SB_PENDING_DELETE);
+            any = true;
+        } else if (strcasecmp(tok, "conflict") == 0 || strcasecmp(tok, "c") == 0) {
+            mask |= (1 << SB_PENDING_CONFLICT);
+            any = true;
+        } else if (strcasecmp(tok, "all") == 0 || strcmp(tok, "*") == 0) {
+            *out_mask = 0;
+            return true;
+        } else {
+            return false;
+        }
+        tok = strtok_r(nullptr, ",|", &sp);
+    }
+    if (!any) {
+        return false;
+    }
+    *out_mask = mask;
+    return true;
+}
+
+static bool next_cli_token(const char **cursor, char *out, size_t out_sz) {
+    if (!cursor || !*cursor || !out || out_sz < 2) {
+        return false;
+    }
+    const char *p = *cursor;
+    while (*p && isspace((unsigned char)*p)) {
+        ++p;
+    }
+    if (*p == '\0') {
+        *cursor = p;
+        return false;
+    }
+
+    size_t n = 0;
+    char quote = '\0';
+    while (*p) {
+        if (quote != '\0') {
+            if (*p == quote) {
+                quote = '\0';
+                ++p;
+                continue;
+            }
+            if (quote == '"' && *p == '\\' && p[1] != '\0') {
+                ++p;
+            }
+            if (n + 1 < out_sz) {
+                out[n++] = *p;
+            }
+            ++p;
+        } else {
+            if (isspace((unsigned char)*p)) {
+                break;
+            }
+            if (*p == '\'' || *p == '"') {
+                quote = *p;
+                ++p;
+                continue;
+            }
+            if (*p == '\\' && p[1] != '\0') {
+                ++p;
+            }
+            if (n + 1 < out_sz) {
+                out[n++] = *p;
+            }
+            ++p;
+        }
+    }
+    out[n] = '\0';
+    *cursor = p;
+    return true;
+}
+
+/**
+ * @brief Parse filter/sort flags from command arguments, leaving non-matching tokens in remainder_out.
+ * Supported flags:
+ *   --path/-p <expr>, --name/-n <expr>, --status <new|modify|delete|conflict>,
+ *   --sort/-o <path|name|size|status>[:asc|desc], --desc (and -r if !is_commit_cmd), --asc
+ */
+static bool parse_pending_cli_opts(const char *arg, PendingViewState *vs,
+                                   char *remainder_out, size_t rem_sz,
+                                   bool is_commit_cmd) {
+    memset(vs, 0, sizeof(*vs));
+    if (remainder_out && rem_sz > 0) {
+        remainder_out[0] = '\0';
+    }
+    if (!arg || *arg == '\0') {
+        return true;
+    }
+
+    bool desc_flag = false;
+    bool asc_flag = false;
+    size_t rem_used = 0;
+    const char *cur = arg;
+    char tok[512];
+
+    while (next_cli_token(&cur, tok, sizeof(tok))) {
+        if (strcmp(tok, "--path") == 0 || strcmp(tok, "-p") == 0) {
+            char val[256];
+            if (!next_cli_token(&cur, val, sizeof(val))) {
+                fprintf(stderr, "error: %s requires a path pattern\n", tok);
+                return false;
+            }
+            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
+        } else if (strncmp(tok, "--path=", 7) == 0) {
+            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", tok + 7);
+        } else if (strcmp(tok, "--name") == 0 || strcmp(tok, "-n") == 0) {
+            char val[256];
+            if (!next_cli_token(&cur, val, sizeof(val))) {
+                fprintf(stderr, "error: %s requires a filename pattern\n", tok);
+                return false;
+            }
+            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
+        } else if (strncmp(tok, "--name=", 7) == 0) {
+            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", tok + 7);
+        } else if (strcmp(tok, "--status") == 0) {
+            char val[128];
+            if (!next_cli_token(&cur, val, sizeof(val))) {
+                fprintf(stderr, "error: --status requires new|modify|delete|conflict\n");
+                return false;
+            }
+            if (!parse_status_mask(val, &vs->status_mask)) {
+                fprintf(stderr, "error: invalid --status '%s' (use new, modify, delete, conflict)\n", val);
+                return false;
+            }
+        } else if (strncmp(tok, "--status=", 9) == 0) {
+            if (!parse_status_mask(tok + 9, &vs->status_mask)) {
+                fprintf(stderr, "error: invalid --status '%s' (use new, modify, delete, conflict)\n", tok + 9);
+                return false;
+            }
+        } else if (strcmp(tok, "--sort") == 0 || strcmp(tok, "-o") == 0) {
+            char val[128];
+            if (!next_cli_token(&cur, val, sizeof(val))) {
+                fprintf(stderr, "error: %s requires path|name|size|status\n", tok);
+                return false;
+            }
+            if (!parse_sort_spec(val, &vs->sort_by, &vs->sort_desc, nullptr)) {
+                fprintf(stderr, "error: invalid sort key '%s' (use path, name, size, status, or none)\n", val);
+                return false;
+            }
+        } else if (strncmp(tok, "--sort=", 7) == 0) {
+            if (!parse_sort_spec(tok + 7, &vs->sort_by, &vs->sort_desc, nullptr)) {
+                fprintf(stderr, "error: invalid sort key '%s' (use path, name, size, status, or none)\n", tok + 7);
+                return false;
+            }
+        } else if (strcmp(tok, "--desc") == 0 || (!is_commit_cmd && strcmp(tok, "-r") == 0)) {
+            desc_flag = true;
+            asc_flag = false;
+        } else if (strcmp(tok, "--asc") == 0) {
+            asc_flag = true;
+            desc_flag = false;
+        } else if (remainder_out && rem_sz > 0) {
+            int n = snprintf(remainder_out + rem_used, rem_sz - rem_used, "%s%s", rem_used > 0 ? " " : "", tok);
+            if (n > 0) {
+                size_t add = (size_t)n;
+                if (rem_used + add < rem_sz) {
+                    rem_used += add;
+                } else {
+                    rem_used = rem_sz - 1;
+                }
+            }
+        }
+    }
+
+    if (desc_flag) {
+        vs->sort_desc = true;
+        if (vs->sort_by == SB_SORT_NONE) {
+            vs->sort_by = SB_SORT_PATH;
+        }
+    } else if (asc_flag) {
+        vs->sort_desc = false;
+        if (vs->sort_by == SB_SORT_NONE) {
+            vs->sort_by = SB_SORT_PATH;
+        }
+    }
+    return true;
+}
+
+static void format_status_mask(int mask, char *buf, size_t sz) {
+    if (mask == 0) {
+        snprintf(buf, sz, "all");
+        return;
+    }
+    buf[0] = '\0';
+    const struct {
+        int bit;
+        const char *label;
+    } kinds[] = {
+        {1 << SB_PENDING_NEW, "new"},
+        {1 << SB_PENDING_MODIFY, "modify"},
+        {1 << SB_PENDING_DELETE, "delete"},
+        {1 << SB_PENDING_CONFLICT, "conflict"},
+    };
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        if ((mask & kinds[i].bit) != 0) {
+            int n = snprintf(buf + used, sz - used, "%s%s", used > 0 ? "," : "", kinds[i].label);
+            if (n > 0 && used + (size_t)n < sz) {
+                used += (size_t)n;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Handle interactive filter/sort commands inside status/commit/rollback prompts.
+ * @return 1 if view changed (caller should rebuild & reprint), -1 on error, 0 if not a filter/sort command.
+ */
+static int handle_interactive_filter_sort_cmd(const char *p, PendingViewState *vs) {
+    if (!p || !vs) {
+        return 0;
+    }
+
+    // Clear all filters
+    if (strcmp(p, "fc") == 0 || strcmp(p, "f clear") == 0 || strcmp(p, "filter clear") == 0 || strcmp(p, "f reset") == 0) {
+        vs->path_filter[0] = '\0';
+        vs->name_filter[0] = '\0';
+        vs->status_mask = 0;
+        return 1;
+    }
+
+    // Filter by path: "fp <expr>", "f path <expr>", "filter path <expr>"
+    const char *val = nullptr;
+    if (strcmp(p, "fp") == 0 || strncmp(p, "fp ", 3) == 0) {
+        val = (p[2] == ' ') ? p + 3 : "";
+    } else if (strcmp(p, "f path") == 0 || strncmp(p, "f path ", 7) == 0) {
+        val = (p[6] == ' ') ? p + 7 : "";
+    } else if (strcmp(p, "filter path") == 0 || strncmp(p, "filter path ", 12) == 0) {
+        val = (p[11] == ' ') ? p + 12 : "";
+    }
+    if (val != nullptr) {
+        while (*val == ' ' || *val == '\t') {
+            ++val;
+        }
+        snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
+        return 1;
+    }
+
+    // Filter by filename: "fn <expr>", "f name <expr>", "filter name <expr>"
+    if (strcmp(p, "fn") == 0 || strncmp(p, "fn ", 3) == 0) {
+        val = (p[2] == ' ') ? p + 3 : "";
+    } else if (strcmp(p, "f name") == 0 || strncmp(p, "f name ", 7) == 0) {
+        val = (p[6] == ' ') ? p + 7 : "";
+    } else if (strcmp(p, "filter name") == 0 || strncmp(p, "filter name ", 12) == 0) {
+        val = (p[11] == ' ') ? p + 12 : "";
+    }
+    if (val != nullptr) {
+        while (*val == ' ' || *val == '\t') {
+            ++val;
+        }
+        snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
+        return 1;
+    }
+
+    // Filter by status: "fs <status>", "f status <status>", "filter status <status>"
+    if (strcmp(p, "fs") == 0 || strncmp(p, "fs ", 3) == 0) {
+        val = (p[2] == ' ') ? p + 3 : "";
+    } else if (strcmp(p, "f status") == 0 || strncmp(p, "f status ", 9) == 0) {
+        val = (p[8] == ' ') ? p + 9 : "";
+    } else if (strcmp(p, "filter status") == 0 || strncmp(p, "filter status ", 14) == 0) {
+        val = (p[13] == ' ') ? p + 14 : "";
+    }
+    if (val != nullptr) {
+        while (*val == ' ' || *val == '\t') {
+            ++val;
+        }
+        if (!parse_status_mask(val, &vs->status_mask)) {
+            printf("  ! Invalid status '%s' (use new, modify, delete, conflict, or all)\n", val);
+            return -1;
+        }
+        return 1;
+    }
+
+    // Smart filter shortcut: "f <expr>" or "filter <expr>"
+    if (strncmp(p, "f ", 2) == 0 || strncmp(p, "filter ", 7) == 0) {
+        val = (p[1] == ' ') ? p + 2 : p + 7;
+        while (*val == ' ' || *val == '\t') {
+            ++val;
+        }
+        if (*val == '\0' || strcmp(val, "clear") == 0) {
+            vs->path_filter[0] = '\0';
+            vs->name_filter[0] = '\0';
+            vs->status_mask = 0;
+        } else if (strchr(val, '/') != nullptr) {
+            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
+        } else {
+            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
+        }
+        return 1;
+    }
+
+    // Sort: "s <field> [asc|desc]" or "sort <field> [asc|desc]"
+    if (strncmp(p, "s ", 2) == 0 || strncmp(p, "sort ", 5) == 0) {
+        const char *arg = (p[1] == ' ') ? p + 2 : p + 5;
+        char tok1[64] = {0};
+        char tok2[32] = {0};
+        const char *cur = arg;
+        if (!next_cli_token(&cur, tok1, sizeof(tok1))) {
+            printf("  ! Usage: s <path|name|size|status|none> [asc|desc]\n");
+            return -1;
+        }
+        SbSortField field = SB_SORT_NONE;
+        bool desc = false;
+        bool explicit_dir = false;
+        if (!parse_sort_spec(tok1, &field, &desc, &explicit_dir)) {
+            printf("  ! Invalid sort key '%s' (use path, name, size, status, or none)\n", tok1);
+            return -1;
+        }
+        if (next_cli_token(&cur, tok2, sizeof(tok2))) {
+            if (strcasecmp(tok2, "desc") == 0 || strcasecmp(tok2, "d") == 0) {
+                desc = true;
+                explicit_dir = true;
+            } else if (strcasecmp(tok2, "asc") == 0 || strcasecmp(tok2, "a") == 0) {
+                desc = false;
+                explicit_dir = true;
+            } else {
+                printf("  ! Invalid sort direction '%s' (use asc or desc)\n", tok2);
+                return -1;
+            }
+        }
+        if (field != SB_SORT_NONE && field == vs->sort_by && !explicit_dir) {
+            vs->sort_desc = !vs->sort_desc;
+        } else {
+            vs->sort_by = field;
+            vs->sort_desc = desc;
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
+static void print_pending_table_view(PendingList *pl, const int *view_idx, int view_n,
+                                     const int *sel, const PendingViewState *vs) {
+    int total = PendingList_count(pl);
+    int nsel = 0;
+    int64_t added = 0;
+    int64_t removed = 0;
+    int64_t net = 0;
+
+    if (view_state_is_active(vs)) {
+        printf("\n  \033[36mView:\033[0m");
+        if (vs->path_filter[0] != '\0') {
+            printf(" path=\"%s\"", vs->path_filter);
+        }
+        if (vs->name_filter[0] != '\0') {
+            printf(" name=\"%s\"", vs->name_filter);
+        }
+        if (vs->status_mask != 0) {
+            char sm[64];
+            format_status_mask(vs->status_mask, sm, sizeof(sm));
+            printf(" status=%s", sm);
+        }
+        if (vs->sort_by != SB_SORT_NONE) {
+            printf(" sort=%s(%s)", sort_field_name(vs->sort_by), vs->sort_desc ? "desc" : "asc");
+        }
+        printf("  [%d/%d shown]", view_n, total);
+    }
+
     printf("\n  %-4s  %-8s  %-12s  %s\n", "#", "Status", "Size (+/-)", "File");
     printf("  %-4s  %-8s  %-12s  %s\n", "----", "--------", "------------", "------------------------------------------------------------");
-    for (int i = 0; i < n; ++i) {
-        const PendingEntry *e = PendingList_get(pl, i);
+
+    if (view_n == 0) {
+        printf("  \033[2m(no files match current filter — use 'fc' to clear filters)\033[0m\n");
+    }
+
+    for (int k = 0; k < view_n; ++k) {
+        int idx = view_idx ? view_idx[k] : k;
+        const PendingEntry *e = PendingList_get(pl, idx);
+        if (!e) {
+            continue;
+        }
         const char *kind =
             e->kind == SB_PENDING_NEW      ? "\033[32mNEW     \033[0m"
             : e->kind == SB_PENDING_MODIFY ? "\033[33mMODIFY  \033[0m"
             : e->kind == SB_PENDING_DELETE ? "\033[31mDELETE  \033[0m"
                                            : "\033[35mCONFLICT\033[0m";
-        const char *chk = sel[i] ? "\033[32m✓\033[0m" : " ";
+        bool selected = !sel || sel[idx] != 0;
+        const char *chk = selected ? "\033[32m✓\033[0m" : " ";
+
+        if (!sel) {
+            ++nsel;
+            net += e->size_delta;
+            if (e->size_delta > 0) {
+                added += e->size_delta;
+            } else if (e->size_delta < 0) {
+                removed += -e->size_delta;
+            }
+        }
 
         char sz_raw[24], sz_col[48];
         format_size_bytes(e->size_delta, sz_raw, sizeof(sz_raw));
@@ -2106,36 +2658,51 @@ static void print_pending_table(PendingList *pl, const int *sel) {
             snprintf(sz_col, sizeof(sz_col), "\033[2m%-12s\033[0m", "0 B");
         }
 
-        printf("  [%s] %-2d  %s  %s  %s\n", chk, i + 1, kind, sz_col, e->real_path);
+        printf("  [%s] %-2d  %s  %s  %s\n", chk, k + 1, kind, sz_col, e->real_path);
     }
 
-    int64_t added = 0, removed = 0;
-    int64_t net = PendingList_total_size_delta(pl, &added, &removed);
+    if (sel) {
+        for (int i = 0; i < total; ++i) {
+            if (sel[i]) {
+                const PendingEntry *e = PendingList_get(pl, i);
+                if (!e) {
+                    continue;
+                }
+                ++nsel;
+                net += e->size_delta;
+                if (e->size_delta > 0) {
+                    added += e->size_delta;
+                } else if (e->size_delta < 0) {
+                    removed += -e->size_delta;
+                }
+            }
+        }
+    }
+
     char add_s[24], rem_s[24], net_s[24];
     format_size_bytes(added, add_s, sizeof(add_s));
     format_size_bytes(removed, rem_s, sizeof(rem_s));
     format_size_bytes(net, net_s, sizeof(net_s));
 
+    const char *label = sel ? "selected" : "shown";
     printf("  ----  --------  ------------  ------------------------------------------------------------\n");
     if (net > 0) {
-        printf("  Disk size change: \033[32m+%s\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
-               net_s, add_s, rem_s);
+        printf("  Disk size change (%d/%d %s): \033[32m+%s\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
+               nsel, total, label, net_s, add_s, rem_s);
     } else if (net < 0) {
-        printf("  Disk size change: \033[31m-%s\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
-               net_s, add_s, rem_s);
+        printf("  Disk size change (%d/%d %s): \033[31m-%s\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
+               nsel, total, label, net_s, add_s, rem_s);
     } else {
-        printf("  Disk size change: \033[2m0 B\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
-               add_s, rem_s);
+        printf("  Disk size change (%d/%d %s): \033[2m0 B\033[0m  (\033[32m+%s\033[0m increased, \033[31m-%s\033[0m decreased)\n\n",
+               nsel, total, label, add_s, rem_s);
     }
 }
 
-/* Match and display content diff for one or more entries in PendingList by index, range, or path */
-static bool find_and_print_pending_diff(PendingList *pl, const char *query) {
-    if (!pl || !query) {
-        return false;
-    }
-    int n = PendingList_count(pl);
-    if (n == 0) {
+/**
+ * @brief Match and display content diff for one or more entries in a PendingList view by index, range, or path.
+ */
+static bool find_and_print_pending_diff_view(PendingList *pl, const int *view_idx, int view_n, const char *query) {
+    if (!pl || !query || view_n <= 0) {
         return false;
     }
 
@@ -2147,33 +2714,36 @@ static bool find_and_print_pending_diff(PendingList *pl, const char *query) {
     }
 
     if (strcmp(query, "*") == 0 || strcmp(query, "a") == 0 || strcmp(query, "all") == 0) {
-        for (int i = 0; i < n; ++i) {
-            Sandbox_print_entry_diff(PendingList_get(pl, i));
+        for (int k = 0; k < view_n; ++k) {
+            int idx = view_idx ? view_idx[k] : k;
+            Sandbox_print_entry_diff(PendingList_get(pl, idx));
         }
         return true;
     }
 
-    // Check if query is a single number or range (e.g. "2" or "1-3")
+    // Check if query is a single number or range (e.g. "2" or "1-3") in current view
     int a = 0, b = 0;
     char tail = '\0';
     if (sscanf(query, "%d-%d %c", &a, &b, &tail) == 2) {
-        if (a >= 1 && b <= n && a <= b) {
-            for (int i = a - 1; i < b; ++i) {
-                Sandbox_print_entry_diff(PendingList_get(pl, i));
+        if (a >= 1 && b <= view_n && a <= b) {
+            for (int k = a - 1; k < b; ++k) {
+                int idx = view_idx ? view_idx[k] : k;
+                Sandbox_print_entry_diff(PendingList_get(pl, idx));
             }
             return true;
         }
         return false;
     }
     if (sscanf(query, "%d %c", &a, &tail) == 1) {
-        if (a >= 1 && a <= n) {
-            Sandbox_print_entry_diff(PendingList_get(pl, a - 1));
+        if (a >= 1 && a <= view_n) {
+            int idx = view_idx ? view_idx[a - 1] : (a - 1);
+            Sandbox_print_entry_diff(PendingList_get(pl, idx));
             return true;
         }
         return false;
     }
 
-    /* Match by exact path, relative path from CWD, basename, or substring */
+    // Match by exact path, relative path from CWD, basename, or substring within current view
     char cwd[4096] = {0};
     const char *virt_cwd = nullptr;
     if (getcwd(cwd, sizeof(cwd)) != nullptr) {
@@ -2185,8 +2755,9 @@ static bool find_and_print_pending_diff(PendingList *pl, const char *query) {
     }
 
     bool matched = false;
-    for (int i = 0; i < n; ++i) {
-        const PendingEntry *e = PendingList_get(pl, i);
+    for (int k = 0; k < view_n; ++k) {
+        int idx = view_idx ? view_idx[k] : k;
+        const PendingEntry *e = PendingList_get(pl, idx);
         if (!e) {
             continue;
         }
@@ -2203,10 +2774,11 @@ static bool find_and_print_pending_diff(PendingList *pl, const char *query) {
     return matched;
 }
 
-/* Raw-mode interactive line reader for sub-prompts (status/inspect, commit).
+/**
+ * @brief Raw-mode interactive line reader for sub-prompts (status/inspect, commit).
  * Properly handles arrow keys, Home/End, Delete/Backspace, UTF-8, Ctrl+U/K/W,
  * and local Up/Down history without leaking raw escape codes like ^[[A^[[D.
- * Returns true if a line was read into `out`, false on EOF/Ctrl+C. */
+ * @return true if a line was read into `out`, false on EOF/Ctrl+C. */
 static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
                                   char (*hist)[256], int hist_count) {
     if (!out || out_sz < 2) {
@@ -2473,7 +3045,9 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
     }
 }
 
-/* Measure visible column width of a line containing ANSI CSI escape sequences. */
+/**
+ * @brief Measure visible column width of a line containing ANSI CSI escape sequences.
+ */
 static int ansi_line_visible_width(const char *s, size_t len) {
     int col = 0;
     size_t i = 0;
@@ -2504,7 +3078,9 @@ static int ansi_line_visible_width(const char *s, size_t len) {
     return col;
 }
 
-/* Render horizontal slice [hscroll, hscroll + max_cols) of an ANSI-colored line. */
+/**
+ * @brief Render horizontal slice [hscroll, hscroll + max_cols) of an ANSI-colored line.
+ */
 static void render_ansi_slice(const char *s, size_t len, int hscroll, int max_cols) {
     int col = 0;
     int end_col = hscroll + max_cols;
@@ -2563,9 +3139,11 @@ typedef struct {
     size_t len;
 } PagerLine;
 
-/* Display diff text in a built-in interactive scrollable pager when output
+/**
+ *  @brief Display diff text in a built-in interactive scrollable pager when output
  * exceeds the terminal viewport. Supports Up/Down/Left/Right, PgUp/PgDn,
- * Home/End, j/k/h/l/g/G, and q/Esc to return. */
+ * Home/End, j/k/h/l/g/G, and q/Esc to return.
+ */
 static void display_text_with_pager(const char *buf, size_t len) {
     if (!buf || len == 0) {
         return;
@@ -2805,22 +3383,22 @@ pager_done:
 /**
  * @brief Capture diff output into memory and display with scrollable pager on TTY.
  */
-static bool show_pending_diff_paged(PendingList *pl, const char *query) {
+static bool show_pending_diff_paged_view(PendingList *pl, const int *view_idx, int view_n, const char *query) {
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
-        return find_and_print_pending_diff(pl, query);
+        return find_and_print_pending_diff_view(pl, view_idx, view_n, query);
     }
 
     fflush(stdout);
     int pfd[2];
     if (pipe(pfd) != 0) {
-        return find_and_print_pending_diff(pl, query);
+        return find_and_print_pending_diff_view(pl, view_idx, view_n, query);
     }
 
     pid_t pid = fork();
     if (pid < 0) {
         close(pfd[0]);
         close(pfd[1]);
-        return find_and_print_pending_diff(pl, query);
+        return find_and_print_pending_diff_view(pl, view_idx, view_n, query);
     }
     if (pid == 0) {
         close(pfd[0]);
@@ -2828,7 +3406,7 @@ static bool show_pending_diff_paged(PendingList *pl, const char *query) {
             _exit(2);
         }
         close(pfd[1]);
-        bool ok = find_and_print_pending_diff(pl, query);
+        bool ok = find_and_print_pending_diff_view(pl, view_idx, view_n, query);
         fflush(stdout);
         _exit(ok ? 0 : 1);
     }
@@ -2878,9 +3456,9 @@ static bool show_pending_diff_paged(PendingList *pl, const char *query) {
 
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-        /* retry */
+        // retry
     }
-    bool matched = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    bool matched = WIFEXITED(st) && WEXITSTATUS(st) == 0;
     if (matched && buf && used > 0) {
         buf[used] = '\0';
         display_text_with_pager(buf, used);
@@ -2889,17 +3467,10 @@ static bool show_pending_diff_paged(PendingList *pl, const char *query) {
     return matched;
 }
 
-static void print_all_pending_changes(PendingList *pl) {
+static void print_pending_changes_view(PendingList *pl, const int *view_idx, int view_n, const PendingViewState *vs) {
     int n = PendingList_count(pl);
     printf("Pending sandbox changes (%d file%s):\n", n, n == 1 ? "" : "s");
-    int *all = malloc((size_t)n * sizeof(int));
-    if (all) {
-        for (int i = 0; i < n; ++i) {
-            all[i] = 1;
-        }
-        print_pending_table(pl, all);
-        free(all);
-    }
+    print_pending_table_view(pl, view_idx, view_n, nullptr, vs);
 }
 
 static void builtin_list_changes(const char *arg, int allow_interactive) {
@@ -2907,6 +3478,13 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
         fprintf(stderr, "status: sandbox not active\n");
         return;
     }
+
+    PendingViewState vs;
+    char remainder[512] = {0};
+    if (!parse_pending_cli_opts(arg, &vs, remainder, sizeof(remainder), false)) {
+        return;
+    }
+
     populate_sandbox_mirror();
     PendingList *pl = Sandbox_collect_pending(g_sandbox);
     int n = PendingList_count(pl);
@@ -2916,28 +3494,42 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
         return;
     }
 
-    while (arg && isspace((unsigned char)*arg)) {
-        ++arg;
+    int *view_idx = malloc((size_t)n * sizeof(int));
+    if (!view_idx) {
+        PendingList_destroy(pl);
+        return;
     }
-    if (arg && *arg != '\0') {
-        if (!show_pending_diff_paged(pl, arg)) {
-            printf("  ! No pending file matching '%s' (use 1-%d or file path)\n", arg, n);
+    PendingFilterSort opts;
+    view_state_to_opts(&vs, &opts);
+    int view_n = PendingList_build_view(pl, &opts, view_idx);
+
+    if (remainder[0] != '\0') {
+        if (!show_pending_diff_paged_view(pl, view_idx, view_n, remainder)) {
+            printf("  ! No pending file matching '%s' (use 1-%d or file path)\n", remainder, view_n);
         }
+        free(view_idx);
         PendingList_destroy(pl);
         return;
     }
 
-    print_all_pending_changes(pl);
+    print_pending_changes_view(pl, view_idx, view_n, &vs);
 
     if (allow_interactive && isatty(STDIN_FILENO)) {
-        char prompt_buf[128];
-        snprintf(prompt_buf, sizeof(prompt_buf),
-                 "  Inspect file changes [1-%d or path, 0 = list, * = all, <Enter>/q = return]: ", n);
-
         char inspect_hist[32][256];
         int inspect_hist_cnt = 0;
         char line[512];
-        while (read_interactive_line(prompt_buf, line, sizeof(line), inspect_hist, inspect_hist_cnt)) {
+        for (;;) {
+            char prompt_buf[192];
+            if (view_n > 0) {
+                snprintf(prompt_buf, sizeof(prompt_buf),
+                         "  Inspect [1-%d|path, 0=list, fp/fn/fs/fc=filter, s <key>=sort, *=all, q=quit]: ", view_n);
+            } else {
+                snprintf(prompt_buf, sizeof(prompt_buf),
+                         "  Inspect [0 shown — fp/fn/fs/fc=filter, s <key>=sort, 0=list, q=quit]: ");
+            }
+            if (!read_interactive_line(prompt_buf, line, sizeof(line), inspect_hist, inspect_hist_cnt)) {
+                break;
+            }
             char *p = line;
             while (*p == ' ' || *p == '\t') {
                 ++p;
@@ -2960,18 +3552,29 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
                 ++inspect_hist_cnt;
             }
 
-            if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
-                print_all_pending_changes(pl);
+            int fs_rc = handle_interactive_filter_sort_cmd(p, &vs);
+            if (fs_rc != 0) {
+                if (fs_rc > 0) {
+                    view_state_to_opts(&vs, &opts);
+                    view_n = PendingList_build_view(pl, &opts, view_idx);
+                    print_pending_changes_view(pl, view_idx, view_n, &vs);
+                }
                 continue;
             }
-            if (!show_pending_diff_paged(pl, p)) {
-                printf("  ! Invalid selection '%s' (enter 1-%d, file name, 0 = list, '*' = all, or <Enter>/q to return)\n", p, n);
+
+            if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
+                print_pending_changes_view(pl, view_idx, view_n, &vs);
+                continue;
+            }
+            if (!show_pending_diff_paged_view(pl, view_idx, view_n, p)) {
+                printf("  ! Invalid selection '%s' (enter 1-%d, file name, fp/fn/fc, s path|name|size|status, 0 = list, or q)\n", p, view_n);
             }
         }
     } else {
-        printf("Tip: run 'list changes <1-%d|file>' or 'show <1-%d|file>' to inspect changed file content.\n\n", n, n);
+        printf("Tip: run 'status --path <expr> --name <expr> --sort <path|name|size|status>' or 'show <1-%d|file>'.\n\n", view_n);
     }
 
+    free(view_idx);
     PendingList_destroy(pl);
 }
 
@@ -3009,9 +3612,219 @@ static char *read_preview(const char *path, size_t max_len) {
     return buf;
 }
 
+/**
+ * @brief Shared interactive file selector for `commit` and `rollback -i/--select`.
+ * Supports live path/name/status filtering and sorting while preserving selections across views.
+ */
+static bool interactive_select_pending(PendingList *pl, int *sel,
+                                       const char *action_verb,
+                                       bool select_all_empty_enter,
+                                       PendingViewState *vs) {
+    int n = PendingList_count(pl);
+    int *view_idx = malloc((size_t)n * sizeof(int));
+    if (!view_idx) {
+        return false;
+    }
+
+    PendingFilterSort opts;
+    view_state_to_opts(vs, &opts);
+    int view_n = PendingList_build_view(pl, &opts, view_idx);
+
+    printf("Select files to %s.\n", action_verb);
+    printf("  1 3 / 2-4 = select   +N/-N = add/remove   * = select shown   n = clear shown   n! = clear all   v <#> = diff\n");
+    printf("  fp <path> = filter path   fn <name> = filter name   fs <status> = filter status   fc = clear filter\n");
+    printf("  s <path|name|size|status|none> [asc|desc] = sort   0 = list   d/done/<enter> = proceed   q = cancel\n\n");
+
+    char hist[32][256];
+    int hist_cnt = 0;
+    char line[256];
+    char prompt_buf[96];
+    int done = 0;
+    while (!done) {
+        int nsel = 0;
+        for (int i = 0; i < n; ++i) {
+            nsel += sel[i];
+        }
+        if (view_n < n) {
+            snprintf(prompt_buf, sizeof(prompt_buf), "  [%d/%d selected | %d shown] > ", nsel, n, view_n);
+        } else {
+            snprintf(prompt_buf, sizeof(prompt_buf), "  [%d/%d selected] > ", nsel, n);
+        }
+
+        if (!read_interactive_line(prompt_buf, line, sizeof(line), hist, hist_cnt)) {
+            free(view_idx);
+            return false;
+        }
+        char *p = line;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        size_t plen = strlen(p);
+        while (plen > 0 && (p[plen - 1] == ' ' || p[plen - 1] == '\t')) {
+            p[--plen] = '\0';
+        }
+
+        if (*p == '\0') {
+            if (nsel > 0) {
+                done = 1;
+                break;
+            }
+            if (select_all_empty_enter && view_n > 0) {
+                for (int k = 0; k < view_n; ++k) {
+                    sel[view_idx[k]] = 1;
+                }
+                print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            } else {
+                printf("  ! No files selected (enter 1-%d, a-b, '*' for shown, or 'q' to cancel)\n", view_n);
+            }
+            continue;
+        }
+        if (hist_cnt == 0 || strcmp(hist[hist_cnt - 1], p) != 0) {
+            if (hist_cnt >= 32) {
+                memmove(hist, hist + 1, 31 * sizeof(hist[0]));
+                hist_cnt = 31;
+            }
+            strncpy(hist[hist_cnt], p, sizeof(hist[0]) - 1);
+            hist[hist_cnt][sizeof(hist[0]) - 1] = '\0';
+            ++hist_cnt;
+        }
+        if (strcmp(p, "q") == 0 || strcmp(p, "quit") == 0) {
+            free(view_idx);
+            return false;
+        }
+        if (strcmp(p, "d") == 0 || strcmp(p, "done") == 0) {
+            done = 1;
+            break;
+        }
+
+        int fs_rc = handle_interactive_filter_sort_cmd(p, vs);
+        if (fs_rc != 0) {
+            if (fs_rc > 0) {
+                view_state_to_opts(vs, &opts);
+                view_n = PendingList_build_view(pl, &opts, view_idx);
+                print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            }
+            continue;
+        }
+
+        if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
+            print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            continue;
+        }
+        if ((strncmp(p, "v ", 2) == 0) || (strncmp(p, "view ", 5) == 0) ||
+            (strncmp(p, "show ", 5) == 0) || (strncmp(p, "diff ", 5) == 0)) {
+            const char *q = strchr(p, ' ') + 1;
+            if (!show_pending_diff_paged_view(pl, view_idx, view_n, q)) {
+                printf("  ! invalid file '%s' (use v 1-%d or file name)\n", q, view_n);
+            }
+            continue;
+        }
+        if (strcmp(p, "*") == 0 || strcmp(p, "a") == 0) {
+            for (int k = 0; k < view_n; ++k) {
+                sel[view_idx[k]] = 1;
+            }
+            print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            continue;
+        }
+        if (strcmp(p, "n!") == 0) {
+            memset(sel, 0, (size_t)n * sizeof(int));
+            print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            continue;
+        }
+        if (strcmp(p, "n") == 0) {
+            for (int k = 0; k < view_n; ++k) {
+                sel[view_idx[k]] = 0;
+            }
+            print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            int hidden_sel = 0;
+            for (int i = 0; i < n; ++i) {
+                hidden_sel += sel[i];
+            }
+            if (hidden_sel > 0) {
+                printf("  Note: %d file(s) remain selected outside current filter (use 'n!' to clear all or 'fc' to show all).\n", hidden_sel);
+            }
+            continue;
+        }
+
+        if (view_n == 0) {
+            printf("  ! No files match current filter (use 'fc' to clear filters)\n");
+            continue;
+        }
+
+        /* Direct selections ("2-4", "1 3") select exactly the specified view entries;
+         * +/- prefixed tokens modify the existing selection incrementally. */
+        char line_copy[256];
+        snprintf(line_copy, sizeof(line_copy), "%s", p);
+        bool has_direct = false;
+        bool has_valid = false;
+        char *sp = nullptr;
+        char *tok = strtok_r(line_copy, " \t,", &sp);
+        while (tok) {
+            int mode = 0;
+            if (parse_selection_token(tok, nullptr, view_n, &mode)) {
+                has_valid = true;
+                if (mode == 0) {
+                    has_direct = true;
+                }
+            }
+            tok = strtok_r(nullptr, " \t,", &sp);
+        }
+
+        int *tmp_view_sel = calloc((size_t)view_n, sizeof(int));
+        int *tmp_sel = malloc((size_t)n * sizeof(int));
+        if (!tmp_view_sel || !tmp_sel) {
+            free(tmp_view_sel);
+            free(tmp_sel);
+            continue;
+        }
+        if (has_direct) {
+            memset(tmp_sel, 0, (size_t)n * sizeof(int));
+        } else {
+            memcpy(tmp_sel, sel, (size_t)n * sizeof(int));
+            for (int k = 0; k < view_n; ++k) {
+                tmp_view_sel[k] = sel[view_idx[k]];
+            }
+        }
+
+        int any = 0;
+        sp = nullptr;
+        tok = strtok_r(p, " \t,", &sp);
+        while (tok) {
+            if (!parse_selection_token(tok, tmp_view_sel, view_n, nullptr)) {
+                printf("  ! invalid: '%s' (use 1-%d, a-b, +a-b, -a-b, fp/fn/fc, or s <key>)\n", tok, view_n);
+            } else {
+                any = 1;
+            }
+            tok = strtok_r(nullptr, " \t,", &sp);
+        }
+        if (any && has_valid) {
+            for (int k = 0; k < view_n; ++k) {
+                tmp_sel[view_idx[k]] = tmp_view_sel[k];
+            }
+            memcpy(sel, tmp_sel, (size_t)n * sizeof(int));
+            print_pending_table_view(pl, view_idx, view_n, sel, vs);
+        }
+        free(tmp_view_sel);
+        free(tmp_sel);
+    }
+
+    free(view_idx);
+    int nsel = 0;
+    for (int i = 0; i < n; ++i) {
+        nsel += sel[i];
+    }
+    return nsel > 0;
+}
+
 static void builtin_commit(const char *arg) {
     if (!g_sandbox) {
         fprintf(stderr, "commit: sandbox not active\n");
+        return;
+    }
+
+    PendingViewState vs;
+    char remainder[512] = {0};
+    if (!parse_pending_cli_opts(arg, &vs, remainder, sizeof(remainder), true)) {
         return;
     }
 
@@ -3033,14 +3846,35 @@ static void builtin_commit(const char *arg) {
         return;
     }
 
-    // Selection state (default: all selected)
+    int *view_idx = malloc((size_t)n * sizeof(int));
     int *sel = calloc((size_t)n, sizeof(int));
-    if (!sel) {
+    if (!view_idx || !sel) {
+        free(view_idx);
+        free(sel);
         PendingList_destroy(pl);
         return;
     }
-    for (int i = 0; i < n; ++i) {
-        sel[i] = 1;
+
+    PendingFilterSort opts;
+    view_state_to_opts(&vs, &opts);
+    int view_n = PendingList_build_view(pl, &opts, view_idx);
+
+    if (view_state_is_filtered(&vs)) {
+        for (int k = 0; k < view_n; ++k) {
+            sel[view_idx[k]] = 1;
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            sel[i] = 1;
+        }
+    }
+
+    if (view_n == 0 && view_state_is_filtered(&vs) && (n == 1 || !isatty(STDIN_FILENO))) {
+        printf("No pending changes match the filter.\n");
+        free(view_idx);
+        free(sel);
+        PendingList_destroy(pl);
+        return;
     }
 
     int num_conflicts = 0;
@@ -3052,7 +3886,9 @@ static void builtin_commit(const char *arg) {
     }
 
     printf("Changes staged in sandbox (%d file%s):\n", n, n == 1 ? "" : "s");
-    print_pending_table(pl, sel);
+    print_pending_table_view(pl, view_idx, view_n, sel, &vs);
+    free(view_idx);
+
     if (g_strict_mode) {
         printf("  \033[31;1m! WARNING: Strict/untrusted mode is active — review every file carefully before committing to host!\033[0m\n\n");
     }
@@ -3061,137 +3897,35 @@ static void builtin_commit(const char *arg) {
     }
 
     if (n > 1) {
-        // Interactive selection loop
-        printf("Select files to commit.\n");
-        printf("  number(s)/range (e.g. 1 3, 2-4), 0 = list, * = all, n = none, v <#> = view diff\n");
-        printf("  d/done = proceed   q/quit = cancel   <enter> = proceed\n\n");
-
-        char commit_hist[32][256];
-        int commit_hist_cnt = 0;
-        char line[256];
-        char prompt_buf[64];
-        int done = 0;
-        while (!done) {
-            int nsel = 0;
-            for (int i = 0; i < n; ++i) {
-                nsel += sel[i];
-            }
-            snprintf(prompt_buf, sizeof(prompt_buf), "  [%d/%d selected] > ", nsel, n);
-
-            if (!read_interactive_line(prompt_buf, line, sizeof(line), commit_hist, commit_hist_cnt)) {
-                break;
-            }
-            char *p = line;
-            while (*p == ' ' || *p == '\t') {
-                ++p;
-            }
-            size_t plen = strlen(p);
-            while (plen > 0 && (p[plen - 1] == ' ' || p[plen - 1] == '\t')) {
-                p[--plen] = '\0';
-            }
-
-            if (*p == '\0') {
-                if (nsel > 0) {
-                    done = 1;
-                    break;
-                }
-                // Nothing selected → select all
-                for (int i = 0; i < n; ++i) {
-                    sel[i] = 1;
-                }
-                print_pending_table(pl, sel);
-                continue;
-            }
-            if (commit_hist_cnt == 0 || strcmp(commit_hist[commit_hist_cnt - 1], p) != 0) {
-                if (commit_hist_cnt >= 32) {
-                    memmove(commit_hist, commit_hist + 1, 31 * sizeof(commit_hist[0]));
-                    commit_hist_cnt = 31;
-                }
-                strncpy(commit_hist[commit_hist_cnt], p, sizeof(commit_hist[0]) - 1);
-                commit_hist[commit_hist_cnt][sizeof(commit_hist[0]) - 1] = '\0';
-                ++commit_hist_cnt;
-            }
-            if (strcmp(p, "q") == 0 || strcmp(p, "quit") == 0) {
-                printf("Commit cancelled.\n");
-                free(sel);
-                PendingList_destroy(pl);
-                return;
-            }
-            if (strcmp(p, "d") == 0 || strcmp(p, "done") == 0) {
-                done = 1;
-                break;
-            }
-            if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
-                print_pending_table(pl, sel);
-                continue;
-            }
-            if ((strncmp(p, "v ", 2) == 0) || (strncmp(p, "view ", 5) == 0) ||
-                (strncmp(p, "show ", 5) == 0) || (strncmp(p, "diff ", 5) == 0)) {
-                const char *q = strchr(p, ' ') + 1;
-                if (!show_pending_diff_paged(pl, q)) {
-                    printf("  ! invalid file '%s' (use v 1-%d or file name)\n", q, n);
-                }
-                continue;
-            }
-            if (strcmp(p, "*") == 0 || strcmp(p, "a") == 0) {
-                for (int i = 0; i < n; ++i) {
-                    sel[i] = 1;
-                }
-                print_pending_table(pl, sel);
-                continue;
-            }
-            if (strcmp(p, "n") == 0) {
-                for (int i = 0; i < n; ++i) {
-                    sel[i] = 0;
-                }
-                print_pending_table(pl, sel);
-                continue;
-            }
-
-            int any = 0;
-            char *sp = nullptr;
-            char *tok = strtok_r(p, " \t,", &sp);
-            while (tok) {
-                if (!parse_selection_token(tok, sel, n)) {
-                    printf("  ! invalid: '%s' (use 1-%d or ranges)\n", tok, n);
-                } else {
-                    any = 1;
-                }
-                tok = strtok_r(nullptr, " \t,", &sp);
-            }
-            if (any) {
-                print_pending_table(pl, sel);
-            }
-        }
-
-        int nsel = 0;
-        for (int i = 0; i < n; ++i) {
-            nsel += sel[i];
-        }
-        if (nsel == 0) {
-            printf("No files selected. Commit cancelled.\n");
+        if (!interactive_select_pending(pl, sel, "commit", true, &vs)) {
+            printf("Commit cancelled.\n");
             free(sel);
             PendingList_destroy(pl);
             return;
         }
+        int nsel = 0;
+        for (int i = 0; i < n; ++i) {
+            nsel += sel[i];
+        }
         printf("About to commit %d/%d file(s).\n", nsel, n);
     }
 
-    // Conflict resolution handling
+    // Conflict resolution handling (from remaining non-filter/sort CLI args)
     int global_res = -1;
-    if (arg && *arg) {
-        while (isspace((unsigned char)*arg)) {
-            ++arg;
+    if (remainder[0] != '\0') {
+        const char *rem = remainder;
+        while (isspace((unsigned char)*rem)) {
+            ++rem;
         }
-        if (strcmp(arg, "--top") == 0 || strcmp(arg, "-t") == 0 || strcmp(arg, "top") == 0) {
+        if (strcmp(rem, "--top") == 0 || strcmp(rem, "-t") == 0 || strcmp(rem, "top") == 0) {
             global_res = SB_CONFLICT_TOP;
-        } else if (strcmp(arg, "--end") == 0 || strcmp(arg, "-e") == 0 || strcmp(arg, "end") == 0) {
+        } else if (strcmp(rem, "--end") == 0 || strcmp(rem, "-e") == 0 || strcmp(rem, "end") == 0) {
             global_res = SB_CONFLICT_END;
-        } else if (strcmp(arg, "--words") == 0 || strcmp(arg, "-w") == 0 || strcmp(arg, "words") == 0) {
+        } else if (strcmp(rem, "--words") == 0 || strcmp(rem, "-w") == 0 || strcmp(rem, "words") == 0) {
             global_res = SB_CONFLICT_WORDS;
-        } else if (strcmp(arg, "--replace") == 0 || strcmp(arg, "-r") == 0 || strcmp(arg, "replace") == 0) {
+        } else if (strcmp(rem, "--replace") == 0 || strcmp(rem, "-r") == 0 || strcmp(rem, "replace") == 0) {
             global_res = SB_CONFLICT_REPLACE;
-        } else if (strcmp(arg, "--markers") == 0 || strcmp(arg, "-m") == 0 || strcmp(arg, "markers") == 0) {
+        } else if (strcmp(rem, "--markers") == 0 || strcmp(rem, "-m") == 0 || strcmp(rem, "markers") == 0) {
             global_res = SB_CONFLICT_MARKERS;
         }
     }
@@ -3229,12 +3963,12 @@ static void builtin_commit(const char *arg) {
                 printf("    [3] Replace distinguish words (merge differing words)\n");
                 printf("    [4] Replace entire file (overwrite)\n");
                 printf("    [5] Distinguish with conflict markers (<<<<<<< / >>>>>>>)\n");
-                printf("    [s] Skip this file\n");
-                printf("  Selection [1-5/s, add '!' for all remaining] (default: 4): ");
+                printf("    [6] Skip this file\n");
+                printf("  Selection [1-5, add '!' for all remaining] (default: 4): ");
                 fflush(stdout);
 
                 struct termios saved_c;
-                int has_tc_c = (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_c) == 0);
+                int has_tc_c = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_c) == 0;
                 if (has_tc_c) {
                     struct termios cooked_c = saved_c;
                     cooked_c.c_lflag |= ICANON | ECHO;
@@ -3258,7 +3992,7 @@ static void builtin_commit(const char *arg) {
                     ++p;
                 }
 
-                int apply_all = (strchr(p, '!') != nullptr || strstr(p, "all") != nullptr);
+                int apply_all = strchr(p, '!') != nullptr || strstr(p, "all") != nullptr;
                 SbConflictResolution chosen = SB_CONFLICT_REPLACE;
 
                 if (*p == '1' || strncmp(p, "top", 3) == 0 || *p == 't') {
@@ -3271,7 +4005,7 @@ static void builtin_commit(const char *arg) {
                     chosen = SB_CONFLICT_REPLACE;
                 } else if (*p == '5' || strncmp(p, "marker", 6) == 0 || *p == 'm') {
                     chosen = SB_CONFLICT_MARKERS;
-                } else if (*p == 's' || strncmp(p, "skip", 4) == 0) {
+                } else if (*p == '6' || strncmp(p, "skip", 4) == 0) {
                     sel[i] = 0;
                     continue;
                 } else {
@@ -3304,7 +4038,7 @@ static void builtin_commit(const char *arg) {
     int has_tc2 = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved2) == 0;
     if (has_tc2) {
         struct termios cooked2 = saved2;
-        cooked2.c_lflag |= (ICANON | ECHO);
+        cooked2.c_lflag |= ICANON | ECHO;
         tcsetattr(STDIN_FILENO, TCSANOW, &cooked2);
     }
 
@@ -3364,18 +4098,215 @@ static void builtin_commit(const char *arg) {
     free(sel);
     PendingList_destroy(pl);
 
-    if (fs_result < 0) {
+    if (fs_result == SB_COMMIT_ERR_AUTH) {
         fprintf(stderr, "commit: authentication failed\n");
+    } else if (fs_result == SB_COMMIT_ERR_BUSY) {
+        fprintf(stderr, "commit: timed out waiting for another sandbox session to finish committing\n");
+    } else if (fs_result == SB_COMMIT_ERR_CONFLICT) {
+        fprintf(stderr, "commit: aborted due to concurrent host modification (no files were written)\n");
+    } else if (fs_result == SB_COMMIT_ERR_IO) {
+        fprintf(stderr, "commit: failed due to I/O error (all changes were rolled back atomically)\n");
+    } else if (fs_result == SB_COMMIT_ERR_PERM) {
+        fprintf(stderr, "commit: root privileges required for system paths (sudo elevation failed — check sudoers)\n");
+    } else if (fs_result < 0) {
+        fprintf(stderr, "commit: failed (code %d)\n", fs_result);
     } else if (fs_result == 0) {
         printf("Nothing was committed.\n");
     } else {
         printf("Committed %d file(s) to the real filesystem.\n", fs_result);
+        if (g_txlog) {
+            TransactionLog_rollback(g_txlog);
+        }
         populate_sandbox_mirror();
     }
 }
 
+/* Interactive selective rollback of individual pending sandbox changes. */
+static void builtin_rollback_selected(const char *initial_spec, bool file_query_mode) {
+    PendingViewState vs;
+    char remainder[1024] = {0};
+    if (!parse_pending_cli_opts(initial_spec, &vs, remainder, sizeof(remainder), false)) {
+        return;
+    }
+
+    populate_sandbox_mirror();
+
+    PendingList *pl = Sandbox_collect_pending(g_sandbox);
+    int n = PendingList_count(pl);
+    if (n == 0) {
+        PendingList_destroy(pl);
+        printf("Nothing to rollback (sandbox is clean).\n");
+        return;
+    }
+
+    int *view_idx = malloc((size_t)n * sizeof(int));
+    int *sel = calloc((size_t)n, sizeof(int));
+    if (!view_idx || !sel) {
+        free(view_idx);
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    PendingFilterSort opts;
+    view_state_to_opts(&vs, &opts);
+    int view_n = PendingList_build_view(pl, &opts, view_idx);
+
+    if (remainder[0] != '\0') {
+        int *view_sel = calloc((size_t)(view_n > 0 ? view_n : 1), sizeof(int));
+        if (view_sel) {
+            if (file_query_mode) {
+                char cwd[4096] = {0};
+                const char *virt_cwd = nullptr;
+                if (getcwd(cwd, sizeof(cwd)) != nullptr) {
+                    virt_cwd = (g_in_sandbox_dir && g_sandbox) ? sandbox_virtual_path(cwd) : cwd;
+                }
+                char spec_copy[1024];
+                snprintf(spec_copy, sizeof(spec_copy), "%s", remainder);
+                char *sp = nullptr;
+                char *tok = strtok_r(spec_copy, " \t,", &sp);
+                while (tok) {
+                    if (view_n > 0 && parse_selection_token(tok, view_sel, view_n, nullptr)) {
+                        for (int k = 0; k < view_n; ++k) {
+                            if (view_sel[k]) {
+                                sel[view_idx[k]] = 1;
+                            }
+                        }
+                    } else {
+                        char full_q[8192] = {0};
+                        if (tok[0] != '/' && virt_cwd) {
+                            snprintf(full_q, sizeof(full_q), "%s/%s", virt_cwd, tok);
+                        }
+                        for (int k = 0; k < view_n; ++k) {
+                            int idx = view_idx[k];
+                            const PendingEntry *e = PendingList_get(pl, idx);
+                            if (!e) {
+                                continue;
+                            }
+                            const char *base = strrchr(e->real_path, '/');
+                            base = base ? base + 1 : e->real_path;
+                            if (strcmp(e->real_path, tok) == 0 ||
+                                (full_q[0] && strcmp(e->real_path, full_q) == 0) ||
+                                strcmp(base, tok) == 0 ||
+                                strstr(e->real_path, tok) != nullptr) {
+                                sel[idx] = 1;
+                            }
+                        }
+                    }
+                    tok = strtok_r(nullptr, " \t,", &sp);
+                }
+            } else if (view_n > 0) {
+                char spec_copy[256];
+                snprintf(spec_copy, sizeof(spec_copy), "%s", remainder);
+                char *sp = nullptr;
+                char *tok = strtok_r(spec_copy, " \t,", &sp);
+                while (tok) {
+                    parse_selection_token(tok, view_sel, view_n, nullptr);
+                    tok = strtok_r(nullptr, " \t,", &sp);
+                }
+                for (int k = 0; k < view_n; ++k) {
+                    if (view_sel[k]) {
+                        sel[view_idx[k]] = 1;
+                    }
+                }
+            }
+            free(view_sel);
+        }
+    } else if (view_state_is_filtered(&vs)) {
+        for (int k = 0; k < view_n; ++k) {
+            sel[view_idx[k]] = 1;
+        }
+    } else if (n == 1) {
+        sel[0] = 1;
+    }
+
+    if (view_n == 0 && view_state_is_filtered(&vs) && (file_query_mode || n == 1 || !isatty(STDIN_FILENO))) {
+        printf("No pending changes match the filter.\n");
+        free(view_idx);
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    printf("Changes staged in sandbox (%d file%s):\n", n, n == 1 ? "" : "s");
+    print_pending_table_view(pl, view_idx, view_n, sel, &vs);
+    free(view_idx);
+
+    if (!file_query_mode) {
+        if (n > 1) {
+            if (!interactive_select_pending(pl, sel, "rollback", false, &vs)) {
+                printf("Rollback cancelled.\n");
+                free(sel);
+                PendingList_destroy(pl);
+                return;
+            }
+        }
+    }
+
+    int nsel = 0;
+    for (int i = 0; i < n; ++i) {
+        nsel += sel[i];
+    }
+    if (nsel == 0) {
+        printf("No matching files selected. Rollback cancelled.\n");
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    printf("About to discard changes to %d/%d file(s).\n", nsel, n);
+    struct termios saved;
+    int has_tc = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved) == 0;
+    if (has_tc) {
+        struct termios cooked = saved;
+        cooked.c_lflag |= ICANON | ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &cooked);
+    }
+    printf("Proceed with selective rollback? (y/N): ");
+    fflush(stdout);
+    char confirm[16];
+    bool ok = fgets(confirm, sizeof(confirm), stdin) != nullptr;
+    if (has_tc) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    }
+    if (!ok || (confirm[strcspn(confirm, "\r\n")] = '\0',
+                strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
+        printf("Rollback cancelled.\n");
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+
+    int *indices = malloc((size_t)nsel * sizeof(int));
+    if (!indices) {
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    }
+    int nidx = 0;
+    for (int i = 0; i < n; ++i) {
+        if (sel[i]) {
+            indices[nidx++] = i;
+        }
+    }
+
+    int rb = Sandbox_rollback_selected(g_sandbox, pl, indices, nidx);
+    free(indices);
+    free(sel);
+    PendingList_destroy(pl);
+
+    if (rb > 0) {
+        populate_sandbox_mirror();
+        printf("Rolled back %d selected file(s).\n", rb);
+    } else if (rb == 0) {
+        printf("No files were rolled back.\n");
+    } else {
+        fprintf(stderr, "rollback: failed to roll back selected files\n");
+    }
+}
+
 /**
- * @brief Built-in: rollback [savepoint | history~N] — discard sandbox changes
+ * @brief Built-in: rollback [-i|--select | -f <file> | savepoint | history~N] — discard sandbox changes
  */
 static void builtin_rollback(const char *arg) {
     if (!g_sandbox) {
@@ -3405,6 +4336,48 @@ static void builtin_rollback(const char *arg) {
         } else {
             fprintf(stderr, "rollback: failed to rollback sandbox changes\n");
         }
+        return;
+    }
+
+    // Selective interactive rollback: rollback -i | --select | -s | select | files [spec]
+    if ((strncmp(arg, "-i", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        (strncmp(arg, "-s", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        (strncmp(arg, "--select", 8) == 0 && (arg[8] == '\0' || isspace((unsigned char)arg[8]))) ||
+        (strncmp(arg, "select", 6) == 0 && (arg[6] == '\0' || isspace((unsigned char)arg[6]))) ||
+        (strncmp(arg, "files", 5) == 0 && (arg[5] == '\0' || isspace((unsigned char)arg[5])))) {
+        const char *rest = arg;
+        while (*rest && !isspace((unsigned char)*rest)) {
+            ++rest;
+        }
+        while (*rest && isspace((unsigned char)*rest)) {
+            ++rest;
+        }
+        builtin_rollback_selected(rest, false);
+        return;
+    }
+
+    // Filter/sort flags passed directly to rollback imply selective rollback
+    if (strncmp(arg, "--path", 6) == 0 || (strncmp(arg, "-p", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        strncmp(arg, "--name", 6) == 0 || (strncmp(arg, "-n", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        strncmp(arg, "--status", 8) == 0 ||
+        strncmp(arg, "--sort", 6) == 0 || (strncmp(arg, "-o", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        strncmp(arg, "--desc", 6) == 0 || strncmp(arg, "--asc", 5) == 0) {
+        builtin_rollback_selected(arg, false);
+        return;
+    }
+
+    // Direct file-target rollback: rollback -f <file|range> | --file <...> | file <...>
+    if ((strncmp(arg, "-f", 2) == 0 && isspace((unsigned char)arg[2])) ||
+        (strncmp(arg, "--file", 6) == 0 && isspace((unsigned char)arg[6])) ||
+        (strncmp(arg, "file", 4) == 0 && isspace((unsigned char)arg[4]))) {
+        const char *rest = arg;
+        while (*rest && !isspace((unsigned char)*rest)) {
+            ++rest;
+        }
+        while (*rest && isspace((unsigned char)*rest)) {
+            ++rest;
+        }
+        builtin_rollback_selected(rest, true);
         return;
     }
 
@@ -3457,7 +4430,7 @@ static void builtin_rollback(const char *arg) {
         populate_sandbox_mirror();
         printf("Rolled back sandbox changes to savepoint %s.\n", sp_name);
     } else {
-        fprintf(stderr, "rollback: savepoint '%s' not found\n", sp_name);
+        fprintf(stderr, "rollback: savepoint '%s' not found (use 'rollback -i' or 'rollback --select' to pick files)\n", sp_name);
     }
 }
 
@@ -3748,6 +4721,10 @@ static void init_gui_env() {
 int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
 
+    if (argc == 4 && strcmp(argv[1], "--internal-commit-helper") == 0) {
+        return Sandbox_run_commit_helper(argv[2], argv[3]);
+    }
+
     CliArgs args = cli_args_parse(argc, argv);
     if (args.show_help) {
         cli_args_print_usage(argv[0]);
@@ -3873,11 +4850,26 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "commit --words");
         Autocomplete_add(g_autocomplete, "commit --replace");
         Autocomplete_add(g_autocomplete, "commit --markers");
+        Autocomplete_add(g_autocomplete, "commit --path");
+        Autocomplete_add(g_autocomplete, "commit --name");
+        Autocomplete_add(g_autocomplete, "commit --sort");
         Autocomplete_add(g_autocomplete, "rollback");
+        Autocomplete_add(g_autocomplete, "rollback -i");
+        Autocomplete_add(g_autocomplete, "rollback --select");
+        Autocomplete_add(g_autocomplete, "rollback --file");
+        Autocomplete_add(g_autocomplete, "rollback --path");
+        Autocomplete_add(g_autocomplete, "rollback --name");
+        Autocomplete_add(g_autocomplete, "rollback --sort");
         Autocomplete_add(g_autocomplete, "status");
+        Autocomplete_add(g_autocomplete, "status --path");
+        Autocomplete_add(g_autocomplete, "status --name");
+        Autocomplete_add(g_autocomplete, "status --sort");
         Autocomplete_add(g_autocomplete, "show");
         Autocomplete_add(g_autocomplete, "list changes");
         Autocomplete_add(g_autocomplete, "list-changes");
+        Autocomplete_add(g_autocomplete, "list-changes --path");
+        Autocomplete_add(g_autocomplete, "list-changes --name");
+        Autocomplete_add(g_autocomplete, "list-changes --sort");
         Autocomplete_add(g_autocomplete, "savepoint");
         Autocomplete_add(g_autocomplete, "exit");
         // Seed trie from system shell histories (bash/zsh/fish)
@@ -4282,5 +5274,5 @@ int main(int argc, char **argv) {
         Sandbox_destroy(g_sandbox);
     }
 
-    return (g_terminate_sig != 0) ? (128 + (int)g_terminate_sig) : 0;
+    return g_terminate_sig != 0 ? 128 + (int)g_terminate_sig : 0;
 }

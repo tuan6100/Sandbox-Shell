@@ -193,6 +193,49 @@ int Sandbox_apply_conflict_merge(const char *src, const char *dst, SbConflictRes
 void PendingList_destroy(PendingList *pl);
 
 /**
+ * @enum SbSortField
+ * @brief Supported sort keys for pending sandbox change lists.
+ */
+typedef enum {
+    SB_SORT_NONE = 0,
+    SB_SORT_PATH = 1,   // Full real_path lexicographical order
+    SB_SORT_NAME = 2,   // File basename lexicographical order
+    SB_SORT_SIZE = 3,   // Net size_delta order
+    SB_SORT_STATUS = 4, // Status priority (CONFLICT, NEW, MODIFY, DELETE)
+} SbSortField;
+
+/**
+ * @struct PendingFilterSort
+ * @brief Filter and sort criteria applied to a PendingList view.
+ */
+typedef struct {
+    const char *path_filter; // Substring or glob (*, ?) matched against real_path
+    const char *name_filter; // Substring or glob (*, ?) matched against basename
+    int status_mask;         // 0 = all; otherwise bitmask of (1 << SbPendingKind)
+    SbSortField sort_by;     // Sort key (SB_SORT_NONE = keep discovery order)
+    int sort_desc;           // 1 = descending, 0 = ascending
+} PendingFilterSort;
+
+/**
+ * @brief Test whether a single PendingEntry satisfies the given filter options.
+ */
+int PendingList_entry_matches(const PendingEntry *entry, const PendingFilterSort *opts);
+
+/**
+ * @brief Build a filtered & sorted index view into `pl` without mutating `pl`.
+ * @param pl          Source PendingList.
+ * @param opts        Filter and sort options (NULL = all entries in original order).
+ * @param out_indices Caller-allocated array of at least PendingList_count(pl) ints.
+ * @return Number of indices written to out_indices.
+ */
+int PendingList_build_view(const PendingList *pl, const PendingFilterSort *opts, int *out_indices);
+
+/**
+ * @brief Filter and sort a PendingList in-place.
+ */
+void PendingList_filter_and_sort(PendingList *pl, const PendingFilterSort *opts);
+
+/**
  * @brief Compute net, increased, and decreased disk size across all pending entries.
  * @param pl Pointer to PendingList.
  * @param out_added Optional pointer receiving total bytes added (sum of positive deltas).
