@@ -897,11 +897,42 @@ static void install_fake_sudo(const char *sandbox_root) {
     }
 }
 
-/* Locate libsandbox_preload.so next to the running binary, copy it atomically
- * into <sandbox_root>/.sandbox_bin/libsandbox_preload.so, and prepend it to
- * LD_PRELOAD. Used automatically as a distro-agnostic fallback when
- * SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY (e.g. WSL2 / nested containers). */
-static void install_preload_shim(const char *sandbox_root) {
+/* Open libsandbox_preload.so on the host filesystem BEFORE unshare(CLONE_NEWNS)
+ * so mount overlays or CWD bind-mounts can never hide the shared library. */
+static int open_preload_source_fd() {
+    char exe_path[4096];
+    ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (rl > 0 && (size_t)rl < sizeof(exe_path)) {
+        exe_path[rl] = '\0';
+        char *slash = strrchr(exe_path, '/');
+        if (slash) {
+            *slash = '\0';
+            static const char *const rel_candidates[] = {
+                "libsandbox_preload.so",
+                "../libsandbox_preload.so",
+                "../lib/libsandbox_preload.so",
+                "src/sandbox/libsandbox_preload.so",
+                nullptr
+            };
+            for (int i = 0; rel_candidates[i] != nullptr; ++i) {
+                char cand[4608];
+                int cn = snprintf(cand, sizeof(cand), "%s/%s", exe_path, rel_candidates[i]);
+                if (cn > 0 && (size_t)cn < sizeof(cand)) {
+                    int fd = open(cand, O_RDONLY | O_CLOEXEC);
+                    if (fd >= 0) {
+                        return fd;
+                    }
+                }
+            }
+        }
+    }
+    return open("/usr/local/lib/libsandbox_preload.so", O_RDONLY | O_CLOEXEC);
+}
+
+/* Stage libsandbox_preload.so atomically into <sandbox_root>/.sandbox_bin/ and
+ * prepend it to LD_PRELOAD. Used automatically as a distro-agnostic fallback
+ * when SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY (e.g. WSL2 / nested containers). */
+static void install_preload_shim(const char *sandbox_root, int preload_src_fd) {
     if (!sandbox_root || sandbox_root[0] == '\0') {
         return;
     }
@@ -922,35 +953,13 @@ static void install_preload_shim(const char *sandbox_root) {
     if (existing >= 0) {
         close(existing);
     } else {
-        char exe_path[4096];
-        ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-        if (rl <= 0 || (size_t)rl >= sizeof(exe_path)) {
-            return;
-        }
-        exe_path[rl] = '\0';
-        char *slash = strrchr(exe_path, '/');
-        if (!slash) {
-            return;
-        }
-        *slash = '\0';
-
-        static const char *const rel_candidates[] = {
-            "libsandbox_preload.so",
-            "../lib/libsandbox_preload.so",
-            "src/sandbox/libsandbox_preload.so",
-            nullptr
-        };
-
-        int src_fd = -1;
-        for (int i = 0; rel_candidates[i] != nullptr; ++i) {
-            char cand[4608];
-            int cn = snprintf(cand, sizeof(cand), "%s/%s", exe_path, rel_candidates[i]);
-            if (cn > 0 && (size_t)cn < sizeof(cand)) {
-                src_fd = open(cand, O_RDONLY | O_CLOEXEC);
-                if (src_fd >= 0) {
-                    break;
-                }
-            }
+        int src_fd = preload_src_fd;
+        bool own_src_fd = false;
+        if (src_fd < 0) {
+            src_fd = open_preload_source_fd();
+            own_src_fd = true;
+        } else {
+            lseek(src_fd, 0, SEEK_SET);
         }
         if (src_fd < 0) {
             return;
@@ -958,7 +967,9 @@ static void install_preload_shim(const char *sandbox_root) {
 
         int bfd = open(bin_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (bfd < 0) {
-            close(src_fd);
+            if (own_src_fd) {
+                close(src_fd);
+            }
             return;
         }
         char tmp_name[128];
@@ -966,7 +977,9 @@ static void install_preload_shim(const char *sandbox_root) {
         int dst_fd = openat(bfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
         if (dst_fd < 0) {
             close(bfd);
-            close(src_fd);
+            if (own_src_fd) {
+                close(src_fd);
+            }
             return;
         }
 
@@ -1001,7 +1014,9 @@ static void install_preload_shim(const char *sandbox_root) {
             }
         }
         fchmod(dst_fd, 0755);
-        close(src_fd);
+        if (own_src_fd) {
+            close(src_fd);
+        }
         if (close(dst_fd) != 0) {
             ok = false;
         }
@@ -1443,7 +1458,18 @@ int Container_enter(Container *c) {
         setenv("SANDBOXSHELL_ACTIVE", "1", 1);
         return 0;
     }
+
+    /* Open libsandbox_preload.so BEFORE unshare(CLONE_NEWNS) so subsequent
+     * mount overlays / CWD bind-mounts cannot hide it. */
+    int preload_src_fd = -1;
+    if ((flags & CLONE_NEWUSER) != 0 && !strict && c->can_newns && c->sandbox_root[0] != '\0') {
+        preload_src_fd = open_preload_source_fd();
+    }
+
     if (unshare(flags) != 0) {
+        if (preload_src_fd >= 0) {
+            close(preload_src_fd);
+        }
         setenv("SANDBOXSHELL_ACTIVE", "1", 1);
         return -1;
     }
@@ -1691,9 +1717,13 @@ int Container_enter(Container *c) {
          * to our distro-agnostic LD_PRELOAD interceptor library. */
         if (is_userns && c->can_newns && c->sandbox_root[0] != '\0') {
             if (unotify_install_supervisor() != 0) {
-                install_preload_shim(c->sandbox_root);
+                install_preload_shim(c->sandbox_root, preload_src_fd);
             }
         }
+    }
+
+    if (preload_src_fd >= 0) {
+        close(preload_src_fd);
     }
 
     setenv("SANDBOXSHELL_ACTIVE", "1", 1);

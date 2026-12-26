@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #endif
 #include "container.h"
 #include "sandbox.h"
@@ -176,6 +177,30 @@ TEST(ContainerTest, StrictModeEnforcesPidSeccompMasksAndEnvScrub) {
         if (unshare(CLONE_NEWUSER) == 0 || errno != EPERM) {
             _exit(16);
         }
+#ifdef SYS_fsopen
+        errno = 0;
+        if (syscall(SYS_fsopen, "tmpfs", 0) >= 0 || errno != EPERM) {
+            _exit(20);
+        }
+#endif
+        /* All effective/permitted/bounding capabilities must be dropped to 0 */
+        {
+            std::ifstream st_in("/proc/self/status");
+            std::string line;
+            bool saw_capeff_zero = false;
+            bool saw_capbnd_zero = false;
+            while (std::getline(st_in, line)) {
+                if (line.rfind("CapEff:\t0000000000000000", 0) == 0) {
+                    saw_capeff_zero = true;
+                }
+                if (line.rfind("CapBnd:\t0000000000000000", 0) == 0) {
+                    saw_capbnd_zero = true;
+                }
+            }
+            if (!saw_capeff_zero || !saw_capbnd_zero) {
+                _exit(21);
+            }
+        }
         /* sandbox_root under /var/tmp must be hidden from child */
         struct stat st{};
         if (root.rfind("/var/tmp/", 0) == 0 && stat(root.c_str(), &st) == 0) {
@@ -207,6 +232,63 @@ TEST(ContainerTest, StrictModeEnforcesPidSeccompMasksAndEnvScrub) {
     }
 
     unlink(host_tmp.c_str());
+    Container_destroy(container);
+    Sandbox_destroy(sandbox);
+}
+
+TEST(ContainerTest, DistroAgnosticCopyUpAndUnmappedChown) {
+    Sandbox *sandbox = Sandbox_create();
+    ASSERT_NE(sandbox, nullptr);
+
+    Container *container = Container_create(Sandbox_get_root(sandbox));
+    ASSERT_NE(container, nullptr);
+    if (!container->can_newns || !container->can_newuser) {
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+        GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
+    }
+
+    const std::string root = Sandbox_get_root(sandbox);
+    const std::string upper_hosts = root + "/upper/etc/hosts";
+
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        if (Container_enter(container) != 0) {
+            _exit(10);
+        }
+        /* Exec a child shell so both seccomp_unotify (bare-metal Linux) and
+         * the automatic LD_PRELOAD fallback (WSL2 / nested containers) apply. */
+        execlp("sh", "sh", "-c",
+               "set -e; "
+               "test -w /etc/hosts; "
+               "printf '\\n# sandbox_copyup_marker\\n' >> /etc/hosts; "
+               "grep -q sandbox_copyup_marker /etc/hosts; "
+               "touch /tmp/sb_chown_test; "
+               "chown 105:108 /tmp/sb_chown_test",
+               static_cast<char *>(nullptr));
+        _exit(127);
+    }
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    /* Verify host /etc/hosts was NOT modified */
+    std::ifstream host_in("/etc/hosts");
+    ASSERT_TRUE(host_in.is_open());
+    std::string host_content((std::istreambuf_iterator<char>(host_in)),
+                             std::istreambuf_iterator<char>());
+    EXPECT_EQ(host_content.find("sandbox_copyup_marker"), std::string::npos);
+
+    /* Verify the copied-up modification landed strictly inside upper/etc/hosts */
+    std::ifstream upper_in(upper_hosts);
+    ASSERT_TRUE(upper_in.is_open());
+    std::string upper_content((std::istreambuf_iterator<char>(upper_in)),
+                              std::istreambuf_iterator<char>());
+    EXPECT_NE(upper_content.find("sandbox_copyup_marker"), std::string::npos);
+
     Container_destroy(container);
     Sandbox_destroy(sandbox);
 }
