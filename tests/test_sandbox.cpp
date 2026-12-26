@@ -28,7 +28,7 @@ bool PathExists(const std::string &path) {
     return stat(path.c_str(), &st) == 0;
 }
 
-class SandboxTest : public ::testing::Test {
+class SandboxTest : public testing::Test {
 protected:
     void SetUp() override {
         sandbox_ = Sandbox_create();
