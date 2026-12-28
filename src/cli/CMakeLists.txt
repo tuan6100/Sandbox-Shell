@@ -1,2 +1,19 @@
+string(REPLACE "\\" "\\\\" SANDBOX_PROJECT_NAME_ESCAPED "${CMAKE_PROJECT_NAME}")
+string(REPLACE "\"" "\\\"" SANDBOX_PROJECT_NAME_ESCAPED "${SANDBOX_PROJECT_NAME_ESCAPED}")
+string(REPLACE "\\" "\\\\" SANDBOX_PROJECT_VERSION_ESCAPED "${CMAKE_PROJECT_VERSION}")
+string(REPLACE "\"" "\\\"" SANDBOX_PROJECT_VERSION_ESCAPED "${SANDBOX_PROJECT_VERSION_ESCAPED}")
+string(REPLACE "\\" "\\\\" SANDBOX_PROJECT_DESCRIPTION_ESCAPED "${CMAKE_PROJECT_DESCRIPTION}")
+string(REPLACE "\"" "\\\"" SANDBOX_PROJECT_DESCRIPTION_ESCAPED "${SANDBOX_PROJECT_DESCRIPTION_ESCAPED}")
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/config.in"
+    "${CMAKE_BINARY_DIR}/generated/config.h"
+    @ONLY
+)
+
 add_library(cli_lib STATIC cli_args.c)
-target_include_directories(cli_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(cli_lib PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_BINARY_DIR}/generated"
+)
+target_link_libraries(cli_lib PUBLIC parser_lib sandbox_lib)

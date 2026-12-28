@@ -26,6 +26,7 @@ TEST(CliArgsTest, DefaultsWhenNoArgumentsGiven) {
     EXPECT_EQ(parsed.args.auto_commit, 0);
     EXPECT_EQ(parsed.args.workspace_path, nullptr);
     EXPECT_EQ(parsed.args.show_help, 0);
+    EXPECT_EQ(parsed.args.show_version, 0);
 }
 
 TEST(CliArgsTest, ParsesAllowWriteLongFlag) {
@@ -79,6 +80,21 @@ TEST(CliArgsTest, ParsesHelpLongAndShortFlags) {
     EXPECT_EQ(short_parsed.args.show_help, 1);
 }
 
+TEST(CliArgsTest, ParsesVersionFlagsAndExposesCmakeMetadata) {
+    ParsedCli long_parsed({"sandboxshell", "--version"});
+    EXPECT_EQ(long_parsed.args.show_version, 1);
+
+    ParsedCli short_lower({"sandboxshell", "-v"});
+    EXPECT_EQ(short_lower.args.show_version, 1);
+
+    ParsedCli short_upper({"sandboxshell", "-V"});
+    EXPECT_EQ(short_upper.args.show_version, 1);
+
+    EXPECT_STRNE(SANDBOX_PROJECT_NAME, "");
+    EXPECT_STRNE(SANDBOX_PROJECT_VERSION, "");
+    EXPECT_STRNE(SANDBOX_PROJECT_DESCRIPTION, "");
+}
+
 TEST(CliArgsTest, HandlesAllowWriteMissingPathGracefully) {
     ParsedCli parsed({"sandboxshell", "--allow-write"});
     EXPECT_EQ(parsed.args.allowed_write_count, 0);
@@ -119,6 +135,70 @@ TEST(CliArgsTest, ParsesStrictAndUntrustedFlags) {
 
     ParsedCli short_parsed({"sandboxshell", "-s"});
     EXPECT_EQ(short_parsed.args.strict_mode, 1);
+}
+
+TEST(CliArgsTest, ParsesSbSubcommandsAndAvoidsCollisions) {
+    SbCommand bare = cli_parse_sb_command("sb");
+    EXPECT_EQ(bare.kind, SB_CMD_HELP);
+
+    SbCommand help_cmd = cli_parse_sb_command("sb help commit");
+    EXPECT_EQ(help_cmd.kind, SB_CMD_HELP);
+    EXPECT_STREQ(help_cmd.args, "commit");
+
+    SbCommand status_cmd = cli_parse_sb_command("sb status --path /etc --sort size:desc");
+    EXPECT_EQ(status_cmd.kind, SB_CMD_STATUS);
+    EXPECT_STREQ(status_cmd.args, "--path /etc --sort size:desc");
+
+    SbCommand commit_cmd = cli_parse_sb_command("sb commit --markers");
+    EXPECT_EQ(commit_cmd.kind, SB_CMD_COMMIT);
+    EXPECT_STREQ(commit_cmd.args, "--markers");
+
+    SbCommand rb_cmd = cli_parse_sb_command("sb rollback -i");
+    EXPECT_EQ(rb_cmd.kind, SB_CMD_ROLLBACK);
+    EXPECT_STREQ(rb_cmd.args, "-i");
+
+    SbCommand sp_cmd = cli_parse_sb_command("sb savepoint v1");
+    EXPECT_EQ(sp_cmd.kind, SB_CMD_SAVEPOINT);
+    EXPECT_STREQ(sp_cmd.args, "v1");
+
+    SbCommand ac_cmd = cli_parse_sb_command("sb auto-commit off");
+    EXPECT_EQ(ac_cmd.kind, SB_CMD_AUTOCOMMIT);
+    EXPECT_STREQ(ac_cmd.args, "off");
+
+    SbCommand unk_cmd = cli_parse_sb_command("sb nonexistent");
+    EXPECT_EQ(unk_cmd.kind, SB_CMD_UNKNOWN);
+    EXPECT_STREQ(unk_cmd.subcmd, "nonexistent");
+
+    // External commands must never be captured as `sb` built-ins
+    EXPECT_EQ(cli_parse_sb_command("status").kind, SB_CMD_NONE);
+    EXPECT_EQ(cli_parse_sb_command("commit").kind, SB_CMD_NONE);
+    EXPECT_EQ(cli_parse_sb_command("sbatch job.sh").kind, SB_CMD_NONE);
+    EXPECT_TRUE(cli_args_want_help("--help"));
+    EXPECT_TRUE(cli_args_want_help("-p /tmp -h"));
+    EXPECT_FALSE(cli_args_want_help("--path /tmp"));
+}
+
+TEST(CliArgsTest, ParsesPendingFilterSortOptionsAndInteractiveCommands) {
+    PendingViewState vs{};
+    char rem[256] = {0};
+    ASSERT_TRUE(cli_parse_pending_opts(
+        "--path /etc --name '*.conf' --status modify,conflict --sort size:desc --markers",
+        &vs, rem, sizeof(rem), true));
+    EXPECT_STREQ(vs.path_filter, "/etc");
+    EXPECT_STREQ(vs.name_filter, "*.conf");
+    EXPECT_EQ(vs.status_mask, (1 << SB_PENDING_MODIFY) | (1 << SB_PENDING_CONFLICT));
+    EXPECT_EQ(vs.sort_by, SB_SORT_SIZE);
+    EXPECT_TRUE(vs.sort_desc);
+    EXPECT_STREQ(rem, "--markers");
+
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fp /home", &vs), 1);
+    EXPECT_STREQ(vs.path_filter, "/home");
+    EXPECT_EQ(cli_handle_interactive_filter_sort("s name asc", &vs), 1);
+    EXPECT_EQ(vs.sort_by, SB_SORT_NAME);
+    EXPECT_FALSE(vs.sort_desc);
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fc", &vs), 1);
+    EXPECT_FALSE(cli_view_state_is_filtered(&vs));
+    EXPECT_EQ(cli_handle_interactive_filter_sort("1-3", &vs), 0);
 }
 
 } // namespace
