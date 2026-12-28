@@ -18,3 +18,4 @@ CMakeUserPresets.json
 .vscode
 .vs
 .DS_Store
+.keys
