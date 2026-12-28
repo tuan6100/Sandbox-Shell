@@ -75,33 +75,18 @@ TEST_F(IntegrationTest, DetectsPendingFilesInsideSandboxMirror) {
     const std::string file_b = mock_dir + "/newfile.txt";
     writeFile(file_b, "brand new\n");
 
-    Sandbox_print_pending(sandbox_);
-    EXPECT_TRUE(PathExists(file_b));
-}
-
-TEST_F(IntegrationTest, TransactionLogSavepointAndRollbackFlow) {
-    TransactionLog *log = TransactionLog_create(256);
-    ASSERT_NE(log, nullptr);
-
-    ASSERT_EQ(TransactionLog_record(log, TRANSACTION_OP_CREATE, "/tmp/integ_a.txt", "/sb/integ_a.txt"), 0);
-    ASSERT_EQ(TransactionLog_record(log, TRANSACTION_OP_MODIFY, "/tmp/integ_b.txt", "/sb/integ_b.txt"), 0);
-    ASSERT_EQ(TransactionLog_record(log, TRANSACTION_OP_CREATE, "/tmp/integ_c.txt", "/sb/integ_c.txt"), 0);
-    EXPECT_EQ(TransactionLog_pending_count(log), 3);
-
-    int sp = TransactionLog_savepoint(log);
-    EXPECT_EQ(sp, 3);
-
-    ASSERT_EQ(TransactionLog_record(log, TRANSACTION_OP_DELETE, "/tmp/integ_d.txt", "/sb/integ_d.txt"), 0);
-    ASSERT_EQ(TransactionLog_record(log, TRANSACTION_OP_MODIFY, "/tmp/integ_e.txt", "/sb/integ_e.txt"), 0);
-    EXPECT_EQ(TransactionLog_pending_count(log), 5);
-
-    TransactionLog_rollback_to(log, sp);
-    EXPECT_EQ(TransactionLog_pending_count(log), 3);
-
-    TransactionLog_rollback(log);
-    EXPECT_EQ(TransactionLog_pending_count(log), 0);
-
-    TransactionLog_destroy(log);
+    PendingList *pl = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(pl, nullptr);
+    bool found = false;
+    for (int i = 0; i < PendingList_count(pl); ++i) {
+        const PendingEntry *e = PendingList_get(pl, i);
+        if (e != nullptr && std::string(e->real_path) == "/tmp/integ_mock/newfile.txt") {
+            found = true;
+            EXPECT_EQ(e->kind, SB_PENDING_NEW);
+        }
+    }
+    EXPECT_TRUE(found);
+    PendingList_destroy(pl);
 }
 
 TEST_F(IntegrationTest, ChildProcessExecutesAndWritesInsideSandbox) {

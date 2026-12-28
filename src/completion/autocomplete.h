@@ -63,15 +63,6 @@ void Autocomplete_add(Autocomplete *ac, const char *word);
 char **Autocomplete_query(Autocomplete *ac, const char *prefix, int *count);
 
 /**
- * @brief Compute the Longest Common Prefix (LCP) among all words matching a prefix.
- * @param ac     Pointer to Autocomplete engine.
- * @param prefix Current user input prefix.
- * @return Heap-allocated string representing the furthest unambiguous expansion,
- *         or NULL if no matches exist. Caller must free().
- */
-char *Autocomplete_best(Autocomplete *ac, const char *prefix);
-
-/**
  * @brief Free the string array returned by Autocomplete_query().
  * @param results Heap-allocated array of string pointers.
  * @param count   Number of elements in the array.

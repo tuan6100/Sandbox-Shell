@@ -54,6 +54,9 @@ typedef struct {
     int can_newipc;
     int can_newpid;
     int strict_mode;
+    int apparmor_userns_restricted;
+    char *allowed_writes[256];
+    int allowed_write_count;
 } Container;
 
 /**
@@ -62,6 +65,14 @@ typedef struct {
  * @return Heap-allocated Container pointer (never NULL under normal memory conditions).
  */
 Container *Container_create(const char *sandbox_root);
+
+/**
+ * @brief Register a canonical host path to pass through directly (bypass OverlayFS).
+ * Ignored when strict mode is enabled.
+ * @param c     Pointer to Container struct.
+ * @param path  Canonical absolute path on the host filesystem.
+ */
+void Container_add_allow_write(Container *c, const char *path);
 
 /**
  * @brief Enable or disable hardened strict/untrusted isolation mode.

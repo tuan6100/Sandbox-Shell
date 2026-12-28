@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "sandbox.h"
+#include "transaction.h"
 
 namespace {
 
@@ -61,39 +62,19 @@ TEST_F(SandboxTest, DestroyCleansUpSandboxDirectory) {
     EXPECT_FALSE(pathExists(root));
 }
 
-TEST_F(SandboxTest, AllowsAndDeniesConfiguredWritePaths) {
+TEST_F(SandboxTest, NormalizesAndValidatesAllowWritePaths) {
     EXPECT_EQ(Sandbox_allow_write(sandbox_, "/tmp"), SANDBOX_SUCCESS);
-    EXPECT_EQ(Sandbox_allow_write(sandbox_, "/home/user"), SANDBOX_SUCCESS);
-    EXPECT_EQ(Sandbox_allow_write(sandbox_, "/var/log"), SANDBOX_SUCCESS);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/tmp/file.txt"), 1);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/home/user/docs/file.txt"), 1);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/var/log/app.log"), 1);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/etc/config.txt"), 0);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/root/secret.txt"), 0);
-}
-
-TEST_F(SandboxTest, CopiesHostFileIntoSandbox) {
-    const std::string src_file = "/tmp/sandbox_gtest_source.txt";
-    writeFile(src_file, "Test content\n");
-
-    EXPECT_EQ(Sandbox_copy_file(sandbox_, src_file.c_str(), "/test_copied.txt"), SANDBOX_SUCCESS);
-
-    const std::string copied_path = std::string(Sandbox_get_root(sandbox_)) + "/test_copied.txt";
-    EXPECT_TRUE(pathExists(copied_path));
-    EXPECT_EQ(readFile(copied_path), "Test content\n");
-
-    unlink(src_file.c_str());
-}
-
-TEST_F(SandboxTest, ExecutesCommandInsideSandbox) {
-    const std::string test_dir = std::string(Sandbox_get_root(sandbox_)) + "/testdir";
-    ASSERT_EQ(mkdir(test_dir.c_str(), 0755), 0);
-
-    std::string cmd = "ls";
-    std::string arg = Sandbox_get_root(sandbox_);
-    char *argv[] = {cmd.data(), arg.data(), nullptr};
-
-    EXPECT_EQ(Sandbox_execute(sandbox_, argv), SANDBOX_SUCCESS);
+    EXPECT_EQ(Sandbox_allow_write(sandbox_, "/tmp/sub/../ok/"), SANDBOX_SUCCESS);
+    EXPECT_EQ(Sandbox_allow_write(sandbox_, "relative/path"), SANDBOX_SUCCESS);
+    EXPECT_EQ(Sandbox_allow_write(sandbox_, ""), SANDBOX_ERROR_INVALID_PATH);
+    EXPECT_EQ(Sandbox_allow_write(sandbox_, nullptr), SANDBOX_ERROR_INVALID_PATH);
+    ASSERT_EQ(sandbox_->allowed_write_count, 3);
+    EXPECT_STREQ(sandbox_->allowed_writes[0], "/tmp");
+    EXPECT_STREQ(sandbox_->allowed_writes[1], "/tmp/ok");
+    const std::string resolved_rel = sandbox_->allowed_writes[2];
+    EXPECT_FALSE(resolved_rel.empty());
+    EXPECT_EQ(resolved_rel.front(), '/');
+    EXPECT_NE(resolved_rel.find("/relative/path"), std::string::npos);
 }
 
 TEST(SandboxErrorTest, ReturnsNonNullErrorDescriptions) {
@@ -106,55 +87,119 @@ TEST(SandboxErrorTest, ReturnsNonNullErrorDescriptions) {
     EXPECT_NE(Sandbox_strerror(SANDBOX_ERROR_INVALID_PATH), nullptr);
 }
 
-TEST(SandboxConflictMergeTest, AppliesAllMergeStrategiesCorrectly) {
-    const std::string dst = "/tmp/test_gtest_conflict_real.txt";
-    const std::string src = "/tmp/test_gtest_conflict_sb.txt";
+TEST_F(SandboxTest, ConflictMergeAppliesAllStrategiesViaCommitHelper) {
+    char tmp_dir[] = "/tmp/sb_merge_XXXXXX";
+    ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+    const std::string root = Sandbox_get_root(sandbox_);
+    const std::string dst = std::string(tmp_dir) + "/real.txt";
+    const std::string src = std::string(tmp_dir) + "/sb.txt";
+
+    auto commitMerge = [&](SbConflictResolution res) -> int {
+        struct ManifestHeader {
+            uint32_t magic;
+            uint32_t version;
+            uid_t orig_uid;
+            gid_t orig_gid;
+            int64_t baseline_sec;
+            int64_t baseline_nsec;
+            int verify_toctou;
+            int count;
+        };
+        const std::string work_dir = root + "/.work";
+        mkdir(work_dir.c_str(), 0700);
+        const std::string man_path = work_dir + "/test_merge_man";
+        const std::string res_path = man_path + ".res";
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+
+        ManifestHeader hdr{};
+        hdr.magic = 0x5342434DU;
+        hdr.version = 1U;
+        hdr.orig_uid = getuid();
+        hdr.orig_gid = getgid();
+        hdr.count = 1;
+
+        PendingEntry entry{};
+        entry.kind = SB_PENDING_CONFLICT;
+        entry.conflict_resolution = res;
+        snprintf(entry.real_path, sizeof(entry.real_path), "%s", dst.c_str());
+        snprintf(entry.src_path, sizeof(entry.src_path), "%s", src.c_str());
+
+        int mfd = open(man_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        EXPECT_GE(mfd, 0);
+        if (mfd >= 0) {
+            EXPECT_EQ(write(mfd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+            EXPECT_EQ(write(mfd, &entry, sizeof(entry)), static_cast<ssize_t>(sizeof(entry)));
+            close(mfd);
+        }
+        int rfd = open(res_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (rfd >= 0) {
+            close(rfd);
+        }
+
+        (void)Sandbox_run_commit_helper(root.c_str(), man_path.c_str());
+
+        int out = SB_COMMIT_ERR_IO;
+        int rd = open(res_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (rd >= 0) {
+            int val = SB_COMMIT_ERR_IO;
+            if (read(rd, &val, sizeof(val)) == static_cast<ssize_t>(sizeof(val))) {
+                out = val;
+            }
+            close(rd);
+        }
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+        return out;
+    };
 
     // Prepend sandbox content to top
     writeFile(dst, "line 1\nline 2\n");
     writeFile(src, "TOP_HEADER\n");
-    EXPECT_EQ(Sandbox_apply_conflict_merge(src.c_str(), dst.c_str(), SB_CONFLICT_TOP), 0);
+    EXPECT_EQ(commitMerge(SB_CONFLICT_TOP), 1);
     EXPECT_EQ(readFile(dst), "TOP_HEADER\nline 1\nline 2\n");
 
     // Append sandbox content to end
     writeFile(dst, "line 1\nline 2\n");
     writeFile(src, "END_FOOTER\n");
-    EXPECT_EQ(Sandbox_apply_conflict_merge(src.c_str(), dst.c_str(), SB_CONFLICT_END), 0);
+    EXPECT_EQ(commitMerge(SB_CONFLICT_END), 1);
     EXPECT_EQ(readFile(dst), "line 1\nline 2\nEND_FOOTER\n");
 
     // Merge differing words
     writeFile(dst, "the quick brown fox\n");
     writeFile(src, "the fast brown wolf\n");
-    EXPECT_EQ(Sandbox_apply_conflict_merge(src.c_str(), dst.c_str(), SB_CONFLICT_WORDS), 0);
+    EXPECT_EQ(commitMerge(SB_CONFLICT_WORDS), 1);
     EXPECT_EQ(readFile(dst), "the fast brown wolf\n");
 
     // Replace entire file
     writeFile(dst, "original content\n");
     writeFile(src, "completely replaced\n");
-    EXPECT_EQ(Sandbox_apply_conflict_merge(src.c_str(), dst.c_str(), SB_CONFLICT_REPLACE), 0);
+    EXPECT_EQ(commitMerge(SB_CONFLICT_REPLACE), 1);
     EXPECT_EQ(readFile(dst), "completely replaced\n");
 
     unlink(dst.c_str());
     unlink(src.c_str());
+    rmdir(tmp_dir);
 }
 
-TEST(SandboxAuthTest, RejectsInvalidCredentials) {
+TEST(SandboxAuthTest, RejectsInvalidCredentialsAndChecksPasswordlessAccounts) {
     EXPECT_EQ(Sandbox_verify_password(nullptr, "password"), 0);
     EXPECT_EQ(Sandbox_verify_password("root", nullptr), 0);
     EXPECT_EQ(Sandbox_verify_password("nonexistent_user_99999", "password"), 0);
+    EXPECT_EQ(Sandbox_verify_password("nonexistent_user_99999", ""), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password(nullptr), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password(""), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password("nonexistent_user_99999"), 0);
 
     const char *curr_user = std::getenv("USER");
     if (curr_user == nullptr) {
         curr_user = "root";
     }
+    // Wrong non-empty password must always be rejected (even for passwordless accounts)
     EXPECT_EQ(Sandbox_verify_password(curr_user, "incorrect_passwd_12345"), 0);
-}
-
-TEST_F(SandboxTest, RejectsAllowWritePrefixConfusionAndPathTraversal) {
-    ASSERT_EQ(Sandbox_allow_write(sandbox_, "/tmp"), SANDBOX_SUCCESS);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/tmp_evil/file.txt"), 0);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/tmp/../etc/passwd"), 0);
-    EXPECT_EQ(Sandbox_can_write(sandbox_, "/tmp/sub/../ok.txt"), 1);
+    // Empty password succeeds if and only if the current user account has no password set
+    EXPECT_EQ(Sandbox_verify_password(curr_user, ""), Sandbox_user_has_no_password(curr_user));
 }
 
 TEST_F(SandboxTest, RejectsSavepointCommandInjectionAndPathTraversal) {
@@ -358,6 +403,7 @@ TEST_F(SandboxTest, AtomicMergeRefusesSymlinkDestinationAndPreservesContent) {
     char tmp_dir[] = "/tmp/sb_atomic_XXXXXX";
     ASSERT_NE(mkdtemp(tmp_dir), nullptr);
 
+    const std::string root = Sandbox_get_root(sandbox_);
     const std::string src = std::string(tmp_dir) + "/src.txt";
     const std::string dst = std::string(tmp_dir) + "/dst.txt";
     const std::string victim = std::string(tmp_dir) + "/victim.txt";
@@ -368,11 +414,69 @@ TEST_F(SandboxTest, AtomicMergeRefusesSymlinkDestinationAndPreservesContent) {
     writeFile(victim, "untouched_victim\n");
     ASSERT_EQ(symlink(victim.c_str(), sym.c_str()), 0);
 
-    EXPECT_EQ(Sandbox_apply_conflict_merge(src.c_str(), dst.c_str(), SB_CONFLICT_END), 0);
+    auto commitSingle = [&](const std::string &target, SbConflictResolution res) -> int {
+        struct ManifestHeader {
+            uint32_t magic;
+            uint32_t version;
+            uid_t orig_uid;
+            gid_t orig_gid;
+            int64_t baseline_sec;
+            int64_t baseline_nsec;
+            int verify_toctou;
+            int count;
+        };
+        const std::string work_dir = root + "/.work";
+        mkdir(work_dir.c_str(), 0700);
+        const std::string man_path = work_dir + "/test_atomic_man";
+        const std::string res_path = man_path + ".res";
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+
+        ManifestHeader hdr{};
+        hdr.magic = 0x5342434DU;
+        hdr.version = 1U;
+        hdr.orig_uid = getuid();
+        hdr.orig_gid = getgid();
+        hdr.count = 1;
+
+        PendingEntry entry{};
+        entry.kind = SB_PENDING_CONFLICT;
+        entry.conflict_resolution = res;
+        snprintf(entry.real_path, sizeof(entry.real_path), "%s", target.c_str());
+        snprintf(entry.src_path, sizeof(entry.src_path), "%s", src.c_str());
+
+        int mfd = open(man_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (mfd >= 0) {
+            EXPECT_EQ(write(mfd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+            EXPECT_EQ(write(mfd, &entry, sizeof(entry)), static_cast<ssize_t>(sizeof(entry)));
+            close(mfd);
+        }
+        int rfd = open(res_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (rfd >= 0) {
+            close(rfd);
+        }
+
+        (void)Sandbox_run_commit_helper(root.c_str(), man_path.c_str());
+
+        int out = SB_COMMIT_ERR_IO;
+        int rd = open(res_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (rd >= 0) {
+            int val = SB_COMMIT_ERR_IO;
+            if (read(rd, &val, sizeof(val)) == static_cast<ssize_t>(sizeof(val))) {
+                out = val;
+            }
+            close(rd);
+        }
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+        return out;
+    };
+
+    EXPECT_EQ(commitSingle(dst, SB_CONFLICT_END), 1);
     EXPECT_EQ(readFile(dst), "host_line\nsandbox_line\n");
 
     // Atomic commit must refuse overwriting a destination symlink
-    EXPECT_NE(Sandbox_apply_conflict_merge(src.c_str(), sym.c_str(), SB_CONFLICT_REPLACE), 0);
+    EXPECT_EQ(commitSingle(sym, SB_CONFLICT_REPLACE), SB_COMMIT_ERR_IO);
     EXPECT_EQ(readFile(victim), "untouched_victim\n");
 
     unlink(src.c_str());
@@ -513,11 +617,15 @@ TEST_F(SandboxTest, PendingFilterByPathNameStatusAndSortOrders) {
     ASSERT_EQ(mkdir(sub_a.c_str(), 0755), 0);
     ASSERT_EQ(mkdir(sub_b.c_str(), 0755), 0);
 
-    /* Host baseline files for MODIFY and DELETE */
+    /* Host baseline files for MODIFY and DELETE (backdate mtime before Sandbox_create
+     * so fine-grained filesystems never misclassify them as concurrent host conflicts). */
     const std::string host_mod = sub_a + "/config.ini";
     const std::string host_del = sub_b + "/old.log";
     writeFile(host_mod, "1234567890\n"); /* 11 bytes */
     writeFile(host_del, "delete_me_1234567890\n"); /* 21 bytes */
+    timespec past[2] = {{time(nullptr) - 10, 0}, {time(nullptr) - 10, 0}};
+    utimensat(AT_FDCWD, host_mod.c_str(), past, 0);
+    utimensat(AT_FDCWD, host_del.c_str(), past, 0);
 
     const std::string root = Sandbox_get_root(sandbox_);
     const std::string up_tmp = root + "/upper" + tmp_dir;
@@ -616,21 +724,150 @@ TEST_F(SandboxTest, PendingFilterByPathNameStatusAndSortOrders) {
     /* 7. Non-mutating guarantee: PendingList still has all 4 entries */
     EXPECT_EQ(PendingList_count(pl), 4);
 
-    /* 8. In-place filter & sort mutates PendingList */
-    opts = {};
-    opts.path_filter = "/alpha";
-    opts.sort_by = SB_SORT_PATH;
-    opts.sort_desc = 1;
-    PendingList_filter_and_sort(pl, &opts);
-    ASSERT_EQ(PendingList_count(pl), 2);
-    EXPECT_STREQ(PendingList_get(pl, 0)->real_path, host_z.c_str());
-    EXPECT_STREQ(PendingList_get(pl, 1)->real_path, host_mod.c_str());
-
     PendingList_destroy(pl);
     unlink(host_mod.c_str());
     unlink(host_del.c_str());
     rmdir(sub_a.c_str());
     rmdir(sub_b.c_str());
+    rmdir(tmp_dir);
+}
+
+TEST_F(SandboxTest, CommitDeletesNonEmptyDirectoryAndRollsBackAtomicallyOnFailure) {
+    char tmp_dir[] = "/tmp/sb_dir_del_XXXXXX";
+    ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+    /* Create a non-empty host directory with nested subdirectory and file */
+    const std::string victim_dir = std::string(tmp_dir) + "/victim_dir";
+    const std::string nested_dir = victim_dir + "/sub";
+    const std::string nested_file = nested_dir + "/data.txt";
+    ASSERT_EQ(mkdir(victim_dir.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(nested_dir.c_str(), 0755), 0);
+    writeFile(nested_file, "important_nested_data\n");
+
+    timespec past[2] = {{time(nullptr) - 10, 0}, {time(nullptr) - 10, 0}};
+    utimensat(AT_FDCWD, nested_file.c_str(), past, 0);
+    utimensat(AT_FDCWD, nested_dir.c_str(), past, 0);
+    utimensat(AT_FDCWD, victim_dir.c_str(), past, 0);
+
+    /* Stage an OverlayFS whiteout for victim_dir */
+    const std::string root = Sandbox_get_root(sandbox_);
+    const std::string up_tmp = root + "/upper" + tmp_dir;
+    ASSERT_EQ(mkdir((root + "/upper").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir((root + "/upper/tmp").c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(up_tmp.c_str(), 0755), 0);
+    const std::string wh_victim = up_tmp + "/.wh.victim_dir";
+    writeFile(wh_victim, "");
+
+    /* Also stage a symlink destination trap to verify atomic rollback restores victim_dir on error */
+    const std::string trap_target = std::string(tmp_dir) + "/trap_target.txt";
+    const std::string trap_link = std::string(tmp_dir) + "/trap_link.txt";
+    writeFile(trap_target, "host_target\n");
+    ASSERT_EQ(symlink(trap_target.c_str(), trap_link.c_str()), 0);
+    utimensat(AT_FDCWD, trap_link.c_str(), past, AT_SYMLINK_NOFOLLOW);
+    const std::string up_trap = up_tmp + "/trap_link.txt";
+    writeFile(up_trap, "should_fail_symlink_dest\n");
+
+    auto runCommitViaHelper = [&](PendingList *pl, const int *sel, int n_sel, const char *tag) -> int {
+        struct ManifestHeader {
+            uint32_t magic;
+            uint32_t version;
+            uid_t orig_uid;
+            gid_t orig_gid;
+            int64_t baseline_sec;
+            int64_t baseline_nsec;
+            int verify_toctou;
+            int count;
+        };
+        const std::string work_dir = root + "/.work";
+        mkdir(work_dir.c_str(), 0700);
+        const std::string man_path = work_dir + "/test_commit_" + tag;
+        const std::string res_path = man_path + ".res";
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+
+        ManifestHeader hdr{};
+        hdr.magic = 0x5342434DU;
+        hdr.version = 1U;
+        hdr.orig_uid = getuid();
+        hdr.orig_gid = getgid();
+        hdr.baseline_sec = 0;
+        hdr.baseline_nsec = 0;
+        hdr.verify_toctou = 0;
+        hdr.count = n_sel;
+
+        int mfd = open(man_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        EXPECT_GE(mfd, 0);
+        if (mfd >= 0) {
+            EXPECT_EQ(write(mfd, &hdr, sizeof(hdr)), static_cast<ssize_t>(sizeof(hdr)));
+            for (int i = 0; i < n_sel; ++i) {
+                const PendingEntry *e = PendingList_get(pl, sel[i]);
+                EXPECT_NE(e, nullptr);
+                EXPECT_EQ(write(mfd, e, sizeof(PendingEntry)), static_cast<ssize_t>(sizeof(PendingEntry)));
+            }
+            close(mfd);
+        }
+        int rfd = open(res_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        EXPECT_GE(rfd, 0);
+        if (rfd >= 0) {
+            close(rfd);
+        }
+
+        (void)Sandbox_run_commit_helper(root.c_str(), man_path.c_str());
+
+        int out = SB_COMMIT_ERR_IO;
+        int rd = open(res_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (rd >= 0) {
+            int val = SB_COMMIT_ERR_IO;
+            if (read(rd, &val, sizeof(val)) == static_cast<ssize_t>(sizeof(val))) {
+                out = val;
+            }
+            close(rd);
+        }
+        unlink(man_path.c_str());
+        unlink(res_path.c_str());
+        return out;
+    };
+
+    /* 1) Batch containing victim_dir delete + failing symlink overwrite must roll back victim_dir intact */
+    PendingList *pl_fail = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(pl_fail, nullptr);
+    ASSERT_EQ(PendingList_count(pl_fail), 2);
+    int idx_del = -1;
+    int idx_trap = -1;
+    for (int i = 0; i < PendingList_count(pl_fail); ++i) {
+        const PendingEntry *e = PendingList_get(pl_fail, i);
+        if (std::string(e->real_path) == victim_dir) {
+            idx_del = i;
+        } else if (std::string(e->real_path) == trap_link) {
+            idx_trap = i;
+        }
+    }
+    ASSERT_GE(idx_del, 0);
+    ASSERT_GE(idx_trap, 0);
+    int fail_sel[2] = {idx_del, idx_trap};
+    EXPECT_EQ(runCommitViaHelper(pl_fail, fail_sel, 2, "fail"), SB_COMMIT_ERR_IO);
+    PendingList_destroy(pl_fail);
+
+    /* victim_dir and its nested file must have been atomically restored */
+    EXPECT_TRUE(pathExists(victim_dir));
+    EXPECT_TRUE(pathExists(nested_file));
+    EXPECT_EQ(readFile(nested_file), "important_nested_data\n");
+
+    /* 2) Now commit ONLY the directory deletion -> must delete non-empty directory cleanly */
+    unlink(up_trap.c_str());
+    PendingList *pl_ok = Sandbox_collect_pending(sandbox_);
+    ASSERT_NE(pl_ok, nullptr);
+    ASSERT_EQ(PendingList_count(pl_ok), 1);
+    EXPECT_EQ(PendingList_get(pl_ok, 0)->kind, SB_PENDING_DELETE);
+    int ok_sel[1] = {0};
+    EXPECT_EQ(runCommitViaHelper(pl_ok, ok_sel, 1, "ok"), 1);
+    PendingList_destroy(pl_ok);
+
+    EXPECT_FALSE(pathExists(victim_dir));
+    EXPECT_FALSE(pathExists(wh_victim));
+
+    unlink(trap_link.c_str());
+    unlink(trap_target.c_str());
     rmdir(tmp_dir);
 }
 

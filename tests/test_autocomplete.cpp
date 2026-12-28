@@ -77,26 +77,6 @@ TEST_F(AutocompleteTest, AbsentPrefixReturnsEmptyAndNull) {
     Autocomplete_free_results(raw, count);
 }
 
-TEST_F(AutocompleteTest, BestReturnsLongestCommonPrefixForMultipleMatches) {
-    Autocomplete_add(ac_, "qqq_grep");
-    Autocomplete_add(ac_, "qqq_greet");
-    Autocomplete_add(ac_, "qqq_grill");
-
-    char *best = Autocomplete_best(ac_, "qqq_g");
-    ASSERT_NE(best, nullptr);
-    EXPECT_STREQ(best, "qqq_gr");
-    std::free(best);
-}
-
-TEST_F(AutocompleteTest, BestReturnsExactWordForSingleMatch) {
-    Autocomplete_add(ac_, "unique_word_abc123");
-
-    char *best = Autocomplete_best(ac_, "unique_word_abc123");
-    ASSERT_NE(best, nullptr);
-    EXPECT_STREQ(best, "unique_word_abc123");
-    std::free(best);
-}
-
 TEST_F(AutocompleteTest, EmptyPrefixReturnsAllInsertedWords) {
     Autocomplete_add(ac_, "ppp_word1");
     Autocomplete_add(ac_, "ppp_word2");
@@ -127,7 +107,6 @@ TEST_F(AutocompleteTest, HandlesNullInputsWithoutCrashing) {
     int count = 99;
     EXPECT_EQ(Autocomplete_query(nullptr, "word", &count), nullptr);
     EXPECT_EQ(count, 0);
-    EXPECT_EQ(Autocomplete_best(nullptr, "word"), nullptr);
 
     Autocomplete_add(ac_, nullptr);
     Autocomplete_destroy(nullptr);
@@ -148,11 +127,7 @@ TEST_F(AutocompleteTest, SupportsUtf8UnicodeWordsAndPrefixes) {
     Autocomplete_add(ac_, "café_au_lait");
 
     EXPECT_EQ(QueryAll(ac_, "tiếng_việt").size(), 2U);
-
-    char *best = Autocomplete_best(ac_, "tiếng_");
-    ASSERT_NE(best, nullptr);
-    EXPECT_STREQ(best, "tiếng_việt_");
-    std::free(best);
+    EXPECT_EQ(QueryAll(ac_, "café").size(), 1U);
 }
 
 TEST_F(AutocompleteTest, HandlesLongPrefixWithoutBufferOverflow) {
