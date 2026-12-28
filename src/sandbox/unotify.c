@@ -2,8 +2,6 @@
 
 #include "unotify.h"
 
-#ifdef __linux__
-
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -57,6 +55,46 @@ static constexpr uint32_t OPEN_WRITE_MASK = O_WRONLY | O_RDWR | O_CREAT | O_TRUN
 static uid_t g_overflow_uid = 65534;
 static unsigned long g_copyup_seq = 0;
 
+typedef struct {
+    pid_t pid;
+    uint32_t ruid;
+    uint32_t euid;
+    uint32_t suid;
+    uint32_t rgid;
+    uint32_t egid;
+    uint32_t sgid;
+    bool uid_active;
+    bool gid_active;
+} VirtCredSlot;
+
+static constexpr int MAX_VIRT_CRED_SLOTS = 128;
+static VirtCredSlot g_virt_creds[MAX_VIRT_CRED_SLOTS] = {0};
+static int g_virt_cred_next = 0;
+
+static VirtCredSlot *find_virt_cred(pid_t pid, bool create) {
+    for (int i = 0; i < MAX_VIRT_CRED_SLOTS; ++i) {
+        if (g_virt_creds[i].pid == pid) {
+            return &g_virt_creds[i];
+        }
+    }
+    if (!create) {
+        return nullptr;
+    }
+    /* Reuse a slot belonging to a dead PID first, otherwise round-robin. */
+    for (int i = 0; i < MAX_VIRT_CRED_SLOTS; ++i) {
+        if (g_virt_creds[i].pid == 0 || (kill(g_virt_creds[i].pid, 0) != 0 && errno == ESRCH)) {
+            memset(&g_virt_creds[i], 0, sizeof(g_virt_creds[i]));
+            g_virt_creds[i].pid = pid;
+            return &g_virt_creds[i];
+        }
+    }
+    VirtCredSlot *slot = &g_virt_creds[g_virt_cred_next];
+    g_virt_cred_next = (g_virt_cred_next + 1) % MAX_VIRT_CRED_SLOTS;
+    memset(slot, 0, sizeof(*slot));
+    slot->pid = pid;
+    return slot;
+}
+
 static bool is_sandbox_virtual_fs(unsigned long f_type) {
     return f_type == OVERLAYFS_SUPER_MAGIC || f_type == TMPFS_MAGIC;
 }
@@ -96,6 +134,26 @@ static uid_t read_kernel_overflow_uid() {
 
 static bool notif_id_valid(int notify_fd, uint64_t id) {
     return ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0;
+}
+
+static bool write_tracee_u32(int notify_fd, uint64_t id, pid_t pid,
+                             uint64_t remote_addr, uint32_t val) {
+    if (remote_addr == 0) {
+        return true;
+    }
+    if (!notif_id_valid(notify_fd, id)) {
+        return false;
+    }
+    struct iovec local_iov = {
+        .iov_base = &val,
+        .iov_len = sizeof(val),
+    };
+    struct iovec remote_iov = {
+        .iov_base = (void *)remote_addr,
+        .iov_len = sizeof(val),
+    };
+    ssize_t nw = process_vm_writev(pid, &local_iov, 1, &remote_iov, 1, 0);
+    return nw == (ssize_t)sizeof(val);
 }
 
 static bool read_tracee_mem(int notify_fd, uint64_t id, pid_t pid,
@@ -309,6 +367,81 @@ static bool copy_up_overlay_reg_fd(int src_fd, const struct stat *st) {
     return ok;
 }
 
+/* Copy-up a 0-byte regular file owned by overflow_uid when O_RDONLY fails with
+ * EACCES (e.g. mode 0640 root:root lock files like /var/lib/dpkg/lock-frontend).
+ * Strictly limited to 0-byte files on OverlayFS so unreadable non-empty files
+ * (e.g. /etc/shadow) are never touched. */
+static bool copy_up_empty_overlay_path_fd(int path_fd, const struct stat *st) {
+    if (!st || !S_ISREG(st->st_mode) || st->st_size != 0) {
+        return false;
+    }
+    if (!fd_is_virtual_fs(path_fd, true)) {
+        return false;
+    }
+    char fd_link[64];
+    char real_path[4096];
+    snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", path_fd);
+    ssize_t rl = readlink(fd_link, real_path, sizeof(real_path) - 1);
+    if (rl <= 0 || (size_t)rl >= sizeof(real_path)) {
+        return false;
+    }
+    real_path[rl] = '\0';
+    if (real_path[0] != '/') {
+        return false;
+    }
+    constexpr size_t deleted_len = 10; /* " (deleted)" */
+    if ((size_t)rl > deleted_len && strcmp(real_path + rl - deleted_len, " (deleted)") == 0) {
+        return false;
+    }
+
+    char *slash = strrchr(real_path, '/');
+    if (!slash || slash[1] == '\0') {
+        return false;
+    }
+    const char *leaf = slash + 1;
+    char parent_dir[4096];
+    if (slash == real_path) {
+        snprintf(parent_dir, sizeof(parent_dir), "/");
+    } else {
+        size_t plen = (size_t)(slash - real_path);
+        if (plen >= sizeof(parent_dir)) {
+            return false;
+        }
+        memcpy(parent_dir, real_path, plen);
+        parent_dir[plen] = '\0';
+    }
+
+    int pfd = open(parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+        return false;
+    }
+
+    char tmp_name[128];
+    ++g_copyup_seq;
+    snprintf(tmp_name, sizeof(tmp_name), ".sb_cu_%d_%lu", (int)getpid(), g_copyup_seq);
+
+    int dst_fd = openat(pfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dst_fd < 0) {
+        close(pfd);
+        return false;
+    }
+
+    fchmod(dst_fd, (st->st_mode & 07777) | 0600);
+    struct timespec ts[2] = {st->st_atim, st->st_mtim};
+    futimens(dst_fd, ts);
+    bool ok = close(dst_fd) == 0;
+    if (ok) {
+        if (renameat(pfd, tmp_name, pfd, leaf) != 0) {
+            unlinkat(pfd, tmp_name, 0);
+            ok = false;
+        }
+    } else {
+        unlinkat(pfd, tmp_name, 0);
+    }
+    close(pfd);
+    return ok;
+}
+
 static void maybe_copy_up_path(int base_fd, const char *rel_path, bool follow_links,
                                bool *is_overflow_virtual_nonreg) {
     if (is_overflow_virtual_nonreg) {
@@ -336,14 +469,23 @@ static void maybe_copy_up_path(int base_fd, const char *rel_path, bool follow_li
     }
 
     int src_fd = openat(base_fd, rel_path, O_RDONLY | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW));
-    if (src_fd < 0) {
-        return;
+    if (src_fd >= 0) {
+        struct stat st2;
+        if (fstat(src_fd, &st2) == 0 && S_ISREG(st2.st_mode) && st2.st_uid == g_overflow_uid) {
+            copy_up_overlay_reg_fd(src_fd, &st2);
+        }
+        close(src_fd);
+    } else if (errno == EACCES && st.st_size == 0) {
+        int path_fd = openat(base_fd, rel_path, O_PATH | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW));
+        if (path_fd >= 0) {
+            struct stat st2;
+            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) &&
+                st2.st_uid == g_overflow_uid && st2.st_size == 0) {
+                copy_up_empty_overlay_path_fd(path_fd, &st2);
+            }
+            close(path_fd);
+        }
     }
-    struct stat st2;
-    if (fstat(src_fd, &st2) == 0 && S_ISREG(st2.st_mode) && st2.st_uid == g_overflow_uid) {
-        copy_up_overlay_reg_fd(src_fd, &st2);
-    }
-    close(src_fd);
 }
 
 static void handle_open_like(int notify_fd, const struct seccomp_notif *req,
@@ -635,6 +777,227 @@ static void handle_notification(int notify_fd, const struct seccomp_notif *req,
         handle_meta_path(notify_fd, req, resp, (int)a[0], a[1], true);
         break;
 #endif
+#ifdef SYS_link
+    case SYS_link:
+        handle_open_like(notify_fd, req, AT_FDCWD, a[0], O_WRONLY | O_NOFOLLOW);
+        break;
+#endif
+    case SYS_linkat: {
+        uint64_t f = ((int)a[4] & AT_SYMLINK_FOLLOW) != 0 ? (uint64_t)O_WRONLY : (uint64_t)(O_WRONLY | O_NOFOLLOW);
+        handle_open_like(notify_fd, req, (int)a[0], a[1], f);
+        break;
+    }
+    case SYS_setgroups:
+        resp->flags = 0;
+        resp->val = 0;
+        resp->error = 0;
+        break;
+    case SYS_setuid: {
+        uint32_t u = (uint32_t)a[0];
+        if (u != 0U && u != UINT32_MAX) {
+            VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, true);
+            if (vc) {
+                vc->ruid = u;
+                vc->euid = u;
+                vc->suid = u;
+                vc->uid_active = true;
+            }
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        } else if (u == 0U) {
+            VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+            if (vc) {
+                vc->ruid = 0U;
+                vc->euid = 0U;
+                vc->suid = 0U;
+                vc->uid_active = false;
+            }
+        }
+        break;
+    }
+    case SYS_setgid: {
+        uint32_t g = (uint32_t)a[0];
+        if (g != 0U && g != UINT32_MAX) {
+            VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, true);
+            if (vc) {
+                vc->rgid = g;
+                vc->egid = g;
+                vc->sgid = g;
+                vc->gid_active = true;
+            }
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        } else if (g == 0U) {
+            VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+            if (vc) {
+                vc->rgid = 0U;
+                vc->egid = 0U;
+                vc->sgid = 0U;
+                vc->gid_active = false;
+            }
+        }
+        break;
+    }
+    case SYS_setreuid: {
+        uint32_t ru = (uint32_t)a[0];
+        uint32_t eu = (uint32_t)a[1];
+        bool unmapped = (ru != 0U && ru != UINT32_MAX) || (eu != 0U && eu != UINT32_MAX);
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, unmapped);
+        if (vc) {
+            if (ru != UINT32_MAX) {
+                vc->ruid = ru;
+            }
+            if (eu != UINT32_MAX) {
+                vc->euid = eu;
+            }
+            vc->uid_active = vc->ruid != 0U || vc->euid != 0U || vc->suid != 0U;
+        }
+        if (unmapped) {
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_setregid: {
+        uint32_t rg = (uint32_t)a[0];
+        uint32_t eg = (uint32_t)a[1];
+        bool unmapped = (rg != 0U && rg != UINT32_MAX) || (eg != 0U && eg != UINT32_MAX);
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, unmapped);
+        if (vc) {
+            if (rg != UINT32_MAX) {
+                vc->rgid = rg;
+            }
+            if (eg != UINT32_MAX) {
+                vc->egid = eg;
+            }
+            vc->gid_active = vc->rgid != 0U || vc->egid != 0U || vc->sgid != 0U;
+        }
+        if (unmapped) {
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_setresuid: {
+        uint32_t ru = (uint32_t)a[0];
+        uint32_t eu = (uint32_t)a[1];
+        uint32_t su = (uint32_t)a[2];
+        bool unmapped = (ru != 0U && ru != UINT32_MAX) ||
+                        (eu != 0U && eu != UINT32_MAX) ||
+                        (su != 0U && su != UINT32_MAX);
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, unmapped);
+        if (vc) {
+            if (ru != UINT32_MAX) {
+                vc->ruid = ru;
+            }
+            if (eu != UINT32_MAX) {
+                vc->euid = eu;
+            }
+            if (su != UINT32_MAX) {
+                vc->suid = su;
+            }
+            vc->uid_active = vc->ruid != 0U || vc->euid != 0U || vc->suid != 0U;
+        }
+        if (unmapped) {
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_setresgid: {
+        uint32_t rg = (uint32_t)a[0];
+        uint32_t eg = (uint32_t)a[1];
+        uint32_t sg = (uint32_t)a[2];
+        bool unmapped = (rg != 0U && rg != UINT32_MAX) ||
+                        (eg != 0U && eg != UINT32_MAX) ||
+                        (sg != 0U && sg != UINT32_MAX);
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, unmapped);
+        if (vc) {
+            if (rg != UINT32_MAX) {
+                vc->rgid = rg;
+            }
+            if (eg != UINT32_MAX) {
+                vc->egid = eg;
+            }
+            if (sg != UINT32_MAX) {
+                vc->sgid = sg;
+            }
+            vc->gid_active = vc->rgid != 0U || vc->egid != 0U || vc->sgid != 0U;
+        }
+        if (unmapped) {
+            resp->flags = 0;
+            resp->val = 0;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_getuid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->uid_active) {
+            resp->flags = 0;
+            resp->val = (int64_t)vc->ruid;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_geteuid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->uid_active) {
+            resp->flags = 0;
+            resp->val = (int64_t)vc->euid;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_getgid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->gid_active) {
+            resp->flags = 0;
+            resp->val = (int64_t)vc->rgid;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_getegid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->gid_active) {
+            resp->flags = 0;
+            resp->val = (int64_t)vc->egid;
+            resp->error = 0;
+        }
+        break;
+    }
+    case SYS_getresuid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->uid_active) {
+            if (write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[0], vc->ruid) &&
+                write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[1], vc->euid) &&
+                write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[2], vc->suid)) {
+                resp->flags = 0;
+                resp->val = 0;
+                resp->error = 0;
+            }
+        }
+        break;
+    }
+    case SYS_getresgid: {
+        VirtCredSlot *vc = find_virt_cred((pid_t)req->pid, false);
+        if (vc && vc->gid_active) {
+            if (write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[0], vc->rgid) &&
+                write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[1], vc->egid) &&
+                write_tracee_u32(notify_fd, req->id, (pid_t)req->pid, a[2], vc->sgid)) {
+                resp->flags = 0;
+                resp->val = 0;
+                resp->error = 0;
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -855,6 +1218,23 @@ static int install_unotify_filter() {
 #ifdef SYS_futimesat
         SYS_futimesat,
 #endif
+#ifdef SYS_link
+        SYS_link,
+#endif
+        SYS_linkat,
+        SYS_setgroups,
+        SYS_setuid,
+        SYS_setreuid,
+        SYS_setresuid,
+        SYS_setgid,
+        SYS_setregid,
+        SYS_setresgid,
+        SYS_getuid,
+        SYS_geteuid,
+        SYS_getgid,
+        SYS_getegid,
+        SYS_getresuid,
+        SYS_getresgid,
     };
 
     static constexpr size_t n_always = sizeof(always_notify) / sizeof(always_notify[0]);
@@ -1042,11 +1422,3 @@ int unotify_install_supervisor() {
     close(sv[0]);
     return nr == 1 && ack == 'R' ? 0 : -1;
 }
-
-#else
-
-int unotify_install_supervisor(void) {
-    return -1;
-}
-
-#endif

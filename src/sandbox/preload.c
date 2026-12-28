@@ -1,10 +1,9 @@
 #define _GNU_SOURCE
 
-#ifdef __linux__
-
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,7 +17,9 @@
 #include <unistd.h>
 #include <utime.h>
 
-/* Linux statfs(2) filesystem magic constants (avoids depending on kernel-headers). */
+/**
+ * @brief Linux statfs(2) filesystem magic constants (avoids depending on kernel-headers).
+ */
 static constexpr unsigned long SANDBOX_OVERLAYFS_MAGIC = 0x794c7630UL;
 static constexpr unsigned long SANDBOX_TMPFS_MAGIC = 0x01021994UL;
 
@@ -174,6 +175,84 @@ static bool copy_up_reg_fd(int src_fd, const struct stat *st) {
     return ok;
 }
 
+/**
+ * @brief Copy-up a 0-byte regular file owned by overflow_uid when O_RDONLY fails with
+ * EACCES (e.g. mode 0640 root:root lock files like /var/lib/dpkg/lock-frontend).
+ * Strictly limited to 0-byte files on OverlayFS so unreadable non-empty files
+ * (e.g. /etc/shadow) are never touched.
+ */
+static bool copy_up_empty_reg_path_fd(int path_fd, const struct stat *st) {
+    if (!st || !S_ISREG(st->st_mode) || st->st_size != 0) {
+        return false;
+    }
+    if (!fd_is_virtual_fs(path_fd, true)) {
+        return false;
+    }
+    char fd_link[64];
+    char real_path[4096];
+    snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", path_fd);
+    ssize_t rl = readlink(fd_link, real_path, sizeof(real_path) - 1);
+    if (rl <= 0 || (size_t)rl >= sizeof(real_path)) {
+        return false;
+    }
+    real_path[rl] = '\0';
+    if (real_path[0] != '/') {
+        return false;
+    }
+    constexpr size_t deleted_len = 10; // " (deleted)"
+    if ((size_t)rl > deleted_len && strcmp(real_path + rl - deleted_len, " (deleted)") == 0) {
+        return false;
+    }
+
+    char *slash = strrchr(real_path, '/');
+    if (!slash || slash[1] == '\0') {
+        return false;
+    }
+    const char *leaf = slash + 1;
+    char parent_dir[4096];
+    if (slash == real_path) {
+        snprintf(parent_dir, sizeof(parent_dir), "/");
+    } else {
+        size_t plen = (size_t)(slash - real_path);
+        if (plen >= sizeof(parent_dir)) {
+            return false;
+        }
+        memcpy(parent_dir, real_path, plen);
+        parent_dir[plen] = '\0';
+    }
+
+    int pfd = (int)syscall(SYS_openat, AT_FDCWD, parent_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (pfd < 0) {
+        return false;
+    }
+
+    unsigned long seq = __atomic_fetch_add(&g_copyup_seq, 1UL, __ATOMIC_RELAXED) + 1UL;
+    char tmp_name[128];
+    snprintf(tmp_name, sizeof(tmp_name), ".sb_cu_%d_%lu", (int)getpid(), seq);
+
+    int dst_fd = (int)syscall(SYS_openat, pfd, tmp_name,
+                              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dst_fd < 0) {
+        close(pfd);
+        return false;
+    }
+
+    (void)syscall(SYS_fchmod, dst_fd, (unsigned int)((st->st_mode & 07777) | 0600));
+    struct timespec ts[2] = {st->st_atim, st->st_mtim};
+    (void)syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
+    bool ok = close(dst_fd) == 0;
+    if (ok) {
+        if (syscall(SYS_renameat, pfd, tmp_name, pfd, leaf) != 0) {
+            (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+            ok = false;
+        }
+    } else {
+        (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+    }
+    close(pfd);
+    return ok;
+}
+
 static void maybe_copy_up_at(int dirfd, const char *path, bool follow_links,
                              bool *is_overflow_virtual_nonreg) {
     if (is_overflow_virtual_nonreg) {
@@ -213,6 +292,17 @@ static void maybe_copy_up_at(int dirfd, const char *path, bool follow_links,
             copy_up_reg_fd(src_fd, &st2);
         }
         close(src_fd);
+    } else if (errno == EACCES && st.st_size == 0) {
+        int path_fd = (int)syscall(SYS_openat, dirfd, path,
+                                   O_PATH | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW), 0);
+        if (path_fd >= 0) {
+            struct stat st2;
+            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) &&
+                st2.st_uid == ovf && st2.st_size == 0) {
+                copy_up_empty_reg_path_fd(path_fd, &st2);
+            }
+            close(path_fd);
+        }
     }
     errno = saved_errno;
 }
@@ -287,14 +377,6 @@ int open64(const char *path, int flags, ...) {
     }
     return do_openat_hook(AT_FDCWD, path, flags, mode);
 }
-//
-// int __open_2(const char *path, int flags) {
-//     return do_openat_hook(AT_FDCWD, path, flags, 0);
-// }
-//
-// int __open64_2(const char *path, int flags) {
-//     return do_openat_hook(AT_FDCWD, path, flags, 0);
-// }
 
 int openat(int dirfd, const char *path, int flags, ...) {
     mode_t mode = 0;
@@ -326,14 +408,6 @@ int openat64(int dirfd, const char *path, int flags, ...) {
     return do_openat_hook(dirfd, path, flags, mode);
 }
 
-// int __openat_2(int dirfd, const char *path, int flags) {
-//     return do_openat_hook(dirfd, path, flags, 0);
-// }
-//
-// int __openat64_2(int dirfd, const char *path, int flags) {
-//     return do_openat_hook(dirfd, path, flags, 0);
-// }
-
 int creat(const char *path, mode_t mode) {
     return do_openat_hook(AT_FDCWD, path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 }
@@ -347,10 +421,12 @@ int truncate(const char *path, off_t length) {
     return (int)syscall(SYS_truncate, path, length);
 }
 
+#ifdef __GLIBC__
 int truncate64(const char *path, off64_t length) {
     prepare_open_write(AT_FDCWD, path, O_WRONLY);
     return (int)syscall(SYS_truncate, path, length);
 }
+#endif
 
 static int do_fchownat_hook(int dirfd, const char *path, uid_t owner, gid_t group, int flags) {
     bool follow = (flags & AT_SYMLINK_NOFOLLOW) == 0;
@@ -563,6 +639,19 @@ int access(const char *path, int mode) {
     return faccessat(AT_FDCWD, path, mode, 0);
 }
 
+int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
+    if (!g_in_hook && oldpath && oldpath[0] != '\0') {
+        g_in_hook = true;
+        maybe_copy_up_at(olddirfd, oldpath, (flags & AT_SYMLINK_FOLLOW) != 0, nullptr);
+        g_in_hook = false;
+    }
+    return (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
+}
+
+int link(const char *oldpath, const char *newpath) {
+    return linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
 static bool fopen_mode_is_write(const char *mode) {
     if (!mode) {
         return false;
@@ -652,4 +741,292 @@ FILE *freopen64(const char *path, const char *mode, FILE *stream) {
     return fn(path, mode, stream);
 }
 
-#endif /* __linux__ */
+/* Detect single-UID unprivileged user namespace (/proc/self/setgroups == "deny")
+ * so privilege-dropping calls (e.g. apt dropping to _apt, man-db dropping to man)
+ * can be virtualized instead of failing with EPERM/EINVAL. */
+static unsigned int g_virt_ruid = 0;
+static unsigned int g_virt_euid = 0;
+static unsigned int g_virt_suid = 0;
+static unsigned int g_virt_rgid = 0;
+static unsigned int g_virt_egid = 0;
+static unsigned int g_virt_sgid = 0;
+static bool g_virt_uid_active = false;
+static bool g_virt_gid_active = false;
+static gid_t g_virt_groups[16] = {0};
+static int g_virt_ngroups = 0;
+static bool g_virt_groups_active = false;
+
+static bool is_single_uid_userns() {
+    static int cached = -1;
+    int val = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (val >= 0) {
+        return val == 1;
+    }
+    int res = 0;
+    if ((uid_t)syscall(SYS_geteuid) == 0) {
+        int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/setgroups", O_RDONLY | O_CLOEXEC, 0);
+        if (fd >= 0) {
+            char buf[16] = {0};
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n >= 4 && strncmp(buf, "deny", 4) == 0) {
+                res = 1;
+            }
+        }
+    }
+    __atomic_store_n(&cached, res, __ATOMIC_RELEASE);
+    return res == 1;
+}
+
+static void record_virt_uids(uid_t ruid, uid_t euid, uid_t suid) {
+    if (ruid != (uid_t)-1) {
+        __atomic_store_n(&g_virt_ruid, (unsigned int)ruid, __ATOMIC_RELAXED);
+    }
+    if (euid != (uid_t)-1) {
+        __atomic_store_n(&g_virt_euid, (unsigned int)euid, __ATOMIC_RELAXED);
+    }
+    if (suid != (uid_t)-1) {
+        __atomic_store_n(&g_virt_suid, (unsigned int)suid, __ATOMIC_RELAXED);
+    }
+    bool non_zero = __atomic_load_n(&g_virt_ruid, __ATOMIC_RELAXED) != 0U ||
+                    __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED) != 0U ||
+                    __atomic_load_n(&g_virt_suid, __ATOMIC_RELAXED) != 0U;
+    __atomic_store_n(&g_virt_uid_active, non_zero, __ATOMIC_RELEASE);
+}
+
+static void record_virt_gids(gid_t rgid, gid_t egid, gid_t sgid) {
+    if (rgid != (gid_t)-1) {
+        __atomic_store_n(&g_virt_rgid, (unsigned int)rgid, __ATOMIC_RELAXED);
+    }
+    if (egid != (gid_t)-1) {
+        __atomic_store_n(&g_virt_egid, (unsigned int)egid, __ATOMIC_RELAXED);
+    }
+    if (sgid != (gid_t)-1) {
+        __atomic_store_n(&g_virt_sgid, (unsigned int)sgid, __ATOMIC_RELAXED);
+    }
+    bool non_zero = __atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED) != 0U ||
+                    __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED) != 0U ||
+                    __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED) != 0U;
+    __atomic_store_n(&g_virt_gid_active, non_zero, __ATOMIC_RELEASE);
+}
+
+uid_t getuid() {
+    if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+        return (uid_t)__atomic_load_n(&g_virt_ruid, __ATOMIC_RELAXED);
+    }
+    return (uid_t)syscall(SYS_getuid);
+}
+
+uid_t geteuid() {
+    if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+        return (uid_t)__atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    }
+    return (uid_t)syscall(SYS_geteuid);
+}
+
+gid_t getgid() {
+    if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+        return (gid_t)__atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
+    }
+    return (gid_t)syscall(SYS_getgid);
+}
+
+gid_t getegid() {
+    if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+        return (gid_t)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+    }
+    return (gid_t)syscall(SYS_getegid);
+}
+
+int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
+    if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+        if (ruid) {
+            *ruid = (uid_t)__atomic_load_n(&g_virt_ruid, __ATOMIC_RELAXED);
+        }
+        if (euid) {
+            *euid = (uid_t)__atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+        }
+        if (suid) {
+            *suid = (uid_t)__atomic_load_n(&g_virt_suid, __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+    return (int)syscall(SYS_getresuid, ruid, euid, suid);
+}
+
+int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+    if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+        if (rgid) {
+            *rgid = (gid_t)__atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
+        }
+        if (egid) {
+            *egid = (gid_t)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+        }
+        if (sgid) {
+            *sgid = (gid_t)__atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+    return (int)syscall(SYS_getresgid, rgid, egid, sgid);
+}
+
+int getgroups(int size, gid_t list[]) {
+    if (__atomic_load_n(&g_virt_groups_active, __ATOMIC_ACQUIRE)) {
+        int n = __atomic_load_n(&g_virt_ngroups, __ATOMIC_RELAXED);
+        if (size == 0) {
+            return n;
+        }
+        if (size < n) {
+            errno = EINVAL;
+            return -1;
+        }
+        for (int i = 0; i < n; ++i) {
+            list[i] = g_virt_groups[i];
+        }
+        return n;
+    }
+    return (int)syscall(SYS_getgroups, size, list);
+}
+
+int setgroups(size_t size, const gid_t *list) {
+    int rc = (int)syscall(SYS_setgroups, size, list);
+    if (rc != 0 && (errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        int n = (int)(size < 16U ? size : 16U);
+        for (int i = 0; i < n; ++i) {
+            g_virt_groups[i] = list ? list[i] : 0;
+        }
+        __atomic_store_n(&g_virt_ngroups, n, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_groups_active, true, __ATOMIC_RELEASE);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setuid(uid_t uid) {
+    int rc = (int)syscall(SYS_setuid, uid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_uids(uid, uid, uid);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_uids(uid, uid, uid);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int seteuid(uid_t euid) {
+    int rc = (int)syscall(SYS_setresuid, (uid_t)-1, euid, (uid_t)-1);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_uids((uid_t)-1, euid, (uid_t)-1);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_uids((uid_t)-1, euid, (uid_t)-1);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setreuid(uid_t ruid, uid_t euid) {
+    int rc = (int)syscall(SYS_setreuid, ruid, euid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_uids(ruid, euid, (uid_t)-1);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_uids(ruid, euid, (uid_t)-1);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setresuid(uid_t ruid, uid_t euid, uid_t suid) {
+    int rc = (int)syscall(SYS_setresuid, ruid, euid, suid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_uid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_uids(ruid, euid, suid);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_uids(ruid, euid, suid);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setgid(gid_t gid) {
+    int rc = (int)syscall(SYS_setgid, gid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_gids(gid, gid, gid);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_gids(gid, gid, gid);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setegid(gid_t egid) {
+    int rc = (int)syscall(SYS_setresgid, (gid_t)-1, egid, (gid_t)-1);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_gids((gid_t)-1, egid, (gid_t)-1);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_gids((gid_t)-1, egid, (gid_t)-1);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setregid(gid_t rgid, gid_t egid) {
+    int rc = (int)syscall(SYS_setregid, rgid, egid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_gids(rgid, egid, (gid_t)-1);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_gids(rgid, egid, (gid_t)-1);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}
+
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid) {
+    int rc = (int)syscall(SYS_setresgid, rgid, egid, sgid);
+    if (rc == 0) {
+        if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
+            record_virt_gids(rgid, egid, sgid);
+        }
+        return 0;
+    }
+    if ((errno == EPERM || errno == EINVAL) && is_single_uid_userns()) {
+        record_virt_gids(rgid, egid, sgid);
+        errno = 0;
+        return 0;
+    }
+    return rc;
+}

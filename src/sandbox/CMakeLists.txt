@@ -1,7 +1,10 @@
+include(CheckIncludeFile)
 add_library(sandbox_lib STATIC sandbox.c transaction.c container.c unotify.c)
 target_include_directories(sandbox_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+check_include_file("crypt.h" HAVE_CRYPT_H)
 find_library(CRYPT_LIBRARY NAMES crypt)
-if(CRYPT_LIBRARY)
+if(HAVE_CRYPT_H AND CRYPT_LIBRARY)
+    target_compile_definitions(sandbox_lib PRIVATE SANDBOX_HAVE_CRYPT=1)
     target_link_libraries(sandbox_lib PUBLIC ${CRYPT_LIBRARY})
 endif()
 
