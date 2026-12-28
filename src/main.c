@@ -58,6 +58,22 @@ static bool g_auto_commit_enabled = false;
 /** Flag indicating whether --strict / --untrusted (-s) hardened mode is active */
 static bool g_strict_mode = false;
 
+/* Copy src into dst[0..dst_sz-1], always NUL-terminated without truncation warnings. */
+static void copy_str_trunc(char *dst, size_t dst_sz, const char *src) {
+    if (!dst || dst_sz == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strnlen(src, dst_sz - 1);
+    if (n > 0) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
 /* Securely wipe sensitive memory in a way the compiler cannot optimize away. */
 static void secure_zero(void *ptr, size_t len) {
     if (!ptr || len == 0) {
@@ -556,7 +572,7 @@ static void populate_sandbox_mirror() {
     /* When g_in_sandbox_dir is set the process CWD is already inside the
      * sandbox mirror (e.g. /var/tmp/sandbox_xxx/mnt/d/.../myrepo).  Just ensure
      * the mirror directory exists; there's nothing to copy from the real FS
-     * because this directory doesn't exist on the real FS yet.            */
+     * because this directory doesn't exist on the real FS yet. */
     if (g_in_sandbox_dir) {
         return;
     }
@@ -643,7 +659,9 @@ static void populate_sandbox_mirror() {
             ssize_t n = readlinkat(real_fd, ent->d_name, target, sizeof(target) - 1);
             if (n > 0) {
                 target[n] = '\0';
-                symlinkat(target, mirror_fd, ent->d_name);
+                if (symlinkat(target, mirror_fd, ent->d_name) != 0) {
+                    // Best-effort mirror symlink creation (EEXIST is no-clobber)
+                }
             }
 
         } else if (S_ISREG(st.st_mode)) {
@@ -738,7 +756,7 @@ static const char *sandbox_virtual_path(const char *cwd) {
  * @brief Format shell prompt string using current working directory
  */
 static char *get_prompt() {
-    static char prompt[4608];
+    static char prompt[5200];
     char username[512];
     char hostname[512];
     char cwd[4096];
@@ -790,6 +808,12 @@ static constexpr int RL_BUF_SIZE = 4096;
 static constexpr int RL_UNDO_DEPTH = 64;
 static constexpr int RL_KILL_SIZE = 4096;
 
+static void write_stdout_best_effort(const void *buf, size_t len) {
+    if (write(STDOUT_FILENO, buf, len) < 0) {
+        // Best-effort terminal UI output
+    }
+}
+
 static void rl_cursor_fwd(int n) {
     if (n <= 0) {
         return;
@@ -798,7 +822,7 @@ static void rl_cursor_fwd(int n) {
     int slen = snprintf(seq, sizeof(seq), "\x1b[%dC", n);
     if (slen > 0) {
         size_t wlen = (size_t)slen < sizeof(seq) ? (size_t)slen : sizeof(seq) - 1;
-        write(STDOUT_FILENO, seq, wlen);
+        write_stdout_best_effort(seq, wlen);
     }
 }
 
@@ -810,7 +834,7 @@ static void rl_cursor_back(int n) {
     int slen = snprintf(seq, sizeof(seq), "\x1b[%dD", n);
     if (slen > 0) {
         size_t wlen = (size_t)slen < sizeof(seq) ? (size_t)slen : sizeof(seq) - 1;
-        write(STDOUT_FILENO, seq, wlen);
+        write_stdout_best_effort(seq, wlen);
     }
 }
 
@@ -899,9 +923,9 @@ static int utf8_str_width(const char *s, int byte_len) {
 /* Repaint buf[cur..len-1], blank extra cells (post-delete), move back. */
 static void rl_repaint_tail(const char *buf, int len, int cur) {
     if (len > cur) {
-        write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+        write_stdout_best_effort(buf + cur, (size_t)(len - cur));
     }
-    write(STDOUT_FILENO, "  ", 2);
+    write_stdout_best_effort("  ", 2);
     int cols = utf8_str_width(buf + cur, len - cur) + 2;
     rl_cursor_back(cols);
 }
@@ -961,8 +985,7 @@ static void rl_push_snap(const char *buf, int cur) {
         memmove(rl_undo, rl_undo + 1, (size_t)(RL_UNDO_DEPTH - 1) * sizeof(RLSnap));
         rl_undo_top = RL_UNDO_DEPTH - 1;
     }
-    strncpy(rl_undo[rl_undo_top].buf, buf, RL_BUF_SIZE - 1);
-    rl_undo[rl_undo_top].buf[RL_BUF_SIZE - 1] = '\0';
+    copy_str_trunc(rl_undo[rl_undo_top].buf, sizeof(rl_undo[rl_undo_top].buf), buf);
     rl_undo[rl_undo_top].cur = cur;
     ++rl_undo_top;
     rl_redo_top = 0; // new edit clears redo
@@ -972,14 +995,12 @@ static bool rl_undo_step(char *buf, int *len, int *cur) {
         return false;
     }
     if (rl_redo_top < RL_UNDO_DEPTH) {
-        strncpy(rl_redo_s[rl_redo_top].buf, buf, RL_BUF_SIZE - 1);
-        rl_redo_s[rl_redo_top].buf[RL_BUF_SIZE - 1] = '\0';
+        copy_str_trunc(rl_redo_s[rl_redo_top].buf, sizeof(rl_redo_s[rl_redo_top].buf), buf);
         rl_redo_s[rl_redo_top].cur = *cur;
         ++rl_redo_top;
     }
     --rl_undo_top;
-    strncpy(buf, rl_undo[rl_undo_top].buf, RL_BUF_SIZE - 1);
-    buf[RL_BUF_SIZE - 1] = '\0';
+    copy_str_trunc(buf, RL_BUF_SIZE, rl_undo[rl_undo_top].buf);
     *cur = rl_undo[rl_undo_top].cur;
     *len = (int)strlen(buf);
     return true;
@@ -989,14 +1010,12 @@ static bool rl_redo_step(char *buf, int *len, int *cur) {
         return false;
     }
     if (rl_undo_top < RL_UNDO_DEPTH) {
-        strncpy(rl_undo[rl_undo_top].buf, buf, RL_BUF_SIZE - 1);
-        rl_undo[rl_undo_top].buf[RL_BUF_SIZE - 1] = '\0';
+        copy_str_trunc(rl_undo[rl_undo_top].buf, sizeof(rl_undo[rl_undo_top].buf), buf);
         rl_undo[rl_undo_top].cur = *cur;
         ++rl_undo_top;
     }
     --rl_redo_top;
-    strncpy(buf, rl_redo_s[rl_redo_top].buf, RL_BUF_SIZE - 1);
-    buf[RL_BUF_SIZE - 1] = '\0';
+    copy_str_trunc(buf, RL_BUF_SIZE, rl_redo_s[rl_redo_top].buf);
     *cur = rl_redo_s[rl_redo_top].cur;
     *len = (int)strlen(buf);
     return true;
@@ -1184,14 +1203,14 @@ static char *readline_with_completion(const char *prompt) {
     rl_redo_top = 0;
 
     buf[0] = '\0';
-    printf("%s", prompt);
-    fflush(stdout);
 
     struct termios old_term, raw;
     int have_term = (tcgetattr(STDIN_FILENO, &old_term) == 0);
 
     if (!have_term) {
         // Non-interactive (pipe / script)
+        printf("%s", prompt);
+        fflush(stdout);
         if (fgets(buf, sizeof(buf), stdin) == nullptr) {
             return nullptr;
         }
@@ -1203,7 +1222,12 @@ static char *readline_with_completion(const char *prompt) {
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    /* Use TCSADRAIN (not TCSAFLUSH) and enter raw mode BEFORE printing the
+     * prompt so buffered user/PTY type-ahead is never discarded. */
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
+
+    printf("%s", prompt);
+    fflush(stdout);
 
 /* Snapshot before a destructive edit — batch by edit type so consecutive
  * inserts of the same type are one undo step (word-level granularity). */
@@ -1239,7 +1263,7 @@ static char *readline_with_completion(const char *prompt) {
                 tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
                 return nullptr;
             }
-            write(STDOUT_FILENO, "^C\n", 3);
+            write_stdout_best_effort("^C\n", 3);
             len = cur = 0;
             buf[0] = '\0';
             tab_cnt = 0;
@@ -1283,11 +1307,10 @@ static char *readline_with_completion(const char *prompt) {
                 const char *entry = history_get(nidx);
                 if (entry) {
                     if (hist_idx == -1) {
-                        strncpy(saved_line, buf, RL_BUF_SIZE - 1);
+                        copy_str_trunc(saved_line, sizeof(saved_line), buf);
                     }
                     hist_idx = nidx;
-                    strncpy(buf, entry, RL_BUF_SIZE - 1);
-                    buf[RL_BUF_SIZE - 1] = '\0';
+                    copy_str_trunc(buf, RL_BUF_SIZE, entry);
                     len = cur = (int)strlen(buf);
                     rl_repaint_full(prompt, buf, len, cur);
                 }
@@ -1422,7 +1445,7 @@ static char *readline_with_completion(const char *prompt) {
 
         // Ctrl+C: cancel line
         if (c == 3) {
-            write(STDOUT_FILENO, "^C\n", 3);
+            write_stdout_best_effort("^C\n", 3);
             len = cur = 0;
             buf[0] = '\0';
             tab_cnt = 0;
@@ -1499,7 +1522,7 @@ static char *readline_with_completion(const char *prompt) {
                 rl_kill_save(buf + cur, len - cur);
                 len = cur;
                 buf[len] = '\0';
-                write(STDOUT_FILENO, "\x1b[K", 3);
+                write_stdout_best_effort("\x1b[K", 3);
             }
             tab_cnt = 0;
             continue;
@@ -1507,7 +1530,7 @@ static char *readline_with_completion(const char *prompt) {
 
         // Ctrl+L — clear screen, redraw
         if (c == 12) {
-            write(STDOUT_FILENO, "\x1b[H\x1b[2J", 7); // cursor home + clear
+            write_stdout_best_effort("\x1b[H\x1b[2J", 7); // cursor home + clear
             printf("%s%.*s", prompt, len, buf);
             if (len > cur) {
                 int cols = utf8_str_width(buf + cur, len - cur);
@@ -1539,11 +1562,10 @@ static char *readline_with_completion(const char *prompt) {
             const char *entry = history_get(nidx);
             if (entry) {
                 if (hist_idx == -1) {
-                    strncpy(saved_line, buf, RL_BUF_SIZE - 1);
+                    copy_str_trunc(saved_line, sizeof(saved_line), buf);
                 }
                 hist_idx = nidx;
-                strncpy(buf, entry, RL_BUF_SIZE - 1);
-                buf[RL_BUF_SIZE - 1] = '\0';
+                copy_str_trunc(buf, RL_BUF_SIZE, entry);
                 len = cur = (int)strlen(buf);
                 rl_repaint_full(prompt, buf, len, cur);
             }
@@ -1595,7 +1617,7 @@ static char *readline_with_completion(const char *prompt) {
                 memcpy(buf + cur, rl_kill, (size_t)kl);
                 len += kl;
                 buf[len] = '\0';
-                write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+                write_stdout_best_effort(buf + cur, (size_t)(len - cur));
                 int back_cols = utf8_str_width(buf + cur + kl, len - cur - kl);
                 rl_cursor_back(back_cols);
                 cur += kl;
@@ -1665,11 +1687,9 @@ static char *readline_with_completion(const char *prompt) {
                     }
                     memcpy(dir_part, pfx, dl);
                     dir_part[dl] = '\0';
-                    strncpy(base_part, slash + 1, RL_BUF_SIZE - 1);
-                    base_part[RL_BUF_SIZE - 1] = '\0';
+                    copy_str_trunc(base_part, sizeof(base_part), slash + 1);
                 } else {
-                    strncpy(base_part, pfx, RL_BUF_SIZE - 1);
-                    base_part[RL_BUF_SIZE - 1] = '\0';
+                    copy_str_trunc(base_part, sizeof(base_part), pfx);
                 }
 
                 // Collect matching directory entries
@@ -1706,7 +1726,7 @@ static char *readline_with_completion(const char *prompt) {
                             cand[RL_BUF_SIZE - 1] = '\0';
                         }
                         // Append '/' for directories
-                        char full[RL_BUF_SIZE];
+                        char full[RL_BUF_SIZE + 260];
                         snprintf(full, sizeof(full), "%s/%s", dir_part, ent->d_name);
                         struct stat st;
                         if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -1734,7 +1754,7 @@ static char *readline_with_completion(const char *prompt) {
 
                 if (nmatch == 0) {
                     // No matches — just ring the bell
-                    write(STDOUT_FILENO, "\a", 1);
+                    write_stdout_best_effort("\a", 1);
                     tab_cnt = 0;
                     continue;
                 }
@@ -1765,7 +1785,7 @@ static char *readline_with_completion(const char *prompt) {
                             int nc2 = ws + bl;
                             int back_cols1 = utf8_str_width(buf + ws, cur - ws);
                             rl_cursor_back(back_cols1);
-                            write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
+                            write_stdout_best_effort(buf + ws, (size_t)(len - ws));
                             int back_cols2 = utf8_str_width(buf + nc2, len - nc2);
                             rl_cursor_back(back_cols2);
                             cur = nc2;
@@ -1883,8 +1903,7 @@ static char *readline_with_completion(const char *prompt) {
                         }
                     } else {
                         /* Look at the argument in the same position as cursor
-                         * Simple heuristic: match ANY token in the cmd line
-                         */
+                         * Simple heuristic: match ANY token in the cmd line */
                         char line_copy[RL_BUF_SIZE];
                         strncpy(line_copy, hcmd, RL_BUF_SIZE - 1);
                         line_copy[RL_BUF_SIZE - 1] = '\0';
@@ -1922,7 +1941,7 @@ static char *readline_with_completion(const char *prompt) {
                 buf[cur] = saved_ch;
 
                 if (ncands == 0) {
-                    write(STDOUT_FILENO, "\a", 1); // bell — no match
+                    write_stdout_best_effort("\a", 1); // bell — no match
                     tab_cnt = 0;
                     continue;
                 }
@@ -1951,7 +1970,7 @@ static char *readline_with_completion(const char *prompt) {
                         int new_cur = ws + bl;
                         int back_cols1 = utf8_str_width(buf + ws, cur - ws);
                         rl_cursor_back(back_cols1);
-                        write(STDOUT_FILENO, buf + ws, (size_t)(len - ws));
+                        write_stdout_best_effort(buf + ws, (size_t)(len - ws));
                         int back_cols2 = utf8_str_width(buf + new_cur, len - new_cur);
                         rl_cursor_back(back_cols2);
                         cur = new_cur;
@@ -2040,7 +2059,7 @@ static char *readline_with_completion(const char *prompt) {
             memcpy(buf + cur, mb_char, (size_t)char_len);
             len += char_len;
             buf[len] = '\0';
-            write(STDOUT_FILENO, buf + cur, (size_t)(len - cur));
+            write_stdout_best_effort(buf + cur, (size_t)(len - cur));
             int back_cols = utf8_str_width(buf + cur + char_len, len - cur - char_len);
             rl_cursor_back(back_cols);
             cur += char_len;
@@ -2141,8 +2160,8 @@ static void view_state_to_opts(const PendingViewState *vs, PendingFilterSort *ou
     if (!vs) {
         return;
     }
-    out->path_filter = (vs->path_filter[0] != '\0') ? vs->path_filter : nullptr;
-    out->name_filter = (vs->name_filter[0] != '\0') ? vs->name_filter : nullptr;
+    out->path_filter = vs->path_filter[0] != '\0' ? vs->path_filter : nullptr;
+    out->name_filter = vs->name_filter[0] != '\0' ? vs->name_filter : nullptr;
     out->status_mask = vs->status_mask;
     out->sort_by = vs->sort_by;
     out->sort_desc = vs->sort_desc ? 1 : 0;
@@ -2366,16 +2385,16 @@ static bool parse_pending_cli_opts(const char *arg, PendingViewState *vs,
             }
             snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
         } else if (strncmp(tok, "--path=", 7) == 0) {
-            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", tok + 7);
+            copy_str_trunc(vs->path_filter, sizeof(vs->path_filter), tok + 7);
         } else if (strcmp(tok, "--name") == 0 || strcmp(tok, "-n") == 0) {
             char val[256];
             if (!next_cli_token(&cur, val, sizeof(val))) {
                 fprintf(stderr, "error: %s requires a filename pattern\n", tok);
                 return false;
             }
-            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
+            copy_str_trunc(vs->name_filter, sizeof(vs->name_filter), val);
         } else if (strncmp(tok, "--name=", 7) == 0) {
-            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", tok + 7);
+            copy_str_trunc(vs->name_filter, sizeof(vs->name_filter), tok + 7);
         } else if (strcmp(tok, "--status") == 0) {
             char val[128];
             if (!next_cli_token(&cur, val, sizeof(val))) {
@@ -2485,11 +2504,11 @@ static int handle_interactive_filter_sort_cmd(const char *p, PendingViewState *v
     // Filter by path: "fp <expr>", "f path <expr>", "filter path <expr>"
     const char *val = nullptr;
     if (strcmp(p, "fp") == 0 || strncmp(p, "fp ", 3) == 0) {
-        val = (p[2] == ' ') ? p + 3 : "";
+        val = p[2] == ' ' ? p + 3 : "";
     } else if (strcmp(p, "f path") == 0 || strncmp(p, "f path ", 7) == 0) {
-        val = (p[6] == ' ') ? p + 7 : "";
+        val = p[6] == ' ' ? p + 7 : "";
     } else if (strcmp(p, "filter path") == 0 || strncmp(p, "filter path ", 12) == 0) {
-        val = (p[11] == ' ') ? p + 12 : "";
+        val = p[11] == ' ' ? p + 12 : "";
     }
     if (val != nullptr) {
         while (*val == ' ' || *val == '\t') {
@@ -2501,11 +2520,11 @@ static int handle_interactive_filter_sort_cmd(const char *p, PendingViewState *v
 
     // Filter by filename: "fn <expr>", "f name <expr>", "filter name <expr>"
     if (strcmp(p, "fn") == 0 || strncmp(p, "fn ", 3) == 0) {
-        val = (p[2] == ' ') ? p + 3 : "";
+        val = p[2] == ' ' ? p + 3 : "";
     } else if (strcmp(p, "f name") == 0 || strncmp(p, "f name ", 7) == 0) {
-        val = (p[6] == ' ') ? p + 7 : "";
+        val = p[6] == ' ' ? p + 7 : "";
     } else if (strcmp(p, "filter name") == 0 || strncmp(p, "filter name ", 12) == 0) {
-        val = (p[11] == ' ') ? p + 12 : "";
+        val = p[11] == ' ' ? p + 12 : "";
     }
     if (val != nullptr) {
         while (*val == ' ' || *val == '\t') {
@@ -2517,11 +2536,11 @@ static int handle_interactive_filter_sort_cmd(const char *p, PendingViewState *v
 
     // Filter by status: "fs <status>", "f status <status>", "filter status <status>"
     if (strcmp(p, "fs") == 0 || strncmp(p, "fs ", 3) == 0) {
-        val = (p[2] == ' ') ? p + 3 : "";
+        val = p[2] == ' ' ? p + 3 : "";
     } else if (strcmp(p, "f status") == 0 || strncmp(p, "f status ", 9) == 0) {
-        val = (p[8] == ' ') ? p + 9 : "";
+        val = p[8] == ' ' ? p + 9 : "";
     } else if (strcmp(p, "filter status") == 0 || strncmp(p, "filter status ", 14) == 0) {
-        val = (p[13] == ' ') ? p + 14 : "";
+        val = p[13] == ' ' ? p + 14 : "";
     }
     if (val != nullptr) {
         while (*val == ' ' || *val == '\t') {
@@ -2808,7 +2827,7 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
 
     printf("%s", prompt);
     fflush(stdout);
@@ -2823,7 +2842,7 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
         unsigned char c = 0;
         ssize_t nr = read(STDIN_FILENO, &c, 1);
         if (nr < 0 && errno == EINTR) {
-            write(STDOUT_FILENO, "^C\n", 3);
+            write_stdout_best_effort("^C\n", 3);
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
             return false;
         }
@@ -2842,7 +2861,7 @@ static bool read_interactive_line(const char *prompt, char *out, size_t out_sz,
             return true;
         }
         if (c == 3) { /* Ctrl+C */
-            write(STDOUT_FILENO, "^C\n", 3);
+            write_stdout_best_effort("^C\n", 3);
             tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_term);
             return false;
         }
@@ -3147,7 +3166,7 @@ typedef struct {
 } PagerLine;
 
 /**
- *  @brief Display diff text in a built-in interactive scrollable pager when output
+ * @brief Display diff text in a built-in interactive scrollable pager when output
  * exceeds the terminal viewport. Supports Up/Down/Left/Right, PgUp/PgDn,
  * Home/End, j/k/h/l/g/G, and q/Esc to return.
  */
@@ -3233,7 +3252,7 @@ static void display_text_with_pager(const char *buf, size_t len) {
     raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    tcsetattr(STDIN_FILENO, TCSADRAIN, &raw);
 
     // Switch to alternate screen buffer and hide cursor
     fputs("\x1b[?1049h\x1b[?25l", stdout);
@@ -3554,8 +3573,7 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
                     memmove(inspect_hist, inspect_hist + 1, 31 * sizeof(inspect_hist[0]));
                     inspect_hist_cnt = 31;
                 }
-                strncpy(inspect_hist[inspect_hist_cnt], p, sizeof(inspect_hist[0]) - 1);
-                inspect_hist[inspect_hist_cnt][sizeof(inspect_hist[0]) - 1] = '\0';
+                copy_str_trunc(inspect_hist[inspect_hist_cnt], sizeof(inspect_hist[0]), p);
                 ++inspect_hist_cnt;
             }
 
@@ -3691,8 +3709,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                 memmove(hist, hist + 1, 31 * sizeof(hist[0]));
                 hist_cnt = 31;
             }
-            strncpy(hist[hist_cnt], p, sizeof(hist[0]) - 1);
-            hist[hist_cnt][sizeof(hist[0]) - 1] = '\0';
+            copy_str_trunc(hist[hist_cnt], sizeof(hist[0]), p);
             ++hist_cnt;
         }
         if (strcmp(p, "q") == 0 || strcmp(p, "quit") == 0) {
@@ -4203,8 +4220,8 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
                     tok = strtok_r(nullptr, " \t,", &sp);
                 }
             } else if (view_n > 0) {
-                char spec_copy[256];
-                snprintf(spec_copy, sizeof(spec_copy), "%s", remainder);
+                char spec_copy[sizeof(remainder)];
+                copy_str_trunc(spec_copy, sizeof(spec_copy), remainder);
                 char *sp = nullptr;
                 char *tok = strtok_r(spec_copy, " \t,", &sp);
                 while (tok) {
@@ -4333,8 +4350,8 @@ static void builtin_rollback(const char *arg) {
             }
             if (g_in_sandbox_dir) {
                 const char *home = getenv("HOME");
-                if (home) {
-                    chdir(home);
+                if (home && chdir(home) != 0) {
+                    // Best-effort return to $HOME
                 }
                 g_in_sandbox_dir = false;
             }
@@ -4468,8 +4485,112 @@ static void builtin_savepoint(const char *arg) {
 }
 
 /**
+ * @brief Open a shell output redirection target (`>` or `>>`), performing a safe
+ * OverlayFS copy-up on Tier-2 (LD_PRELOAD) hosts where open() executes in the
+ * shell process before execvp() loads the preload library.
+ */
+static int open_redir_write(const char *path, int flags, mode_t mode) {
+    int fd = open(path, flags, mode);
+    if (fd >= 0 || errno != EACCES || g_strict_mode) {
+        return fd;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        errno = EACCES;
+        return -1;
+    }
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd < 0) {
+        errno = EACCES;
+        return -1;
+    }
+    char tmp[4224];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.sb_redir_%d", path, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        close(rfd);
+        errno = EACCES;
+        return -1;
+    }
+    int wfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                   (st.st_mode & 0777) | 0600);
+    if (wfd < 0) {
+        close(rfd);
+        errno = EACCES;
+        return -1;
+    }
+    char buf[8192];
+    ssize_t nr;
+    bool ok = true;
+    while ((nr = read(rfd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < nr) {
+            ssize_t nw = write(wfd, buf + off, (size_t)(nr - off));
+            if (nw <= 0) {
+                if (nw < 0 && errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            off += nw;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    if (nr < 0) {
+        ok = false;
+    }
+    close(rfd);
+    close(wfd);
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        errno = EACCES;
+        return -1;
+    }
+    return open(path, flags, mode);
+}
+
+/**
  * @brief Execute pipeline of commands connected by pipes
  */
+static void exec_command_with_env(char *const *args) {
+    if (!args || !args[0]) {
+        _exit(EXIT_SUCCESS);
+    }
+    int idx = 0;
+    while (args[idx] != nullptr) {
+        const char *eq = strchr(args[idx], '=');
+        if (!eq || eq == args[idx] || (!isalpha((unsigned char)args[idx][0]) && args[idx][0] != '_')) {
+            break;
+        }
+        bool valid_key = true;
+        for (const char *p = args[idx] + 1; p < eq; ++p) {
+            if (!isalnum((unsigned char)*p) && *p != '_') {
+                valid_key = false;
+                break;
+            }
+        }
+        if (!valid_key) {
+            break;
+        }
+        size_t klen = (size_t)(eq - args[idx]);
+        char key[256];
+        if (klen < sizeof(key)) {
+            memcpy(key, args[idx], klen);
+            key[klen] = '\0';
+            setenv(key, eq + 1, 1);
+        }
+        ++idx;
+    }
+    if (!args[idx]) {
+        _exit(EXIT_SUCCESS);
+    }
+    execvp(args[idx], args + idx);
+    perror("execvp");
+    _exit(EXIT_FAILURE);
+}
+
 static void execute_pipeline(Command *first) {
     // Count commands in the pipeline
     int n = 0;
@@ -4540,7 +4661,7 @@ static void execute_pipeline(Command *first) {
             close(fd);
         }
         if (first->redir_append) {
-            int fd = open(first->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
+            int fd = open_redir_write(first->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
             if (fd == -1) {
                 perror(first->redir_append);
                 _exit(EXIT_FAILURE);
@@ -4548,7 +4669,7 @@ static void execute_pipeline(Command *first) {
             dup2(fd, STDOUT_FILENO);
             close(fd);
         } else if (first->redir_out) {
-            int fd = open(first->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            int fd = open_redir_write(first->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (fd == -1) {
                 perror(first->redir_out);
                 _exit(EXIT_FAILURE);
@@ -4557,9 +4678,7 @@ static void execute_pipeline(Command *first) {
             close(fd);
         }
 
-        execvp(first->args[0], (char *const *)first->args);
-        perror("execvp");
-        _exit(EXIT_FAILURE);
+        exec_command_with_env((char *const *)first->args);
     }
 
     /* Multi-stage pipeline (n > 1): allocate pipes and fork each stage
@@ -4629,7 +4748,7 @@ static void execute_pipeline(Command *first) {
                 close(fd);
             }
             if (cmd->redir_append) {
-                int fd = open(cmd->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
+                int fd = open_redir_write(cmd->redir_append, O_WRONLY | O_CREAT | O_APPEND, 0666);
                 if (fd == -1) {
                     perror(cmd->redir_append);
                     _exit(EXIT_FAILURE);
@@ -4637,7 +4756,7 @@ static void execute_pipeline(Command *first) {
                 dup2(fd, STDOUT_FILENO);
                 close(fd);
             } else if (cmd->redir_out) {
-                int fd = open(cmd->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                int fd = open_redir_write(cmd->redir_out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 if (fd == -1) {
                     perror(cmd->redir_out);
                     _exit(EXIT_FAILURE);
@@ -4646,9 +4765,7 @@ static void execute_pipeline(Command *first) {
                 close(fd);
             }
 
-            execvp(cmd->args[0], (char *const *)cmd->args);
-            perror("execvp");
-            _exit(EXIT_FAILURE);
+            exec_command_with_env((char *const *)cmd->args);
         }
     }
 
@@ -4719,10 +4836,200 @@ static void init_gui_env() {
         }
     }
 
-    /* PulseAudio / Audio server */
+    // PulseAudio / Audio server
     if (!getenv("PULSE_SERVER") && access("/mnt/wslg/PulseServer", F_OK) == 0) {
         setenv("PULSE_SERVER", "unix:/mnt/wslg/PulseServer", 1);
     }
+}
+
+static bool is_safe_apparmor_path(const char *path) {
+    if (!path || path[0] != '/') {
+        return false;
+    }
+    for (const char *p = path; *p != '\0'; ++p) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7f || ch == '"' || ch == '\'' || ch == '{' || ch == '}' || ch == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_unpriv_ping_disabled() {
+    FILE *f = fopen("/proc/sys/net/ipv4/ping_group_range", "re");
+    if (!f) {
+        return false;
+    }
+    long lo = 0;
+    long hi = 0;
+    int n = fscanf(f, "%ld %ld", &lo, &hi);
+    fclose(f);
+    return n == 2 && lo > hi;
+}
+
+static void enable_unpriv_ping_with_sudo() {
+    if (!is_unpriv_ping_disabled()) {
+        return;
+    }
+    static constexpr char SYSCTL_LINE[] = "net.ipv4.ping_group_range = 0 2147483647\n";
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[1]);
+            if (dup2(pfd[0], STDIN_FILENO) < 0) {
+                _exit(126);
+            }
+            close(pfd[0]);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                close(devnull);
+            }
+            char *tee_argv[] = {"sudo", "-n", "tee", "/etc/sysctl.d/99-sandboxshell-ping.conf", nullptr};
+            execvp("sudo", tee_argv);
+            _exit(127);
+        }
+        close(pfd[0]);
+        if (pid > 0) {
+            size_t len = sizeof(SYSCTL_LINE) - 1;
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = write(pfd[1], SYSCTL_LINE + off, len - off);
+                if (w < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                off += (size_t)w;
+            }
+            close(pfd[1]);
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+        } else {
+            close(pfd[1]);
+        }
+    }
+
+    pid_t pid2 = fork();
+    if (pid2 == 0) {
+        char *sys_argv[] = {"sudo", "-n", "sysctl", "-q", "-w", "net.ipv4.ping_group_range=0 2147483647", nullptr};
+        execvp("sudo", sys_argv);
+        _exit(127);
+    }
+    if (pid2 > 0) {
+        int st2 = 0;
+        while (waitpid(pid2, &st2, 0) < 0 && errno == EINTR) {
+        }
+    }
+}
+
+static bool install_ubuntu_apparmor_profile(const char *self_exe) {
+    if (!is_safe_apparmor_path(self_exe)) {
+        fprintf(stderr, "sandboxshell: binary path contains characters unsafe for AppArmor profile: %s\n", self_exe);
+        return false;
+    }
+
+    char profile[5120];
+    int plen = snprintf(profile, sizeof(profile),
+                        "abi <abi/4.0>,\n"
+                        "include <tunables/global>\n\n"
+                        "profile sandboxshell \"%s\" flags=(unconfined) {\n"
+                        "  userns,\n"
+                        "}\n",
+                        self_exe);
+    if (plen <= 0 || (size_t)plen >= sizeof(profile)) {
+        return false;
+    }
+
+    /* Validate sudo credentials on the real TTY before piping profile bytes */
+    pid_t pid_auth = fork();
+    if (pid_auth < 0) {
+        perror("fork");
+        return false;
+    }
+    if (pid_auth == 0) {
+        char *auth_argv[] = {"sudo", "-v", nullptr};
+        execvp("sudo", auth_argv);
+        _exit(127);
+    }
+    int auth_status = 0;
+    while (waitpid(pid_auth, &auth_status, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(auth_status) || WEXITSTATUS(auth_status) != 0) {
+        return false;
+    }
+
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        perror("pipe");
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        close(pfd[0]);
+        close(pfd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        close(pfd[1]);
+        if (dup2(pfd[0], STDIN_FILENO) < 0) {
+            _exit(126);
+        }
+        close(pfd[0]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+        }
+        char *tee_argv[] = {"sudo", "-n", "tee", "/etc/apparmor.d/sandboxshell", nullptr};
+        execvp("sudo", tee_argv);
+        _exit(127);
+    }
+
+    close(pfd[0]);
+    size_t off = 0;
+    while (off < (size_t)plen) {
+        ssize_t w = write(pfd[1], profile + off, (size_t)plen - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(pfd[1]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (off != (size_t)plen || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return false;
+    }
+
+    pid_t pid2 = fork();
+    if (pid2 < 0) {
+        perror("fork");
+        return false;
+    }
+    if (pid2 == 0) {
+        char *aa_argv[] = {"sudo", "-n", "apparmor_parser", "-r", "/etc/apparmor.d/sandboxshell", nullptr};
+        execvp("sudo", aa_argv);
+        _exit(127);
+    }
+    int status2 = 0;
+    while (waitpid(pid2, &status2, 0) < 0 && errno == EINTR) {
+    }
+    if (!WIFEXITED(status2) || WEXITSTATUS(status2) != 0) {
+        return false;
+    }
+    enable_unpriv_ping_with_sudo();
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -4791,9 +5098,60 @@ int main(int argc, char **argv) {
      * fork() to apply the isolation.  Never returns nullptr.
      */
     g_container = Container_create(Sandbox_get_root(g_sandbox));
+    if (g_container && !g_container->can_newns) {
+        char self_exe[4096] = "/path/to/sandboxshell";
+        ssize_t elen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
+        if (elen > 0 && (size_t)elen < sizeof(self_exe)) {
+            self_exe[elen] = '\0';
+        }
+        if (g_container->apparmor_userns_restricted) {
+            fprintf(stderr,
+                    "sandboxshell: ERROR — Ubuntu AppArmor (kernel.apparmor_restrict_unprivileged_userns=1) "
+                    "is blocking unprivileged user/mount namespaces.\n"
+                    "  Refusing to start un-isolated (running commands without OverlayFS would modify your real host!).\n");
+            if (!g_strict_mode && isatty(STDIN_FILENO)) {
+                printf("Install AppArmor profile%s for '%s' now via sudo and restart? (y/N): ",
+                       is_unpriv_ping_disabled() ? " & enable unprivileged ICMP ping" : "",
+                       self_exe);
+                fflush(stdout);
+                char ans[16] = {0};
+                if (fgets(ans, sizeof(ans), stdin) != nullptr && (ans[0] == 'y' || ans[0] == 'Y')) {
+                    if (install_ubuntu_apparmor_profile(self_exe)) {
+                        printf("AppArmor profile installed at /etc/apparmor.d/sandboxshell. Restarting sandboxshell...\n");
+                        fflush(stdout);
+                        Container_destroy(g_container);
+                        Sandbox_destroy(g_sandbox);
+                        execv(self_exe, argv);
+                        perror("execv");
+                        return EXIT_FAILURE;
+                    }
+                    fprintf(stderr, "sandboxshell: failed to install AppArmor profile automatically.\n");
+                }
+            }
+            fprintf(stderr,
+                    "  To enable full sandbox isolation manually:\n"
+                    "    printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\n\\n"
+                    "profile sandboxshell \"%s\" flags=(unconfined) {\\n  userns,\\n}\\n' "
+                    "| sudo tee /etc/apparmor.d/sandboxshell >/dev/null\n"
+                    "    sudo apparmor_parser -r /etc/apparmor.d/sandboxshell\n"
+                    "  (Or temporarily: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)\n",
+                    self_exe);
+        } else {
+            fprintf(stderr,
+                    "sandboxshell: ERROR — Linux mount namespaces are unavailable; "
+                    "refusing to start un-isolated.\n");
+        }
+        Container_destroy(g_container);
+        Sandbox_destroy(g_sandbox);
+        return EXIT_FAILURE;
+    }
     if (g_strict_mode) {
         Container_set_strict(g_container, 1);
         printf("sandboxshell: strict/untrusted mode enabled (no-net, PID/IPC/mount isolation, seccomp, sensitive paths masked)\n");
+    } else if (g_container) {
+        for (int i = 0; i < g_sandbox->allowed_write_count; ++i) {
+            Container_add_allow_write(g_container, g_sandbox->allowed_writes[i]);
+        }
     }
 
     // Transaction log
@@ -5094,7 +5452,7 @@ int main(int argc, char **argv) {
                     if (!target) {
                         fprintf(stderr, "cd: HOME not set\n");
                         // advance past any pipe chain
-                        while (cmd->next && cmd->next->argc > 0) {
+                        while (cmd->pipe_to_next && cmd->next && cmd->next->argc > 0) {
                             cmd = cmd->next;
                         }
                         cmd = cmd->next;
@@ -5112,9 +5470,9 @@ int main(int argc, char **argv) {
                         char cwd_buf[4096];
                         if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr) {
                             const char *virt_cwd = g_in_sandbox_dir ? sandbox_virtual_path(cwd_buf) : cwd_buf;
-                            char virt_target[4096];
+                            char virt_target[8192];
                             if (target[0] == '/') {
-                                snprintf(virt_target, sizeof(virt_target), "%s", target);
+                                copy_str_trunc(virt_target, sizeof(virt_target), target);
                             } else {
                                 snprintf(virt_target, sizeof(virt_target), "%s/%s", virt_cwd, target);
                             }
@@ -5131,7 +5489,7 @@ int main(int argc, char **argv) {
 
                             // 2. Check OverlayFS upper directory: <sandbox_root>/upper<virt_target>
                             if (!fallback) {
-                                char upper_target[8192];
+                                char upper_target[12288];
                                 snprintf(upper_target, sizeof(upper_target), "%s/upper%s", Sandbox_get_root(g_sandbox), virt_target);
                                 if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
                                     chdir(upper_target) == 0) {
@@ -5143,7 +5501,7 @@ int main(int argc, char **argv) {
 
                             // 3. Check sandbox mirror directory: <sandbox_root><virt_target>
                             if (!fallback) {
-                                char mirror_target[8192];
+                                char mirror_target[12288];
                                 snprintf(mirror_target, sizeof(mirror_target), "%s%s", Sandbox_get_root(g_sandbox), virt_target);
                                 if (stat(mirror_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
                                     chdir(mirror_target) == 0) {
@@ -5181,7 +5539,7 @@ int main(int argc, char **argv) {
                     populate_sandbox_mirror();
                 }
                 // cd swallows the entire pipe chain if any (cd | foo is nonsense)
-                while (cmd->next && cmd->next->argc > 0) {
+                while (cmd->pipe_to_next && cmd->next && cmd->next->argc > 0) {
                     cmd = cmd->next;
                 }
             } else if (strcmp(cmd->args[0], "export") == 0) {
@@ -5204,14 +5562,14 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-                while (cmd->next && cmd->next->argc > 0) {
+                while (cmd->pipe_to_next && cmd->next && cmd->next->argc > 0) {
                     cmd = cmd->next;
                 }
             } else if (strcmp(cmd->args[0], "unset") == 0) {
                 for (int i = 1; i < cmd->argc; ++i) {
                     unsetenv(cmd->args[i]);
                 }
-                while (cmd->next && cmd->next->argc > 0) {
+                while (cmd->pipe_to_next && cmd->next && cmd->next->argc > 0) {
                     cmd = cmd->next;
                 }
             } else if (cmd->argc == 1 && strchr(cmd->args[0], '=') != nullptr && cmd->args[0][0] != '=') {
@@ -5224,17 +5582,17 @@ int main(int argc, char **argv) {
                     name[nlen] = '\0';
                     setenv(name, eq + 1, 1);
                 }
-                while (cmd->next && cmd->next->argc > 0) {
+                while (cmd->pipe_to_next && cmd->next && cmd->next->argc > 0) {
                     cmd = cmd->next;
                 }
             } else {
-                /* Collect the pipeline starting at this node, stopping
-                 * at a node with argc == 0 (semicolon-introduced) or nullptr. */
+                /* Collect the pipeline starting at this node, stopping at a
+                 * sequential separator (pipe_to_next == false) or nullptr. */
                 Command *pipe_head = cmd;
 
                 // Find the last node in this pipeline
                 Command *pipe_end = pipe_head;
-                while (pipe_end->next && pipe_end->next->argc > 0) {
+                while (pipe_end->pipe_to_next && pipe_end->next && pipe_end->next->argc > 0) {
                     pipe_end = pipe_end->next;
                 }
 
