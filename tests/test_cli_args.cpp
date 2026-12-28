@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include "cli_args.h"
+#include "config.h"
 
 namespace {
 
