@@ -10,8 +10,8 @@
 #include "parser.h"
 #include "cli_args.h"
 #include "sandbox.h"
-#include "container.h"
 #include "transaction.h"
+#include "container.h"
 #include "autocomplete.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -29,9 +29,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#ifdef __linux__
-    #include <sys/vfs.h>
-#endif
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -39,9 +37,6 @@
 
 /** Global active filesystem sandbox instance */
 static Sandbox *g_sandbox = nullptr;
-
-/** Global transaction journal tracking mutations for commit and rollback */
-static TransactionLog *g_txlog = nullptr;
 
 /** Global prefix-trie autocomplete engine populated from $PATH & shell history */
 static Autocomplete *g_autocomplete = nullptr;
@@ -89,20 +84,6 @@ static void secure_zero(void *ptr, size_t len) {
 #endif
 }
 
-/* Safe integer parsing helper replacing atoi(). */
-static int parse_int_safe(const char *s, int fallback) {
-    if (!s || *s == '\0') {
-        return fallback;
-    }
-    errno = 0;
-    char *end = nullptr;
-    long val = strtol(s, &end, 10);
-    if (end == s || errno == ERANGE || val < INT_MIN || val > INT_MAX) {
-        return fallback;
-    }
-    return (int)val;
-}
-
 /**
  * @brief Safe replacement for obsolete getpass(3) using termios ECHO suppression.
  */
@@ -117,7 +98,7 @@ static int read_password_prompt(const char *prompt, char *out, size_t out_sz) {
     }
 
     struct termios saved_tc;
-    int has_tc = (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_tc) == 0);
+    int has_tc = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_tc) == 0;
     if (has_tc) {
         struct termios noecho = saved_tc;
         noecho.c_lflag |= ICANON;
@@ -142,39 +123,7 @@ static int read_password_prompt(const char *prompt, char *out, size_t out_sz) {
 static void populate_sandbox_mirror();
 
 /**
- * @brief Automatically commit staged changes after command execution.
- */
-static void auto_commit_run() {
-    if (!g_auto_commit_enabled || !g_sandbox || g_auto_commit_password[0] == '\0') {
-        return;
-    }
-
-    struct passwd const *pw = getpwuid(getuid());
-    if (!pw) {
-        return;
-    }
-
-    populate_sandbox_mirror();
-    int committed = Sandbox_commit(g_sandbox, pw->pw_name, g_auto_commit_password);
-    if (committed > 0) {
-        printf("[auto-commit] Committed %d file(s) to real filesystem.\n", committed);
-        if (g_txlog) {
-            TransactionLog_rollback(g_txlog);
-        }
-        populate_sandbox_mirror();
-    } else if (committed == SB_COMMIT_ERR_BUSY) {
-        fprintf(stderr, "[auto-commit] Skipped: another sandbox session is currently committing.\n");
-    } else if (committed == SB_COMMIT_ERR_CONFLICT) {
-        fprintf(stderr, "[auto-commit] Aborted: concurrent host conflict detected.\n");
-    } else if (committed == SB_COMMIT_ERR_IO) {
-        fprintf(stderr, "[auto-commit] Failed: I/O error (all changes rolled back atomically).\n");
-    } else if (committed == SB_COMMIT_ERR_PERM) {
-        fprintf(stderr, "[auto-commit] Failed: root privileges required for system paths (sudo failed).\n");
-    }
-}
-
-/**
- * Flag set to 1 when the parent shell has cd'd into a path that exists
+ * @brief Flag set to 1 when the parent shell has cd'd into a path that exists
  * solely within the sandbox mirror (e.g. following git clone in sandbox).
  */
 static bool g_in_sandbox_dir = false;
@@ -786,6 +735,8 @@ static char *get_prompt() {
 
     if (g_strict_mode) {
         snprintf(prompt, sizeof(prompt), "[strict %s@%s %s]> ", username, hostname, cwd);
+    } else if (g_auto_commit_enabled) {
+        snprintf(prompt, sizeof(prompt), "[ac %s@%s %s]> ", username, hostname, cwd);
     } else {
         snprintf(prompt, sizeof(prompt), "[%s@%s %s]> ", username, hostname, cwd);
     }
@@ -1120,7 +1071,7 @@ static RLKey rl_parse_escape() {
 
         // ESC [ <n> ~
         if (fin == '~') {
-            int n = parse_int_safe(param, -1);
+            int n = parser_parse_int_safe(param, -1);
             switch (n) {
             case 1:
             case 7:
@@ -1141,7 +1092,7 @@ static RLKey rl_parse_escape() {
         if (fin == 'C' || fin == 'D' || fin == 'A' || fin == 'B') {
             char *sc = strchr(param, ';');
             if (sc) {
-                int mod = parse_int_safe(sc + 1, -1);
+                int mod = parser_parse_int_safe(sc + 1, -1);
                 // mod: 2=Shift 3=Alt 5=Ctrl 6=Shift+Ctrl 7=Alt+Ctrl
                 if (mod == 5 || mod == 6 || mod == 7) {
                     if (fin == 'C') {
@@ -1799,7 +1750,7 @@ static char *readline_with_completion(const char *prompt) {
                 } else {
                     // Second Tab — list candidates in columns
                     const char *cols_env = getenv("COLUMNS");
-                    int term_w = cols_env ? parse_int_safe(cols_env, 80) : 80;
+                    int term_w = cols_env ? parser_parse_int_safe(cols_env, 80) : 80;
                     if (term_w <= 0) {
                         term_w = 80;
                     }
@@ -1930,16 +1881,14 @@ static char *readline_with_completion(const char *prompt) {
                         if (!ALREADY_HAVE(tresults[ti])) {
                             PUSH_CAND(strdup(tresults[ti]));
                         }
-                        free(tresults[ti]);
                     }
-                    free(tresults);
+                    Autocomplete_free_results(tresults, tcount);
                 }
 
 #undef PUSH_CAND
 #undef ALREADY_HAVE
 
                 buf[cur] = saved_ch;
-
                 if (ncands == 0) {
                     write_stdout_best_effort("\a", 1); // bell — no match
                     tab_cnt = 0;
@@ -1982,7 +1931,7 @@ static char *readline_with_completion(const char *prompt) {
                     if (tab_cnt >= 2) {
                         // List candidates in columns
                         const char *cols_env = getenv("COLUMNS");
-                        int term_w = cols_env ? parse_int_safe(cols_env, 80) : 80;
+                        int term_w = cols_env ? parser_parse_int_safe(cols_env, 80) : 80;
                         if (term_w <= 0) {
                             term_w = 80;
                         }
@@ -2079,59 +2028,6 @@ static char *readline_with_completion(const char *prompt) {
  * Built-in: commit staged changes with interactive file selection and authentication
  */
 
-/**
- * @brief Parse a selection token ("3", "2-5", "+3", "+2-5", "-3", "-2-5", "!3").
- * @param tok      Token string.
- * @param sel      Selection array (1 = selected, 0 = unselected).
- * @param n        Total number of entries.
- * @param out_mode Receives 0 for direct select, +1 for explicit add (+), -1 for explicit remove (-/!).
- * @return true on valid token, false on invalid input.
- */
-static bool parse_selection_token(const char *tok, int *sel, int n, int *out_mode) {
-    if (!tok || *tok == '\0') {
-        return false;
-    }
-    int mode = 0;
-    if (*tok == '+') {
-        mode = 1;
-        ++tok;
-    } else if (*tok == '-' || *tok == '!') {
-        mode = -1;
-        ++tok;
-    }
-    if (out_mode) {
-        *out_mode = mode;
-    }
-    if (*tok == '\0') {
-        return false;
-    }
-
-    int target_val = (mode == -1) ? 0 : 1;
-    int a = 0, b = 0;
-    char tail = '\0';
-    if (sscanf(tok, "%d-%d%c", &a, &b, &tail) == 2) {
-        if (a < 1 || b > n || a > b) {
-            return false;
-        }
-        if (sel) {
-            for (int i = a - 1; i < b; ++i) {
-                sel[i] = target_val;
-            }
-        }
-        return true;
-    }
-    if (sscanf(tok, "%d%c", &a, &tail) == 1) {
-        if (a < 1 || a > n) {
-            return false;
-        }
-        if (sel) {
-            sel[a - 1] = target_val;
-        }
-        return true;
-    }
-    return false;
-}
-
 static void format_size_bytes(int64_t b, char *buf, size_t sz) {
     if (b < 0) {
         b = -b;
@@ -2147,471 +2043,6 @@ static void format_size_bytes(int64_t b, char *buf, size_t sz) {
     }
 }
 
-typedef struct {
-    char path_filter[256];
-    char name_filter[256];
-    int status_mask;
-    SbSortField sort_by;
-    bool sort_desc;
-} PendingViewState;
-
-static void view_state_to_opts(const PendingViewState *vs, PendingFilterSort *out) {
-    memset(out, 0, sizeof(*out));
-    if (!vs) {
-        return;
-    }
-    out->path_filter = vs->path_filter[0] != '\0' ? vs->path_filter : nullptr;
-    out->name_filter = vs->name_filter[0] != '\0' ? vs->name_filter : nullptr;
-    out->status_mask = vs->status_mask;
-    out->sort_by = vs->sort_by;
-    out->sort_desc = vs->sort_desc ? 1 : 0;
-}
-
-static bool view_state_is_filtered(const PendingViewState *vs) {
-    return vs && (vs->path_filter[0] != '\0' || vs->name_filter[0] != '\0' || vs->status_mask != 0);
-}
-
-static bool view_state_is_active(const PendingViewState *vs) {
-    return view_state_is_filtered(vs) || (vs && vs->sort_by != SB_SORT_NONE);
-}
-
-static const char *sort_field_name(SbSortField field) {
-    switch (field) {
-    case SB_SORT_PATH:
-        return "path";
-    case SB_SORT_NAME:
-        return "name";
-    case SB_SORT_SIZE:
-        return "size";
-    case SB_SORT_STATUS:
-        return "status";
-    case SB_SORT_NONE:
-    default:
-        return "none";
-    }
-}
-
-static bool parse_sort_spec(const char *spec, SbSortField *out_field, bool *out_desc, bool *out_explicit_dir) {
-    if (!spec || *spec == '\0' || !out_field || !out_desc) {
-        return false;
-    }
-
-    bool desc = false;
-    bool explicit_dir = false;
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s", spec);
-
-    char *field_s = buf;
-    if (field_s[0] == '-') {
-        desc = true;
-        explicit_dir = true;
-        ++field_s;
-    } else if (field_s[0] == '+') {
-        desc = false;
-        explicit_dir = true;
-        ++field_s;
-    }
-
-    char *colon = strchr(field_s, ':');
-    if (colon) {
-        *colon = '\0';
-        const char *dir = colon + 1;
-        if (strcasecmp(dir, "desc") == 0 || strcasecmp(dir, "d") == 0) {
-            desc = true;
-            explicit_dir = true;
-        } else if (strcasecmp(dir, "asc") == 0 || strcasecmp(dir, "a") == 0) {
-            desc = false;
-            explicit_dir = true;
-        } else {
-            return false;
-        }
-    }
-
-    SbSortField f = SB_SORT_NONE;
-    if (strcasecmp(field_s, "none") == 0 || strcasecmp(field_s, "default") == 0 || strcasecmp(field_s, "off") == 0 || strcasecmp(field_s, "reset") == 0) {
-        f = SB_SORT_NONE;
-        desc = false;
-    } else if (strcasecmp(field_s, "path") == 0 || strcasecmp(field_s, "p") == 0) {
-        f = SB_SORT_PATH;
-    } else if (strcasecmp(field_s, "name") == 0 || strcasecmp(field_s, "n") == 0 || strcasecmp(field_s, "file") == 0) {
-        f = SB_SORT_NAME;
-    } else if (strcasecmp(field_s, "size") == 0 || strcasecmp(field_s, "s") == 0 || strcasecmp(field_s, "delta") == 0) {
-        f = SB_SORT_SIZE;
-    } else if (strcasecmp(field_s, "status") == 0 || strcasecmp(field_s, "kind") == 0 || strcasecmp(field_s, "k") == 0 || strcasecmp(field_s, "type") == 0) {
-        f = SB_SORT_STATUS;
-    } else {
-        return false;
-    }
-
-    *out_field = f;
-    *out_desc = desc;
-    if (out_explicit_dir) {
-        *out_explicit_dir = explicit_dir;
-    }
-    return true;
-}
-
-static bool parse_status_mask(const char *spec, int *out_mask) {
-    if (!spec || !out_mask) {
-        return false;
-    }
-    if (*spec == '\0' || strcasecmp(spec, "all") == 0 || strcmp(spec, "*") == 0) {
-        *out_mask = 0;
-        return true;
-    }
-
-    char copy[128];
-    snprintf(copy, sizeof(copy), "%s", spec);
-    int mask = 0;
-    bool any = false;
-    char *sp = nullptr;
-    char *tok = strtok_r(copy, ",|", &sp);
-    while (tok) {
-        while (*tok == ' ' || *tok == '\t') {
-            ++tok;
-        }
-        size_t len = strlen(tok);
-        while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t')) {
-            tok[--len] = '\0';
-        }
-        if (strcasecmp(tok, "new") == 0 || strcasecmp(tok, "n") == 0) {
-            mask |= 1 << SB_PENDING_NEW;
-            any = true;
-        } else if (strcasecmp(tok, "modify") == 0 || strcasecmp(tok, "mod") == 0 || strcasecmp(tok, "m") == 0) {
-            mask |= 1 << SB_PENDING_MODIFY;
-            any = true;
-        } else if (strcasecmp(tok, "delete") == 0 || strcasecmp(tok, "del") == 0 || strcasecmp(tok, "d") == 0) {
-            mask |= 1 << SB_PENDING_DELETE;
-            any = true;
-        } else if (strcasecmp(tok, "conflict") == 0 || strcasecmp(tok, "c") == 0) {
-            mask |= 1 << SB_PENDING_CONFLICT;
-            any = true;
-        } else if (strcasecmp(tok, "all") == 0 || strcmp(tok, "*") == 0) {
-            *out_mask = 0;
-            return true;
-        } else {
-            return false;
-        }
-        tok = strtok_r(nullptr, ",|", &sp);
-    }
-    if (!any) {
-        return false;
-    }
-    *out_mask = mask;
-    return true;
-}
-
-static bool next_cli_token(const char **cursor, char *out, size_t out_sz) {
-    if (!cursor || !*cursor || !out || out_sz < 2) {
-        return false;
-    }
-    const char *p = *cursor;
-    while (*p && isspace((unsigned char)*p)) {
-        ++p;
-    }
-    if (*p == '\0') {
-        *cursor = p;
-        return false;
-    }
-
-    size_t n = 0;
-    char quote = '\0';
-    while (*p) {
-        if (quote != '\0') {
-            if (*p == quote) {
-                quote = '\0';
-                ++p;
-                continue;
-            }
-            if (quote == '"' && *p == '\\' && p[1] != '\0') {
-                ++p;
-            }
-            if (n + 1 < out_sz) {
-                out[n++] = *p;
-            }
-            ++p;
-        } else {
-            if (isspace((unsigned char)*p)) {
-                break;
-            }
-            if (*p == '\'' || *p == '"') {
-                quote = *p;
-                ++p;
-                continue;
-            }
-            if (*p == '\\' && p[1] != '\0') {
-                ++p;
-            }
-            if (n + 1 < out_sz) {
-                out[n++] = *p;
-            }
-            ++p;
-        }
-    }
-    out[n] = '\0';
-    *cursor = p;
-    return true;
-}
-
-/**
- * @brief Parse filter/sort flags from command arguments, leaving non-matching tokens in remainder_out.
- * Supported flags:
- *   --path/-p <expr>, --name/-n <expr>, --status <new|modify|delete|conflict>,
- *   --sort/-o <path|name|size|status>[:asc|desc], --desc (and -r if !is_commit_cmd), --asc
- */
-static bool parse_pending_cli_opts(const char *arg, PendingViewState *vs,
-                                   char *remainder_out, size_t rem_sz,
-                                   bool is_commit_cmd) {
-    memset(vs, 0, sizeof(*vs));
-    if (remainder_out && rem_sz > 0) {
-        remainder_out[0] = '\0';
-    }
-    if (!arg || *arg == '\0') {
-        return true;
-    }
-
-    bool desc_flag = false;
-    bool asc_flag = false;
-    size_t rem_used = 0;
-    const char *cur = arg;
-    char tok[512];
-
-    while (next_cli_token(&cur, tok, sizeof(tok))) {
-        if (strcmp(tok, "--path") == 0 || strcmp(tok, "-p") == 0) {
-            char val[256];
-            if (!next_cli_token(&cur, val, sizeof(val))) {
-                fprintf(stderr, "error: %s requires a path pattern\n", tok);
-                return false;
-            }
-            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
-        } else if (strncmp(tok, "--path=", 7) == 0) {
-            copy_str_trunc(vs->path_filter, sizeof(vs->path_filter), tok + 7);
-        } else if (strcmp(tok, "--name") == 0 || strcmp(tok, "-n") == 0) {
-            char val[256];
-            if (!next_cli_token(&cur, val, sizeof(val))) {
-                fprintf(stderr, "error: %s requires a filename pattern\n", tok);
-                return false;
-            }
-            copy_str_trunc(vs->name_filter, sizeof(vs->name_filter), val);
-        } else if (strncmp(tok, "--name=", 7) == 0) {
-            copy_str_trunc(vs->name_filter, sizeof(vs->name_filter), tok + 7);
-        } else if (strcmp(tok, "--status") == 0) {
-            char val[128];
-            if (!next_cli_token(&cur, val, sizeof(val))) {
-                fprintf(stderr, "error: --status requires new|modify|delete|conflict\n");
-                return false;
-            }
-            if (!parse_status_mask(val, &vs->status_mask)) {
-                fprintf(stderr, "error: invalid --status '%s' (use new, modify, delete, conflict)\n", val);
-                return false;
-            }
-        } else if (strncmp(tok, "--status=", 9) == 0) {
-            if (!parse_status_mask(tok + 9, &vs->status_mask)) {
-                fprintf(stderr, "error: invalid --status '%s' (use new, modify, delete, conflict)\n", tok + 9);
-                return false;
-            }
-        } else if (strcmp(tok, "--sort") == 0 || strcmp(tok, "-o") == 0) {
-            char val[128];
-            if (!next_cli_token(&cur, val, sizeof(val))) {
-                fprintf(stderr, "error: %s requires path|name|size|status\n", tok);
-                return false;
-            }
-            if (!parse_sort_spec(val, &vs->sort_by, &vs->sort_desc, nullptr)) {
-                fprintf(stderr, "error: invalid sort key '%s' (use path, name, size, status, or none)\n", val);
-                return false;
-            }
-        } else if (strncmp(tok, "--sort=", 7) == 0) {
-            if (!parse_sort_spec(tok + 7, &vs->sort_by, &vs->sort_desc, nullptr)) {
-                fprintf(stderr, "error: invalid sort key '%s' (use path, name, size, status, or none)\n", tok + 7);
-                return false;
-            }
-        } else if (strcmp(tok, "--desc") == 0 || (!is_commit_cmd && strcmp(tok, "-r") == 0)) {
-            desc_flag = true;
-            asc_flag = false;
-        } else if (strcmp(tok, "--asc") == 0) {
-            asc_flag = true;
-            desc_flag = false;
-        } else if (remainder_out && rem_sz > 0) {
-            int n = snprintf(remainder_out + rem_used, rem_sz - rem_used, "%s%s", rem_used > 0 ? " " : "", tok);
-            if (n > 0) {
-                size_t add = (size_t)n;
-                if (rem_used + add < rem_sz) {
-                    rem_used += add;
-                } else {
-                    rem_used = rem_sz - 1;
-                }
-            }
-        }
-    }
-
-    if (desc_flag) {
-        vs->sort_desc = true;
-        if (vs->sort_by == SB_SORT_NONE) {
-            vs->sort_by = SB_SORT_PATH;
-        }
-    } else if (asc_flag) {
-        vs->sort_desc = false;
-        if (vs->sort_by == SB_SORT_NONE) {
-            vs->sort_by = SB_SORT_PATH;
-        }
-    }
-    return true;
-}
-
-static void format_status_mask(int mask, char *buf, size_t sz) {
-    if (mask == 0) {
-        snprintf(buf, sz, "all");
-        return;
-    }
-    buf[0] = '\0';
-    const struct {
-        int bit;
-        const char *label;
-    } kinds[] = {
-        {1 << SB_PENDING_NEW, "new"},
-        {1 << SB_PENDING_MODIFY, "modify"},
-        {1 << SB_PENDING_DELETE, "delete"},
-        {1 << SB_PENDING_CONFLICT, "conflict"},
-    };
-    size_t used = 0;
-    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-        if ((mask & kinds[i].bit) != 0) {
-            int n = snprintf(buf + used, sz - used, "%s%s", used > 0 ? "," : "", kinds[i].label);
-            if (n > 0 && used + (size_t)n < sz) {
-                used += (size_t)n;
-            }
-        }
-    }
-}
-
-/**
- * @brief Handle interactive filter/sort commands inside status/commit/rollback prompts.
- * @return 1 if view changed (caller should rebuild & reprint), -1 on error, 0 if not a filter/sort command.
- */
-static int handle_interactive_filter_sort_cmd(const char *p, PendingViewState *vs) {
-    if (!p || !vs) {
-        return 0;
-    }
-
-    // Clear all filters
-    if (strcmp(p, "fc") == 0 || strcmp(p, "f clear") == 0 || strcmp(p, "filter clear") == 0 || strcmp(p, "f reset") == 0) {
-        vs->path_filter[0] = '\0';
-        vs->name_filter[0] = '\0';
-        vs->status_mask = 0;
-        return 1;
-    }
-
-    // Filter by path: "fp <expr>", "f path <expr>", "filter path <expr>"
-    const char *val = nullptr;
-    if (strcmp(p, "fp") == 0 || strncmp(p, "fp ", 3) == 0) {
-        val = p[2] == ' ' ? p + 3 : "";
-    } else if (strcmp(p, "f path") == 0 || strncmp(p, "f path ", 7) == 0) {
-        val = p[6] == ' ' ? p + 7 : "";
-    } else if (strcmp(p, "filter path") == 0 || strncmp(p, "filter path ", 12) == 0) {
-        val = p[11] == ' ' ? p + 12 : "";
-    }
-    if (val != nullptr) {
-        while (*val == ' ' || *val == '\t') {
-            ++val;
-        }
-        snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
-        return 1;
-    }
-
-    // Filter by filename: "fn <expr>", "f name <expr>", "filter name <expr>"
-    if (strcmp(p, "fn") == 0 || strncmp(p, "fn ", 3) == 0) {
-        val = p[2] == ' ' ? p + 3 : "";
-    } else if (strcmp(p, "f name") == 0 || strncmp(p, "f name ", 7) == 0) {
-        val = p[6] == ' ' ? p + 7 : "";
-    } else if (strcmp(p, "filter name") == 0 || strncmp(p, "filter name ", 12) == 0) {
-        val = p[11] == ' ' ? p + 12 : "";
-    }
-    if (val != nullptr) {
-        while (*val == ' ' || *val == '\t') {
-            ++val;
-        }
-        snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
-        return 1;
-    }
-
-    // Filter by status: "fs <status>", "f status <status>", "filter status <status>"
-    if (strcmp(p, "fs") == 0 || strncmp(p, "fs ", 3) == 0) {
-        val = p[2] == ' ' ? p + 3 : "";
-    } else if (strcmp(p, "f status") == 0 || strncmp(p, "f status ", 9) == 0) {
-        val = p[8] == ' ' ? p + 9 : "";
-    } else if (strcmp(p, "filter status") == 0 || strncmp(p, "filter status ", 14) == 0) {
-        val = p[13] == ' ' ? p + 14 : "";
-    }
-    if (val != nullptr) {
-        while (*val == ' ' || *val == '\t') {
-            ++val;
-        }
-        if (!parse_status_mask(val, &vs->status_mask)) {
-            printf("  ! Invalid status '%s' (use new, modify, delete, conflict, or all)\n", val);
-            return -1;
-        }
-        return 1;
-    }
-
-    // Smart filter shortcut: "f <expr>" or "filter <expr>"
-    if (strncmp(p, "f ", 2) == 0 || strncmp(p, "filter ", 7) == 0) {
-        val = (p[1] == ' ') ? p + 2 : p + 7;
-        while (*val == ' ' || *val == '\t') {
-            ++val;
-        }
-        if (*val == '\0' || strcmp(val, "clear") == 0) {
-            vs->path_filter[0] = '\0';
-            vs->name_filter[0] = '\0';
-            vs->status_mask = 0;
-        } else if (strchr(val, '/') != nullptr) {
-            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
-        } else {
-            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
-        }
-        return 1;
-    }
-
-    // Sort: "s <field> [asc|desc]" or "sort <field> [asc|desc]"
-    if (strncmp(p, "s ", 2) == 0 || strncmp(p, "sort ", 5) == 0) {
-        const char *arg = (p[1] == ' ') ? p + 2 : p + 5;
-        char tok1[64] = {0};
-        char tok2[32] = {0};
-        const char *cur = arg;
-        if (!next_cli_token(&cur, tok1, sizeof(tok1))) {
-            printf("  ! Usage: s <path|name|size|status|none> [asc|desc]\n");
-            return -1;
-        }
-        SbSortField field = SB_SORT_NONE;
-        bool desc = false;
-        bool explicit_dir = false;
-        if (!parse_sort_spec(tok1, &field, &desc, &explicit_dir)) {
-            printf("  ! Invalid sort key '%s' (use path, name, size, status, or none)\n", tok1);
-            return -1;
-        }
-        if (next_cli_token(&cur, tok2, sizeof(tok2))) {
-            if (strcasecmp(tok2, "desc") == 0 || strcasecmp(tok2, "d") == 0) {
-                desc = true;
-                explicit_dir = true;
-            } else if (strcasecmp(tok2, "asc") == 0 || strcasecmp(tok2, "a") == 0) {
-                desc = false;
-                explicit_dir = true;
-            } else {
-                printf("  ! Invalid sort direction '%s' (use asc or desc)\n", tok2);
-                return -1;
-            }
-        }
-        if (field != SB_SORT_NONE && field == vs->sort_by && !explicit_dir) {
-            vs->sort_desc = !vs->sort_desc;
-        } else {
-            vs->sort_by = field;
-            vs->sort_desc = desc;
-        }
-        return 1;
-    }
-
-    return 0;
-}
-
 static void print_pending_table_view(PendingList *pl, const int *view_idx, int view_n,
                                      const int *sel, const PendingViewState *vs) {
     int total = PendingList_count(pl);
@@ -2620,7 +2051,7 @@ static void print_pending_table_view(PendingList *pl, const int *view_idx, int v
     int64_t removed = 0;
     int64_t net = 0;
 
-    if (view_state_is_active(vs)) {
+    if (cli_view_state_is_active(vs)) {
         printf("\n  \033[36mView:\033[0m");
         if (vs->path_filter[0] != '\0') {
             printf(" path=\"%s\"", vs->path_filter);
@@ -2630,11 +2061,11 @@ static void print_pending_table_view(PendingList *pl, const int *view_idx, int v
         }
         if (vs->status_mask != 0) {
             char sm[64];
-            format_status_mask(vs->status_mask, sm, sizeof(sm));
+            cli_format_status_mask(vs->status_mask, sm, sizeof(sm));
             printf(" status=%s", sm);
         }
         if (vs->sort_by != SB_SORT_NONE) {
-            printf(" sort=%s(%s)", sort_field_name(vs->sort_by), vs->sort_desc ? "desc" : "asc");
+            printf(" sort=%s(%s)", cli_sort_field_name(vs->sort_by), vs->sort_desc ? "desc" : "asc");
         }
         printf("  [%d/%d shown]", view_n, total);
     }
@@ -3507,7 +2938,7 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
 
     PendingViewState vs;
     char remainder[512] = {0};
-    if (!parse_pending_cli_opts(arg, &vs, remainder, sizeof(remainder), false)) {
+    if (!cli_parse_pending_opts(arg, &vs, remainder, sizeof(remainder), false)) {
         return;
     }
 
@@ -3526,7 +2957,7 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
         return;
     }
     PendingFilterSort opts;
-    view_state_to_opts(&vs, &opts);
+    cli_view_state_to_opts(&vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
     if (remainder[0] != '\0') {
@@ -3577,10 +3008,10 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
                 ++inspect_hist_cnt;
             }
 
-            int fs_rc = handle_interactive_filter_sort_cmd(p, &vs);
+            int fs_rc = cli_handle_interactive_filter_sort(p, &vs);
             if (fs_rc != 0) {
                 if (fs_rc > 0) {
-                    view_state_to_opts(&vs, &opts);
+                    cli_view_state_to_opts(&vs, &opts);
                     view_n = PendingList_build_view(pl, &opts, view_idx);
                     print_pending_changes_view(pl, view_idx, view_n, &vs);
                 }
@@ -3596,7 +3027,7 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
             }
         }
     } else {
-        printf("Tip: run 'status --path <expr> --name <expr> --sort <path|name|size|status>' or 'show <1-%d|file>'.\n\n", view_n);
+        printf("Tip: run 'sb status --path <expr> --name <expr> --sort <path|name|size|status>' or 'sb status <1-%d|file>'.\n\n", view_n);
     }
 
     free(view_idx);
@@ -3652,7 +3083,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
     }
 
     PendingFilterSort opts;
-    view_state_to_opts(vs, &opts);
+    cli_view_state_to_opts(vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
     printf("Select files to %s.\n", action_verb);
@@ -3721,10 +3152,10 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             break;
         }
 
-        int fs_rc = handle_interactive_filter_sort_cmd(p, vs);
+        int fs_rc = cli_handle_interactive_filter_sort(p, vs);
         if (fs_rc != 0) {
             if (fs_rc > 0) {
-                view_state_to_opts(vs, &opts);
+                cli_view_state_to_opts(vs, &opts);
                 view_n = PendingList_build_view(pl, &opts, view_idx);
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
             }
@@ -3785,7 +3216,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
         char *tok = strtok_r(line_copy, " \t,", &sp);
         while (tok) {
             int mode = 0;
-            if (parse_selection_token(tok, nullptr, view_n, &mode)) {
+            if (parser_parse_selection_token(tok, nullptr, view_n, &mode)) {
                 has_valid = true;
                 if (mode == 0) {
                     has_direct = true;
@@ -3814,7 +3245,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
         sp = nullptr;
         tok = strtok_r(p, " \t,", &sp);
         while (tok) {
-            if (!parse_selection_token(tok, tmp_view_sel, view_n, nullptr)) {
+            if (!parser_parse_selection_token(tok, tmp_view_sel, view_n, nullptr)) {
                 printf("  ! invalid: '%s' (use 1-%d, a-b, +a-b, -a-b, fp/fn/fc, or s <key>)\n", tok, view_n);
             } else {
                 any = 1;
@@ -3848,7 +3279,7 @@ static void builtin_commit(const char *arg) {
 
     PendingViewState vs;
     char remainder[512] = {0};
-    if (!parse_pending_cli_opts(arg, &vs, remainder, sizeof(remainder), true)) {
+    if (!cli_parse_pending_opts(arg, &vs, remainder, sizeof(remainder), true)) {
         return;
     }
 
@@ -3880,10 +3311,10 @@ static void builtin_commit(const char *arg) {
     }
 
     PendingFilterSort opts;
-    view_state_to_opts(&vs, &opts);
+    cli_view_state_to_opts(&vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
-    if (view_state_is_filtered(&vs)) {
+    if (cli_view_state_is_filtered(&vs)) {
         for (int k = 0; k < view_n; ++k) {
             sel[view_idx[k]] = 1;
         }
@@ -3893,7 +3324,7 @@ static void builtin_commit(const char *arg) {
         }
     }
 
-    if (view_n == 0 && view_state_is_filtered(&vs) && (n == 1 || !isatty(STDIN_FILENO))) {
+    if (view_n == 0 && cli_view_state_is_filtered(&vs) && (g_auto_commit_enabled || n == 1 || !isatty(STDIN_FILENO))) {
         printf("No pending changes match the filter.\n");
         free(view_idx);
         free(sel);
@@ -3920,7 +3351,7 @@ static void builtin_commit(const char *arg) {
         printf("  \033[33m! Warning: %d conflict(s) detected with changes committed by another session.\033[0m\n\n", num_conflicts);
     }
 
-    if (n > 1) {
+    if (!g_auto_commit_enabled && n > 1) {
         if (!interactive_select_pending(pl, sel, "commit", true, &vs)) {
             printf("Commit cancelled.\n");
             free(sel);
@@ -3954,9 +3385,27 @@ static void builtin_commit(const char *arg) {
         }
     }
 
+    int selected_conflicts = 0;
+    for (int i = 0; i < n; ++i) {
+        if (sel[i]) {
+            const PendingEntry *e = PendingList_get(pl, i);
+            if (e && e->kind == SB_PENDING_CONFLICT) {
+                ++selected_conflicts;
+            }
+        }
+    }
+
     if (global_res != -1) {
         PendingList_set_all_resolution(pl, (SbConflictResolution)global_res);
-    } else if (num_conflicts > 0) {
+    } else if (g_auto_commit_enabled && selected_conflicts > 0) {
+        fprintf(stderr,
+                "commit: %d conflict(s) detected while auto-commit is enabled.\n"
+                "        Re-run with --replace/--markers/--top/--end/--words, or run 'sb auto-commit off' to resolve interactively.\n",
+                selected_conflicts);
+        free(sel);
+        PendingList_destroy(pl);
+        return;
+    } else if (selected_conflicts > 0) {
         int apply_all_res = -1;
         for (int i = 0; i < n; ++i) {
             if (!sel[i]) {
@@ -4055,49 +3504,54 @@ static void builtin_commit(const char *arg) {
         return;
     }
 
-    /* Confirmation and authentication
-     * Restore canonical mode for the y/N prompt
-     */
-    struct termios saved2;
-    int has_tc2 = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved2) == 0;
-    if (has_tc2) {
-        struct termios cooked2 = saved2;
-        cooked2.c_lflag |= ICANON | ECHO;
-        tcsetattr(STDIN_FILENO, TCSANOW, &cooked2);
-    }
-
-    printf("Proceed? (y/N): ");
-    fflush(stdout);
-    char confirm[16];
-    int ok = fgets(confirm, sizeof(confirm), stdin) != nullptr;
-    if (has_tc2) {
-        tcsetattr(STDIN_FILENO, TCSANOW, &saved2);
-    }
-
-    if (!ok || (confirm[strcspn(confirm, "\n")] = '\0',
-                strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
-        printf("Commit cancelled.\n");
-        free(sel);
-        PendingList_destroy(pl);
-        return;
-    }
-
     char pwd_buf[256] = {0};
     const char *pwd = nullptr;
-    if (g_auto_commit_enabled && g_auto_commit_password[0] != '\0') {
+    bool passwordless_user = Sandbox_user_has_no_password(pw->pw_name) != 0;
+
+    if (g_auto_commit_enabled) {
+        // Fast-commit mode: skip y/N and password prompts using one-time verified credentials
         pwd = g_auto_commit_password;
     } else {
-        if (read_password_prompt("Enter your password: ", pwd_buf, sizeof(pwd_buf)) == 0) {
+        /* Confirmation and authentication
+         * Restore canonical mode for the y/N prompt
+         */
+        struct termios saved2;
+        int has_tc2 = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved2) == 0;
+        if (has_tc2) {
+            struct termios cooked2 = saved2;
+            cooked2.c_lflag |= ICANON | ECHO;
+            tcsetattr(STDIN_FILENO, TCSANOW, &cooked2);
+        }
+
+        printf("Proceed? (y/N): ");
+        fflush(stdout);
+        char confirm[16];
+        int ok = fgets(confirm, sizeof(confirm), stdin) != nullptr;
+        if (has_tc2) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved2);
+        }
+
+        if (!ok || (confirm[strcspn(confirm, "\n")] = '\0',
+                    strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
+            printf("Commit cancelled.\n");
+            free(sel);
+            PendingList_destroy(pl);
+            return;
+        }
+
+        if (passwordless_user) {
+            pwd = "";
+        } else if (read_password_prompt("Enter your password: ", pwd_buf, sizeof(pwd_buf)) == 0) {
             pwd = pwd_buf;
         }
-    }
 
-    if (!pwd || *pwd == '\0') {
-        secure_zero(pwd_buf, sizeof(pwd_buf));
-        fprintf(stderr, "commit: no password provided\n");
-        free(sel);
-        PendingList_destroy(pl);
-        return;
+        if (!pwd || (*pwd == '\0' && !passwordless_user)) {
+            secure_zero(pwd_buf, sizeof(pwd_buf));
+            fprintf(stderr, "commit: no password provided\n");
+            free(sel);
+            PendingList_destroy(pl);
+            return;
+        }
     }
 
     // Build index array from selection
@@ -4138,9 +3592,6 @@ static void builtin_commit(const char *arg) {
         printf("Nothing was committed.\n");
     } else {
         printf("Committed %d file(s) to the real filesystem.\n", fs_result);
-        if (g_txlog) {
-            TransactionLog_rollback(g_txlog);
-        }
         populate_sandbox_mirror();
     }
 }
@@ -4149,7 +3600,7 @@ static void builtin_commit(const char *arg) {
 static void builtin_rollback_selected(const char *initial_spec, bool file_query_mode) {
     PendingViewState vs;
     char remainder[1024] = {0};
-    if (!parse_pending_cli_opts(initial_spec, &vs, remainder, sizeof(remainder), false)) {
+    if (!cli_parse_pending_opts(initial_spec, &vs, remainder, sizeof(remainder), false)) {
         return;
     }
 
@@ -4173,7 +3624,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
     }
 
     PendingFilterSort opts;
-    view_state_to_opts(&vs, &opts);
+    cli_view_state_to_opts(&vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
     if (remainder[0] != '\0') {
@@ -4190,7 +3641,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
                 char *sp = nullptr;
                 char *tok = strtok_r(spec_copy, " \t,", &sp);
                 while (tok) {
-                    if (view_n > 0 && parse_selection_token(tok, view_sel, view_n, nullptr)) {
+                    if (view_n > 0 && parser_parse_selection_token(tok, view_sel, view_n, nullptr)) {
                         for (int k = 0; k < view_n; ++k) {
                             if (view_sel[k]) {
                                 sel[view_idx[k]] = 1;
@@ -4225,7 +3676,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
                 char *sp = nullptr;
                 char *tok = strtok_r(spec_copy, " \t,", &sp);
                 while (tok) {
-                    parse_selection_token(tok, view_sel, view_n, nullptr);
+                    parser_parse_selection_token(tok, view_sel, view_n, nullptr);
                     tok = strtok_r(nullptr, " \t,", &sp);
                 }
                 for (int k = 0; k < view_n; ++k) {
@@ -4236,7 +3687,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
             }
             free(view_sel);
         }
-    } else if (view_state_is_filtered(&vs)) {
+    } else if (cli_view_state_is_filtered(&vs)) {
         for (int k = 0; k < view_n; ++k) {
             sel[view_idx[k]] = 1;
         }
@@ -4244,7 +3695,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
         sel[0] = 1;
     }
 
-    if (view_n == 0 && view_state_is_filtered(&vs) && (file_query_mode || n == 1 || !isatty(STDIN_FILENO))) {
+    if (view_n == 0 && cli_view_state_is_filtered(&vs) && (file_query_mode || n == 1 || !isatty(STDIN_FILENO))) {
         printf("No pending changes match the filter.\n");
         free(view_idx);
         free(sel);
@@ -4345,9 +3796,6 @@ static void builtin_rollback(const char *arg) {
     if (!arg || *arg == '\0') {
         // No argument: rollback all changes
         if (Sandbox_rollback_all(g_sandbox) == 0) {
-            if (g_txlog) {
-                TransactionLog_rollback(g_txlog);
-            }
             if (g_in_sandbox_dir) {
                 const char *home = getenv("HOME");
                 if (home && chdir(home) != 0) {
@@ -4408,11 +3856,11 @@ static void builtin_rollback(const char *arg) {
     // History rollback: history~N, ~N, HEAD~N
     int history_steps = 0;
     if (strncmp(arg, "history~", 8) == 0) {
-        history_steps = parse_int_safe(arg + 8, 0);
+        history_steps = parser_parse_int_safe(arg + 8, 0);
     } else if (strncmp(arg, "HEAD~", 5) == 0) {
-        history_steps = parse_int_safe(arg + 5, 0);
+        history_steps = parser_parse_int_safe(arg + 5, 0);
     } else if (arg[0] == '~') {
-        history_steps = parse_int_safe(arg + 1, 0);
+        history_steps = parser_parse_int_safe(arg + 1, 0);
     }
 
     if (history_steps > 0) {
@@ -4445,21 +3893,15 @@ static void builtin_rollback(const char *arg) {
     }
 
     if (Sandbox_rollback_to_savepoint(g_sandbox, sp_name) == 0) {
-        if (g_txlog) {
-            int sp_id = parse_int_safe(sp_name, 0);
-            if (sp_id > 0) {
-                TransactionLog_rollback_to(g_txlog, sp_id);
-            }
-        }
         populate_sandbox_mirror();
         printf("Rolled back sandbox changes to savepoint %s.\n", sp_name);
     } else {
-        fprintf(stderr, "rollback: savepoint '%s' not found (use 'rollback -i' or 'rollback --select' to pick files)\n", sp_name);
+        fprintf(stderr, "rollback: savepoint '%s' not found (use 'sb rollback -i' to pick files)\n", sp_name);
     }
 }
 
 /**
- * @brief Built-in: savepoint [name] — create a rollback marker
+ * @brief Built-in: sb savepoint [name] — create a rollback marker
  */
 static void builtin_savepoint(const char *arg) {
     if (!g_sandbox) {
@@ -4477,11 +3919,71 @@ static void builtin_savepoint(const char *arg) {
         return;
     }
 
-    if (g_txlog) {
-        TransactionLog_savepoint(g_txlog);
+    printf("Savepoint %s created. Use 'sb rollback %s' to return to this point.\n", id_buf, id_buf);
+}
+
+/**
+ * @brief Built-in: sb auto-commit [on|off|status] — toggle prompt-free `sb commit` mode.
+ */
+static void builtin_auto_commit(const char *arg) {
+    char tok[32] = {0};
+    if (arg && *arg != '\0') {
+        const char *cur = arg;
+        parser_next_token(&cur, tok, sizeof(tok));
     }
 
-    printf("Savepoint %s created. Use 'rollback %s' or 'rollback savepoint %s' to return to this point.\n", id_buf, id_buf, id_buf);
+    if (tok[0] == '\0' || strcasecmp(tok, "status") == 0) {
+        if (g_auto_commit_enabled) {
+            printf("auto-commit: enabled ('sb commit' applies without prompts; run 'sb auto-commit off' to disable)\n");
+        } else {
+            printf("auto-commit: disabled (run 'sb auto-commit on' to enable prompt-free 'sb commit')\n");
+        }
+        return;
+    }
+
+    if (strcasecmp(tok, "off") == 0 || strcasecmp(tok, "disable") == 0 || strcmp(tok, "0") == 0) {
+        secure_zero(g_auto_commit_password, sizeof(g_auto_commit_password));
+        g_auto_commit_enabled = false;
+        printf("auto-commit: disabled (cached credentials wiped).\n");
+        return;
+    }
+
+    if (strcasecmp(tok, "on") == 0 || strcasecmp(tok, "enable") == 0 || strcmp(tok, "1") == 0) {
+        if (g_strict_mode) {
+            fprintf(stderr, "auto-commit: cannot be enabled in --strict mode\n");
+            return;
+        }
+        if (g_auto_commit_enabled) {
+            printf("auto-commit: already enabled.\n");
+            return;
+        }
+        struct passwd *pw = getpwuid(getuid());
+        if (!pw) {
+            fprintf(stderr, "auto-commit: cannot determine current user\n");
+            return;
+        }
+        char pwd_buf[256] = {0};
+        bool passwordless_user = Sandbox_user_has_no_password(pw->pw_name) != 0;
+        if (!passwordless_user) {
+            if (read_password_prompt("Enter your password to enable auto-commit: ", pwd_buf, sizeof(pwd_buf)) != 0) {
+                secure_zero(pwd_buf, sizeof(pwd_buf));
+                fprintf(stderr, "auto-commit: cancelled\n");
+                return;
+            }
+        }
+        if ((pwd_buf[0] == '\0' && !passwordless_user) || !Sandbox_verify_password(pw->pw_name, pwd_buf)) {
+            secure_zero(pwd_buf, sizeof(pwd_buf));
+            fprintf(stderr, "auto-commit: authentication failed\n");
+            return;
+        }
+        memcpy(g_auto_commit_password, pwd_buf, sizeof(g_auto_commit_password));
+        secure_zero(pwd_buf, sizeof(pwd_buf));
+        g_auto_commit_enabled = true;
+        printf("auto-commit: enabled ('sb commit' will apply without prompts; run 'sb auto-commit off' to disable).\n");
+        return;
+    }
+
+    fprintf(stderr, "Usage: sb auto-commit [on | off | status]\n");
 }
 
 /**
@@ -5044,6 +4546,10 @@ int main(int argc, char **argv) {
         cli_args_print_usage(argv[0]);
         return 0;
     }
+    if (args.show_version) {
+        cli_args_print_version();
+        return 0;
+    }
 
     if (args.strict_mode) {
         if (geteuid() == 0) {
@@ -5154,19 +4660,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Transaction log
-    g_txlog = TransactionLog_create(1024);
-    if (!g_txlog) {
-        fprintf(stderr, "sandboxshell: failed to create transaction log\n");
-        Container_destroy(g_container);
-        Sandbox_destroy(g_sandbox);
-        return EXIT_FAILURE;
-    }
     if (args.auto_commit) {
         struct passwd *pw = getpwuid(getuid());
         if (!pw) {
             fprintf(stderr, "sandboxshell: auto-commit: cannot determine current user\n");
-            TransactionLog_destroy(g_txlog);
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
             return EXIT_FAILURE;
@@ -5181,14 +4678,14 @@ int main(int argc, char **argv) {
         // Always remove SANDBOX_PASSWORD from environment so sandboxed child processes cannot read it
         unsetenv("SANDBOX_PASSWORD");
 
-        if (pwd_buf[0] == '\0') {
+        bool passwordless_user = Sandbox_user_has_no_password(pw->pw_name) != 0;
+        if (pwd_buf[0] == '\0' && !passwordless_user) {
             read_password_prompt("sandboxshell: Enter password to enable auto-commit: ", pwd_buf, sizeof(pwd_buf));
         }
 
-        if (pwd_buf[0] == '\0' || !Sandbox_verify_password(pw->pw_name, pwd_buf)) {
+        if ((pwd_buf[0] == '\0' && !passwordless_user) || !Sandbox_verify_password(pw->pw_name, pwd_buf)) {
             secure_zero(pwd_buf, sizeof(pwd_buf));
             fprintf(stderr, "sandboxshell: auto-commit: authentication failed\n");
-            TransactionLog_destroy(g_txlog);
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
             return EXIT_FAILURE;
@@ -5197,8 +4694,7 @@ int main(int argc, char **argv) {
         memcpy(g_auto_commit_password, pwd_buf, sizeof(g_auto_commit_password));
         secure_zero(pwd_buf, sizeof(pwd_buf));
         g_auto_commit_enabled = true;
-        TransactionLog_set_auto_commit(g_txlog, 1);
-        printf("sandboxshell: auto-commit enabled\n");
+        printf("sandboxshell: auto-commit enabled ('sb commit' will apply without prompts; run 'sb auto-commit off' to disable)\n");
     } else {
         // Scrub SANDBOX_PASSWORD from environment even when --auto-commit is not used
         unsetenv("SANDBOX_PASSWORD");
@@ -5209,34 +4705,37 @@ int main(int argc, char **argv) {
     if (g_autocomplete) {
         Autocomplete_add(g_autocomplete, "cd");
         Autocomplete_add(g_autocomplete, "pwd");
-        Autocomplete_add(g_autocomplete, "commit");
-        Autocomplete_add(g_autocomplete, "commit --top");
-        Autocomplete_add(g_autocomplete, "commit --end");
-        Autocomplete_add(g_autocomplete, "commit --words");
-        Autocomplete_add(g_autocomplete, "commit --replace");
-        Autocomplete_add(g_autocomplete, "commit --markers");
-        Autocomplete_add(g_autocomplete, "commit --path");
-        Autocomplete_add(g_autocomplete, "commit --name");
-        Autocomplete_add(g_autocomplete, "commit --sort");
-        Autocomplete_add(g_autocomplete, "rollback");
-        Autocomplete_add(g_autocomplete, "rollback -i");
-        Autocomplete_add(g_autocomplete, "rollback --select");
-        Autocomplete_add(g_autocomplete, "rollback --file");
-        Autocomplete_add(g_autocomplete, "rollback --path");
-        Autocomplete_add(g_autocomplete, "rollback --name");
-        Autocomplete_add(g_autocomplete, "rollback --sort");
-        Autocomplete_add(g_autocomplete, "status");
-        Autocomplete_add(g_autocomplete, "status --path");
-        Autocomplete_add(g_autocomplete, "status --name");
-        Autocomplete_add(g_autocomplete, "status --sort");
-        Autocomplete_add(g_autocomplete, "show");
-        Autocomplete_add(g_autocomplete, "list changes");
-        Autocomplete_add(g_autocomplete, "list-changes");
-        Autocomplete_add(g_autocomplete, "list-changes --path");
-        Autocomplete_add(g_autocomplete, "list-changes --name");
-        Autocomplete_add(g_autocomplete, "list-changes --sort");
-        Autocomplete_add(g_autocomplete, "savepoint");
+        Autocomplete_add(g_autocomplete, "export");
+        Autocomplete_add(g_autocomplete, "unset");
         Autocomplete_add(g_autocomplete, "exit");
+        Autocomplete_add(g_autocomplete, "help");
+        Autocomplete_add(g_autocomplete, "sb");
+        Autocomplete_add(g_autocomplete, "sb help");
+        Autocomplete_add(g_autocomplete, "sb status");
+        Autocomplete_add(g_autocomplete, "sb status --path");
+        Autocomplete_add(g_autocomplete, "sb status --name");
+        Autocomplete_add(g_autocomplete, "sb status --status");
+        Autocomplete_add(g_autocomplete, "sb status --sort");
+        Autocomplete_add(g_autocomplete, "sb commit");
+        Autocomplete_add(g_autocomplete, "sb commit --top");
+        Autocomplete_add(g_autocomplete, "sb commit --end");
+        Autocomplete_add(g_autocomplete, "sb commit --words");
+        Autocomplete_add(g_autocomplete, "sb commit --replace");
+        Autocomplete_add(g_autocomplete, "sb commit --markers");
+        Autocomplete_add(g_autocomplete, "sb commit --path");
+        Autocomplete_add(g_autocomplete, "sb commit --name");
+        Autocomplete_add(g_autocomplete, "sb commit --sort");
+        Autocomplete_add(g_autocomplete, "sb rollback");
+        Autocomplete_add(g_autocomplete, "sb rollback -i");
+        Autocomplete_add(g_autocomplete, "sb rollback -f");
+        Autocomplete_add(g_autocomplete, "sb rollback --path");
+        Autocomplete_add(g_autocomplete, "sb rollback --name");
+        Autocomplete_add(g_autocomplete, "sb rollback --sort");
+        Autocomplete_add(g_autocomplete, "sb savepoint");
+        Autocomplete_add(g_autocomplete, "sb auto-commit");
+        Autocomplete_add(g_autocomplete, "sb auto-commit on");
+        Autocomplete_add(g_autocomplete, "sb auto-commit off");
+        Autocomplete_add(g_autocomplete, "sb auto-commit status");
         // Seed trie from system shell histories (bash/zsh/fish)
         history_load_system(g_autocomplete);
     }
@@ -5263,9 +4762,6 @@ int main(int argc, char **argv) {
     while (g_terminate_sig == 0) {
         char *input = readline_with_completion(get_prompt());
         if (!input) {
-            if (g_terminate_sig == 0) {
-                auto_commit_run();
-            }
             break; // EOF / Ctrl+D / termination signal
         }
 
@@ -5289,76 +4785,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* sudo interception
-         * Inside the sandbox's user namespace, the child process is already
-         * mapped to UID 0 (namespace root) via uid_map.  The setuid bit on
-         * /usr/bin/sudo is ignored by the kernel in user namespaces, so sudo
-         * always fails.  We intercept it here in the parent and strip the
-         * prefix so the real command runs directly with the namespace-root
-         * privileges it already has.
-         */
+        /* sudo interception: inside user-namespace sandbox UID 0 is already active */
         if (!g_strict_mode && strncmp(input, "sudo", 4) == 0 &&
             (input[4] == ' ' || input[4] == '\0')) {
-            const char *rest = input + 4;
-            while (*rest == ' ') {
-                ++rest;
-            }
-
-            // Strip well-known flags
-            while (*rest == '-') {
-                if (rest[1] == 'E' || rest[1] == 'n' || rest[1] == 'H') {
-                    // Single-char flag, no argument
-                    rest += 2;
-                    while (*rest == ' ') {
-                        ++rest;
-                    }
-                } else if (rest[1] == 'u') {
-                    /* -u <user>: preserve the full sudo command so .sandbox_bin/sudo
-                     * (or /usr/bin/sudo when root) switches to the target user. */
-                    rest = input;
-                    break;
-                } else if (rest[1] == 'g') {
-                    // -g <group>: skip flag + next token
-                    rest += 2;
-                    while (*rest == ' ') {
-                        ++rest;
-                    }
-                    while (*rest && *rest != ' ') {
-                        ++rest;
-                    }
-                    while (*rest == ' ') {
-                        ++rest;
-                    }
-                } else if ((rest[1] == 'i' || rest[1] == 's') && (!rest[2] || rest[2] == ' ')) {
-                    // -i / -s: launch the user's login shell
-                    const char *sh = getenv("SHELL");
-                    if (!sh) {
-                        sh = "/bin/sh";
-                    }
-                    snprintf(input, RL_BUF_SIZE, "%s", sh);
-                    ilen = strlen(input);
-                    rest = input;
-                    break;
-                } else {
-                    // Unknown flag — stop consuming flags
-                    break;
-                }
-            }
-
-            // Shift remaining command to the start of the buffer
-            if (rest > input) {
-                memmove(input, rest, strlen(rest) + 1);
-                ilen = strlen(input);
-                if (ilen == 0) {
-                    continue;
-                }
+            if (!parser_strip_sudo_prefix(input, RL_BUF_SIZE, getenv("SHELL"))) {
+                continue;
             }
         }
 
         // Built-ins checked before tokenisation
 
         if (strcmp(input, "exit") == 0) {
-            auto_commit_run();
             printf("Bye!\n");
             break;
         }
@@ -5377,51 +4814,63 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        if (strncmp(input, "commit", 6) == 0 &&
-            (input[6] == '\0' || isspace((unsigned char)input[6]))) {
-            const char *arg = input + 6;
-            while (isspace((unsigned char)*arg)) {
-                ++arg;
-            }
-            builtin_commit(arg);
-            continue;
-        }
-
-        if (strncmp(input, "rollback", 8) == 0 &&
-            (input[8] == '\0' || isspace((unsigned char)input[8]))) {
-            const char *arg = input + 8;
-            while (isspace((unsigned char)*arg)) {
-                ++arg;
-            }
-            builtin_rollback(arg);
-            continue;
-        }
-
-        if (strncmp(input, "savepoint", 9) == 0 &&
-            (input[9] == '\0' || isspace((unsigned char)input[9]))) {
-            const char *arg = input + 9;
-            while (isspace((unsigned char)*arg)) {
-                ++arg;
-            }
-            builtin_savepoint(arg);
-            continue;
-        }
-
-        // status / list changes / show — show staged sandbox modifications and file diffs
-        if ((strncmp(input, "list changes", 12) == 0 && (input[12] == '\0' || isspace((unsigned char)input[12]))) ||
-            (strncmp(input, "list-changes", 12) == 0 && (input[12] == '\0' || isspace((unsigned char)input[12])))) {
-            const char *arg = input + 12;
-            builtin_list_changes(arg, 1);
-            continue;
-        }
-        if (strncmp(input, "show", 4) == 0 && (input[4] == '\0' || isspace((unsigned char)input[4]))) {
+        if (strncmp(input, "help", 4) == 0 && (input[4] == '\0' || isspace((unsigned char)input[4]))) {
             const char *arg = input + 4;
-            builtin_list_changes(arg, 1);
+            while (isspace((unsigned char)*arg)) {
+                ++arg;
+            }
+            cli_print_sb_help(arg);
             continue;
         }
-        if (strncmp(input, "status", 6) == 0 && (input[6] == '\0' || isspace((unsigned char)input[6]))) {
-            const char *arg = input + 6;
-            builtin_list_changes(arg, 1);
+
+        SbCommand sb = cli_parse_sb_command(input);
+        if (sb.kind != SB_CMD_NONE) {
+            switch (sb.kind) {
+            case SB_CMD_HELP:
+                cli_print_sb_help(sb.args);
+                break;
+            case SB_CMD_STATUS:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("status");
+                } else {
+                    builtin_list_changes(sb.args, 1);
+                }
+                break;
+            case SB_CMD_COMMIT:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("commit");
+                } else {
+                    builtin_commit(sb.args);
+                }
+                break;
+            case SB_CMD_ROLLBACK:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("rollback");
+                } else {
+                    builtin_rollback(sb.args);
+                }
+                break;
+            case SB_CMD_SAVEPOINT:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("savepoint");
+                } else {
+                    builtin_savepoint(sb.args);
+                }
+                break;
+            case SB_CMD_AUTOCOMMIT:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("auto-commit");
+                } else {
+                    builtin_auto_commit(sb.args);
+                }
+                break;
+            case SB_CMD_UNKNOWN:
+                fprintf(stderr, "sb: unknown command '%s'. Run 'sb help' for available commands.\n", sb.subcmd);
+                break;
+            case SB_CMD_NONE:
+            default:
+                break;
+            }
             continue;
         }
 
@@ -5614,7 +5063,6 @@ int main(int argc, char **argv) {
         }
 
         free_commands(commands);
-        auto_commit_run();
     }
 
     // Cleanup
@@ -5623,9 +5071,6 @@ int main(int argc, char **argv) {
     history_free();
     if (g_autocomplete) {
         Autocomplete_destroy(g_autocomplete);
-    }
-    if (g_txlog) {
-        TransactionLog_destroy(g_txlog);
     }
     if (g_container) {
         Container_destroy(g_container);

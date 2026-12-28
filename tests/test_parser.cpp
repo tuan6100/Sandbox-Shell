@@ -136,4 +136,85 @@ TEST(ParserTest, SeparatesCommandsWithSemicolon) {
     free_commands(piped);
 }
 
+TEST(ParserTest, ParsesSafeIntegersWithFallback) {
+    EXPECT_EQ(parser_parse_int_safe("42", -1), 42);
+    EXPECT_EQ(parser_parse_int_safe("-7", 0), -7);
+    EXPECT_EQ(parser_parse_int_safe("", 99), 99);
+    EXPECT_EQ(parser_parse_int_safe(nullptr, 99), 99);
+    EXPECT_EQ(parser_parse_int_safe("abc", 12), 12);
+    EXPECT_EQ(parser_parse_int_safe("99999999999999999999999", 5), 5);
+}
+
+TEST(ParserTest, ExtractsQuoteAwareCliTokens) {
+    const char *src = R"(  --path '/tmp/my dir' --name "*.log" escaped\ arg  )";
+    const char *cur = src;
+    char tok[128];
+
+    ASSERT_TRUE(parser_next_token(&cur, tok, sizeof(tok)));
+    EXPECT_STREQ(tok, "--path");
+    ASSERT_TRUE(parser_next_token(&cur, tok, sizeof(tok)));
+    EXPECT_STREQ(tok, "/tmp/my dir");
+    ASSERT_TRUE(parser_next_token(&cur, tok, sizeof(tok)));
+    EXPECT_STREQ(tok, "--name");
+    ASSERT_TRUE(parser_next_token(&cur, tok, sizeof(tok)));
+    EXPECT_STREQ(tok, "*.log");
+    ASSERT_TRUE(parser_next_token(&cur, tok, sizeof(tok)));
+    EXPECT_STREQ(tok, "escaped arg");
+    EXPECT_FALSE(parser_next_token(&cur, tok, sizeof(tok)));
+}
+
+TEST(ParserTest, ParsesSelectionTokensAndRanges) {
+    int sel[5] = {0, 0, 0, 0, 0};
+    int mode = 99;
+
+    EXPECT_TRUE(parser_parse_selection_token("2-4", sel, 5, &mode));
+    EXPECT_EQ(mode, 0);
+    EXPECT_EQ(sel[0], 0);
+    EXPECT_EQ(sel[1], 1);
+    EXPECT_EQ(sel[2], 1);
+    EXPECT_EQ(sel[3], 1);
+    EXPECT_EQ(sel[4], 0);
+
+    EXPECT_TRUE(parser_parse_selection_token("+1", sel, 5, &mode));
+    EXPECT_EQ(mode, 1);
+    EXPECT_EQ(sel[0], 1);
+
+    EXPECT_TRUE(parser_parse_selection_token("-3", sel, 5, &mode));
+    EXPECT_EQ(mode, -1);
+    EXPECT_EQ(sel[2], 0);
+
+    EXPECT_TRUE(parser_parse_selection_token("!2-4", sel, 5, &mode));
+    EXPECT_EQ(mode, -1);
+    EXPECT_EQ(sel[1], 0);
+    EXPECT_EQ(sel[3], 0);
+
+    EXPECT_FALSE(parser_parse_selection_token("0", sel, 5, nullptr));
+    EXPECT_FALSE(parser_parse_selection_token("6", sel, 5, nullptr));
+    EXPECT_FALSE(parser_parse_selection_token("4-2", sel, 5, nullptr));
+    EXPECT_FALSE(parser_parse_selection_token("bad", sel, 5, nullptr));
+}
+
+TEST(ParserTest, StripsSudoPrefixAndPreservesUserSwitch) {
+    char buf[128];
+
+    snprintf(buf, sizeof(buf), "sudo -E -n ls -la");
+    EXPECT_TRUE(parser_strip_sudo_prefix(buf, sizeof(buf), "/bin/bash"));
+    EXPECT_STREQ(buf, "ls -la");
+
+    snprintf(buf, sizeof(buf), "sudo -g wheel id");
+    EXPECT_TRUE(parser_strip_sudo_prefix(buf, sizeof(buf), "/bin/bash"));
+    EXPECT_STREQ(buf, "id");
+
+    snprintf(buf, sizeof(buf), "sudo -u bob whoami");
+    EXPECT_TRUE(parser_strip_sudo_prefix(buf, sizeof(buf), "/bin/bash"));
+    EXPECT_STREQ(buf, "sudo -u bob whoami");
+
+    snprintf(buf, sizeof(buf), "sudo -i");
+    EXPECT_TRUE(parser_strip_sudo_prefix(buf, sizeof(buf), "/bin/zsh"));
+    EXPECT_STREQ(buf, "/bin/zsh");
+
+    snprintf(buf, sizeof(buf), "sudo   ");
+    EXPECT_FALSE(parser_strip_sudo_prefix(buf, sizeof(buf), "/bin/sh"));
+}
+
 } // namespace

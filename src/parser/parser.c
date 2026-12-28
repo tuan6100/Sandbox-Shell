@@ -5,8 +5,12 @@
  */
 
 #include "parser.h"
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>             
+#include <string.h>
 
 /**
  * @brief Allocate and zero-initialize a single Command AST node.
@@ -128,4 +132,164 @@ void free_commands(Command *cmd) {
         free(cmd);
         cmd = next;
     }
+}
+
+int parser_parse_int_safe(const char *s, int fallback) {
+    if (!s || *s == '\0') {
+        return fallback;
+    }
+    errno = 0;
+    char *end = nullptr;
+    long val = strtol(s, &end, 10);
+    if (end == s || errno == ERANGE || val < INT_MIN || val > INT_MAX) {
+        return fallback;
+    }
+    return (int)val;
+}
+
+bool parser_next_token(const char **cursor, char *out, size_t out_sz) {
+    if (!cursor || !*cursor || !out || out_sz < 2) {
+        return false;
+    }
+    const char *p = *cursor;
+    while (*p && isspace((unsigned char)*p)) {
+        ++p;
+    }
+    if (*p == '\0') {
+        *cursor = p;
+        return false;
+    }
+
+    size_t n = 0;
+    char quote = '\0';
+    while (*p) {
+        if (quote != '\0') {
+            if (*p == quote) {
+                quote = '\0';
+                ++p;
+                continue;
+            }
+            if (quote == '"' && *p == '\\' && p[1] != '\0') {
+                ++p;
+            }
+            if (n + 1 < out_sz) {
+                out[n++] = *p;
+            }
+            ++p;
+        } else {
+            if (isspace((unsigned char)*p)) {
+                break;
+            }
+            if (*p == '\'' || *p == '"') {
+                quote = *p;
+                ++p;
+                continue;
+            }
+            if (*p == '\\' && p[1] != '\0') {
+                ++p;
+            }
+            if (n + 1 < out_sz) {
+                out[n++] = *p;
+            }
+            ++p;
+        }
+    }
+    out[n] = '\0';
+    *cursor = p;
+    return true;
+}
+
+bool parser_parse_selection_token(const char *tok, int *sel, int n, int *out_mode) {
+    if (!tok || *tok == '\0') {
+        return false;
+    }
+    int mode = 0;
+    if (*tok == '+') {
+        mode = 1;
+        ++tok;
+    } else if (*tok == '-' || *tok == '!') {
+        mode = -1;
+        ++tok;
+    }
+    if (out_mode) {
+        *out_mode = mode;
+    }
+    if (*tok == '\0') {
+        return false;
+    }
+
+    int target_val = mode == -1 ? 0 : 1;
+    int a = 0;
+    int b = 0;
+    char tail = '\0';
+    if (sscanf(tok, "%d-%d%c", &a, &b, &tail) == 2) {
+        if (a < 1 || b > n || a > b) {
+            return false;
+        }
+        if (sel) {
+            for (int i = a - 1; i < b; ++i) {
+                sel[i] = target_val;
+            }
+        }
+        return true;
+    }
+    if (sscanf(tok, "%d%c", &a, &tail) == 1) {
+        if (a < 1 || a > n) {
+            return false;
+        }
+        if (sel) {
+            sel[a - 1] = target_val;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parser_strip_sudo_prefix(char *input, size_t buf_sz, const char *fallback_shell) {
+    if (!input || buf_sz == 0) {
+        return false;
+    }
+    if (strncmp(input, "sudo", 4) != 0 || (input[4] != ' ' && input[4] != '\0')) {
+        return input[0] != '\0';
+    }
+
+    const char *rest = input + 4;
+    while (*rest == ' ') {
+        ++rest;
+    }
+
+    while (*rest == '-') {
+        if ((rest[1] == 'E' || rest[1] == 'n' || rest[1] == 'H') &&
+            (rest[2] == '\0' || rest[2] == ' ')) {
+            rest += 2;
+            while (*rest == ' ') {
+                ++rest;
+            }
+        } else if (rest[1] == 'u') {
+            /* Preserve full `sudo -u <user> ...` for fake-sudo shim */
+            return true;
+        } else if (rest[1] == 'g') {
+            rest += 2;
+            while (*rest == ' ') {
+                ++rest;
+            }
+            while (*rest && *rest != ' ') {
+                ++rest;
+            }
+            while (*rest == ' ') {
+                ++rest;
+            }
+        } else if ((rest[1] == 'i' || rest[1] == 's') && (rest[2] == '\0' || rest[2] == ' ')) {
+            const char *sh = (fallback_shell && fallback_shell[0] != '\0') ? fallback_shell : "/bin/sh";
+            snprintf(input, buf_sz, "%s", sh);
+            return true;
+        } else {
+            break;
+        }
+    }
+
+    if (rest > input) {
+        memmove(input, rest, strlen(rest) + 1);
+    }
+    return input[0] != '\0';
 }
