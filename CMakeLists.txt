@@ -11,8 +11,19 @@ project(SandboxShell
 
 set(CMAKE_C_STANDARD 23)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+if(CMAKE_VERSION VERSION_LESS "3.27" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag("-std=gnu23" COMPILER_SUPPORTS_GNU23)
+    if(COMPILER_SUPPORTS_GNU23)
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-std=gnu23>)
+    endif()
+endif()
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+set(SANDBOX_ENABLE_SANITIZERS "AUTO" CACHE STRING
+    "Enable ASan+UBSan on sandboxshell and static libraries: AUTO (ON for Debug), ON, or OFF")
+set_property(CACHE SANDBOX_ENABLE_SANITIZERS PROPERTY STRINGS AUTO ON OFF)
 
 add_subdirectory(src)
 
