@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "autocomplete.h"
 #include <dirent.h> 
 #include <stdio.h>
@@ -185,37 +187,6 @@ char **Autocomplete_query(Autocomplete *ac, const char *prefix, int *count) {
         *count = vec.count;
     }
     return vec.data;
-}
-
-char *Autocomplete_best(Autocomplete *ac, const char *prefix) {
-    if (!ac || !prefix) {
-        return nullptr;
-    }
-    int count = 0;
-    char **results = Autocomplete_query(ac, prefix, &count);
-    if (!results || count == 0) {
-        Autocomplete_free_results(results, count);
-        return nullptr;
-    }
-    if (count == 1) {
-        char *best = strdup(results[0]);
-        Autocomplete_free_results(results, count);
-        return best;
-    }
-
-    // Find longest common prefix among all results
-    int lcp_len = (int)strlen(results[0]);
-    for (int i = 1; i < count && lcp_len > 0; ++i) {
-        int j = 0;
-        while (j < lcp_len && results[i][j] == results[0][j]) {
-            ++j;
-        }
-        lcp_len = j;
-    }
-
-    char *best = strndup(results[0], (size_t)lcp_len);
-    Autocomplete_free_results(results, count);
-    return best;
 }
 
 void Autocomplete_free_results(char **results, int count) {
