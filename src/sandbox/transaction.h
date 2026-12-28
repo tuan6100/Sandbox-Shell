@@ -2,174 +2,270 @@
 #define TRANSACTION_H
 
 /**
- * Transaction Logging Subsystem for SandboxShell
+ * Transactional Commit, Isolation, Pending Inspection & Rollback API for SandboxShell
  *
- * This header defines the transaction logging interface for recording,
- * committing, and rolling back file system operations (CREATE, MODIFY, DELETE,
- * RENAME) performed within the sandbox mirror.
- *
- * Concepts:
- *   - Write-Ahead Transaction Journal: Records pending mutations before or as
- *     they occur in the sandbox mirror.
- *   - Two-Phase Commit Gate: User confirms pending transactions, followed by
- *     batch synchronization to the real filesystem.
- *   - Granular Savepoint: Checkpoints within the transaction stream that allow
- *     partial rollbacks without losing prior uncommitted work.
+ * This header defines the transactional filesystem layer built on top of Sandbox:
+ *   - Pending Change Discovery, Filtering, Sorting & Colorized Diff Inspection
+ *   - Commit Isolation (per-UID global flock serialization & TOCTOU re-validation)
+ *   - Atomic All-or-Nothing Batch Commit with Backup/Undo Rollback & Sudo Elevation
+ *   - Three-Way Conflict Resolution Strategies (REPLACE, TOP, END, WORDS, MARKERS, SKIP)
+ *   - Deduplicated Snapshot Savepoints, History Checkpoints & Full/Selective Rollback
  */
 
-#include <time.h>
+#include "sandbox.h"
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @enum TransactionOpType
- * @brief Categorizes file operations tracked within the sandbox.
+ * @enum SandboxCommitError
+ * @brief Negative status codes returned by Sandbox_commit / Sandbox_commit_selected.
  */
 typedef enum {
-    TRANSACTION_OP_CREATE = 1, // New file creation in the sandbox
-    TRANSACTION_OP_MODIFY = 2, // In-place file modification
-    TRANSACTION_OP_DELETE = 3, // File deletion/removal marker
-    TRANSACTION_OP_RENAME = 4, // File renaming/moving operation
-} TransactionOpType;
+    SB_COMMIT_ERR_AUTH = -1, // Authentication failed or invalid arguments
+    SB_COMMIT_ERR_BUSY = -2, // Commit lock busy (another session is committing)
+    SB_COMMIT_ERR_CONFLICT = -3, // Host file modified concurrently after collect
+    SB_COMMIT_ERR_IO = -4, // I/O failure during commit (batch rolled back)
+    SB_COMMIT_ERR_PERM = -5, // Root privileges required and elevation via sudo failed
+} SandboxCommitError;
 
 /**
- * @struct Transaction
- * @brief Records an individual file mutation entry.
- * @var Transaction::type
- *   The type of operation (CREATE, MODIFY, DELETE, RENAME).
- * @var Transaction::original_path
- *   Absolute path on the host / real filesystem (PATH_MAX = 4096).
- * @var Transaction::modified_path
- *   Path within the sandbox mirror storing the modified content.
- * @var Transaction::timestamp
- *   Epoch timestamp (seconds) when the operation was recorded via time(NULL).
- * @var Transaction::applied
- *   Flag indicating commit state (1 = committed or discarded, 0 = pending).
+ * @enum SbPendingKind
+ * @brief Classification of changes detected within the sandbox overlay/mirror.
+ */
+typedef enum {
+    SB_PENDING_NEW = 0, // File created in sandbox; does not exist on host
+    SB_PENDING_MODIFY = 1, // File exists on host but was modified in sandbox
+    SB_PENDING_DELETE = 2, // File or directory deleted / OverlayFS whiteout
+    SB_PENDING_CONFLICT = 3 // File modified in sandbox AND changed on host
+} SbPendingKind;
+
+/**
+ * @enum SbConflictResolution
+ * @brief Merge and conflict resolution strategies for concurrent file edits.
+ */
+typedef enum {
+    SB_CONFLICT_REPLACE = 0, // Overwrite real host file with sandbox version
+    SB_CONFLICT_TOP = 1, // Prepend sandbox content to top of host file
+    SB_CONFLICT_END = 2, // Append sandbox content to bottom of host file
+    SB_CONFLICT_WORDS = 3, // Replace differing words using LCS word diff
+    SB_CONFLICT_MARKERS = 4, // Insert git-style <<<<<<< / ======= markers
+    SB_CONFLICT_SKIP = 5 // Skip committing this file; retain pending state
+} SbConflictResolution;
+
+/**
+ * @struct PendingEntry
+ * @brief Describes a single staged filesystem mutation.
  */
 typedef struct {
-    TransactionOpType type;
-    char original_path[4096]; // Original path in real filesystem (PATH_MAX)
-    char modified_path[4096]; // Path in sandbox mirror where file resides
-    time_t timestamp; // System timestamp captured at record time
-    int applied; // 1 = committed / discarded; 0 = pending
-} Transaction;
+    SbPendingKind kind;
+    SbConflictResolution conflict_resolution;
+    char real_path[4096]; // Absolute real-FS destination path (PATH_MAX)
+    char src_path[4096]; // Sandbox source path (empty for DELETE)
+    char whiteout_path[4096]; // OverlayFS whiteout path to remove after commit
+    int is_symlink; // 1 = symlink; 0 = regular file/directory
+    int is_delete_conflict; // 1 = DELETE conflicts with concurrent host edit
+    int host_existed; // 1 = existed, 0 = did not exist, -1 = inaccessible
+    uint32_t host_crc; // Host regular-file CRC-32 at collect time
+    int64_t host_mtime_sec; // Host mtime seconds at collect time
+    int64_t host_mtime_nsec; // Host mtime nanoseconds at collect time
+    int64_t old_size; // Host file size in bytes before change
+    int64_t new_size; // Sandbox file size in bytes after change
+    int64_t size_delta; // Net disk size change (new_size - old_size)
+} PendingEntry;
 
 /**
- * @struct TransactionLog
- * @brief Transaction journal holding an array of recorded operations.
- * @var TransactionLog::operations
- *   Heap-allocated array of Transaction entries.
- * @var TransactionLog::operation_count
- *   Total number of recorded transactions in the journal.
- * @var TransactionLog::max_operations
- *   Maximum capacity of the operations array before exhaustion.
- * @var TransactionLog::is_active
- *   Status flag indicating whether logging is active.
- * @var TransactionLog::auto_commit
- *   Flag indicating whether operations should automatically commit.
+ * @struct PendingList
+ * @brief Dynamic collection of PendingEntry records staged in the sandbox.
  */
 typedef struct {
-    Transaction *operations;
-    int operation_count;
-    int max_operations;
-    int is_active; // Whether transaction tracking is active
-    char auto_commit; // Auto-commit flag
-} TransactionLog;
+    PendingEntry *items;
+    int count;
+    int capacity;
+} PendingList;
 
 /**
- * @brief Allocate and initialize a new transaction log.
- * @param max_operations Maximum number of transaction entries to accommodate.
- * @return Allocated TransactionLog pointer, or NULL on error.
+ * @enum SbSortField
+ * @brief Supported sort keys for pending sandbox change lists.
  */
-TransactionLog *TransactionLog_create(int max_operations);
+typedef enum {
+    SB_SORT_NONE = 0,
+    SB_SORT_PATH = 1,   // Full real_path lexicographical order
+    SB_SORT_NAME = 2,   // File basename lexicographical order
+    SB_SORT_SIZE = 3,   // Net size_delta order
+    SB_SORT_STATUS = 4, // Status priority (CONFLICT, NEW, MODIFY, DELETE)
+} SbSortField;
 
 /**
- * @brief Append a file operation to the transaction log.
- * @param log Active TransactionLog pointer.
- * @param type Operation type (CREATE, MODIFY, DELETE, RENAME).
- * @param real_path Destination path on real host filesystem.
- * @param sandbox_path Source path in the sandbox mirror.
- * @return 0 on success, -1 on capacity error or invalid argument.
+ * @struct PendingFilterSort
+ * @brief Filter and sort criteria applied to a PendingList view.
  */
-int TransactionLog_record(TransactionLog *log, TransactionOpType type, const char *real_path, const char *sandbox_path);
+typedef struct {
+    const char *path_filter; // Substring or glob (*, ?) matched against real_path
+    const char *name_filter; // Substring or glob (*, ?) matched against basename
+    int status_mask; // 0 = all; otherwise bitmask of (1 << SbPendingKind)
+    SbSortField sort_by; // Sort key (SB_SORT_NONE = keep discovery order)
+    int sort_desc; // 1 = descending, 0 = ascending
+} PendingFilterSort;
+
 
 /**
- * @brief Count how many transactions remain uncommitted (applied == 0).
- * @param log Active TransactionLog pointer.
- * @return Number of pending transactions, or 0 if log is NULL.
+ * @brief Collect all pending changes into a dynamically allocated PendingList.
+ * @param sandbox Active sandbox instance.
+ * @return Allocated PendingList pointer, or NULL on error. Free with PendingList_destroy().
  */
-int TransactionLog_pending_count(TransactionLog *log);
+PendingList *Sandbox_collect_pending(Sandbox *sandbox);
 
 /**
- * @brief Print formatted summary of all uncommitted transactions to stdout.
- * @param log Active TransactionLog pointer.
+ * @brief Get total number of pending entries in the list.
+ * @param pl Pointer to PendingList.
+ * @return Number of entries, or 0 if list is NULL.
  */
-void TransactionLog_print_pending(TransactionLog *log);
+int PendingList_count(const PendingList *pl);
 
 /**
- * @brief Apply a single recorded operation from the sandbox to the real filesystem.
- * @param log Active TransactionLog pointer.
- * @param index 0-based index of operation to apply.
- * @return 0 on success, -1 on command error.
+ * @brief Retrieve a pointer to the entry at index i.
+ * @param pl Pointer to PendingList.
+ * @param i  0-based index.
+ * @return Constant pointer to PendingEntry, or NULL if out of bounds.
  */
-int TransactionLog_commit_operation(TransactionLog *log, int index);
+const PendingEntry *PendingList_get(const PendingList *pl, int i);
 
 /**
- * @brief Interactively confirm and commit all pending transactions.
- * @param log Active TransactionLog pointer.
- * @param password OS password argument (retained for API compatibility).
- * @return Number of transactions committed, 0 if canceled, or -1 on error.
+ * @brief Set the conflict resolution strategy for a specific entry.
+ * @param pl  Pointer to PendingList.
+ * @param i   0-based index.
+ * @param res Conflict resolution enum (REPLACE, TOP, END, WORDS, MARKERS, SKIP).
  */
-int TransactionLog_commit_all(TransactionLog *log, const char *password);
+void PendingList_set_resolution(PendingList *pl, int i, SbConflictResolution res);
 
 /**
- * @brief Discard all uncommitted transactions without modifying real filesystem.
- * @param log Active TransactionLog pointer.
+ * @brief Set the conflict resolution strategy for all entries in the list.
+ * @param pl  Pointer to PendingList.
+ * @param res Conflict resolution enum.
  */
-void TransactionLog_rollback(TransactionLog *log);
+void PendingList_set_all_resolution(PendingList *pl, SbConflictResolution res);
 
 /**
- * @brief Query auto-commit status.
- * @param log Active TransactionLog pointer.
- * @return 1 if auto-commit is enabled, 0 otherwise.
+ * @brief Build a filtered & sorted index view into `pl` without mutating `pl`.
+ * @param pl          Source PendingList.
+ * @param opts        Filter and sort options (NULL = all entries in original order).
+ * @param out_indices Caller-allocated array of at least PendingList_count(pl) ints.
+ * @return Number of indices written to out_indices.
  */
-int TransactionLog_is_auto_commit(const TransactionLog *log);
+int PendingList_build_view(const PendingList *pl, const PendingFilterSort *opts, int *out_indices);
 
 /**
- * @brief Enable or disable auto-commit mode.
- * @param log Active TransactionLog pointer.
- * @param enable 1 to enable auto-commit, 0 to disable.
+ * @brief Free a PendingList allocated by Sandbox_collect_pending().
+ * @param pl Pointer to PendingList (safely ignored if NULL).
  */
-void TransactionLog_set_auto_commit(TransactionLog *log, int enable);
+void PendingList_destroy(PendingList *pl);
 
 /**
- * @brief Translate TransactionOpType enum to a human-readable string.
- * @param type Operation enum value.
- * @return String literal ("CREATE", "MODIFY", "DELETE", "RENAME", or "UNKNOWN").
+ * @brief Display a colorized content diff for a single PendingEntry to stdout.
+ * @param e Pointer to the PendingEntry to inspect.
  */
-const char *TransactionLog_op_type_str(TransactionOpType type);
+void Sandbox_print_entry_diff(const PendingEntry *e);
 
 /**
- * @brief Create a savepoint marking the current transaction position.
- * @param log Active TransactionLog pointer.
- * @return Non-negative savepoint ID, or -1 if log is NULL.
+ * @brief Acquire the per-UID global commit lock (non-blocking flock with timeout).
+ * @param sandbox Active sandbox (used to place lock in the same non-overlaid parent dir).
+ * @param timeout_ms Maximum time in milliseconds to wait for another session's commit.
+ * @return Lock file descriptor (>= 0) on success, or -1 on timeout/error.
  */
-int TransactionLog_savepoint(TransactionLog *log);
+int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms);
 
 /**
- * @brief Roll back only the operations recorded after a designated savepoint.
- * @param log Active TransactionLog pointer.
- * @param savepoint_id Integer returned by a prior TransactionLog_savepoint() call.
+ * @brief Release a commit lock acquired via Sandbox_acquire_commit_lock().
+ * @param lock_fd Lock file descriptor (no-op if < 0).
  */
-void TransactionLog_rollback_to(TransactionLog *log, int savepoint_id);
+void Sandbox_release_commit_lock(int lock_fd);
 
 /**
- * @brief Destroy the transaction log and free all allocated heap memory.
- * @param log Active TransactionLog pointer (safe to call with NULL).
+ * @brief Commit all staged changes to the real filesystem after authentication.
+ * @param sandbox Active sandbox.
+ * @param username Current OS username.
+ * @param password User login password (or "" for passwordless accounts).
+ * @return Number of files committed on success, or negative SandboxCommitError code.
  */
-void TransactionLog_destroy(TransactionLog *log);
+int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password);
+
+/**
+ * @brief Selectively commit specified pending entries to the real filesystem.
+ * @param sandbox Active sandbox.
+ * @param username Host OS username.
+ * @param password Host OS password (or "" for passwordless accounts).
+ * @param list Pending list from Sandbox_collect_pending().
+ * @param selected Array of 0-based indices into list to commit.
+ * @param n_selected Number of elements in selected array.
+ * @return Number of files committed on success, or negative SandboxCommitError code.
+ */
+int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *password,
+                            PendingList *list, const int *selected, int n_selected);
+
+/**
+ * @brief Internal entry point invoked via `sudo` to commit system paths that
+ *        require root privileges while preserving atomicity and rollback.
+ * @param sandbox_root  Sandbox root directory path.
+ * @param manifest_path Path to the binary commit manifest inside sandbox_root/.work/.
+ * @return Process exit code (0 if result written, non-zero on fatal error).
+ */
+int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_path);
+
+/**
+ * @brief Create a named savepoint snapshot of the current sandbox state.
+ * @param sandbox Active sandbox.
+ * @param name Savepoint identifier name (or NULL for auto-numbering).
+ * @param out_id Output buffer to receive generated ID string.
+ * @param out_id_size Size of out_id buffer.
+ * @return 0 on success, -1 on error.
+ */
+int Sandbox_savepoint_create(Sandbox *sandbox, const char *name, char *out_id, size_t out_id_size);
+
+/**
+ * @brief Record automatic history checkpoint before command execution.
+ * @param sandbox Active sandbox.
+ * @param cmd_str Command string executed.
+ * @return History index (>= 1), or -1 on error.
+ */
+int Sandbox_checkpoint_history(Sandbox *sandbox, const char *cmd_str);
+
+/**
+ * @brief Roll back the sandbox to the initial clean state, discarding all changes.
+ * @param sandbox Active sandbox.
+ * @return 0 on success, -1 on error.
+ */
+int Sandbox_rollback_all(Sandbox *sandbox);
+
+/**
+ * @brief Selectively discard specific staged changes from the sandbox without
+ *        affecting other pending modifications or touching the real host FS.
+ * @param sandbox    Active sandbox.
+ * @param list       Pending list obtained from Sandbox_collect_pending().
+ * @param selected   Array of 0-based indices into list to roll back.
+ * @param n_selected Number of elements in selected array.
+ * @return Number of entries rolled back (>= 0), or -1 on invalid arguments.
+ */
+int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *selected, int n_selected);
+
+/**
+ * @brief Roll back the sandbox state to a designated savepoint.
+ * @param sandbox Active sandbox.
+ * @param name Savepoint name or ID string.
+ * @return 0 on success, -1 if not found.
+ */
+int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name);
+
+/**
+ * @brief Roll back sandbox filesystem state to N commands ago.
+ * @param sandbox Active sandbox.
+ * @param steps Number of commands to rewind (e.g. 1 for ~1).
+ * @return 0 on success, -1 if steps out of range.
+ */
+int Sandbox_rollback_history(Sandbox *sandbox, int steps);
 
 #ifdef __cplusplus
 }

@@ -178,7 +178,7 @@ static int64_t monotonic_ms() {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
-    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000L;
 }
 
 typedef struct {
@@ -186,7 +186,8 @@ typedef struct {
     int depth;
 } PrepopNode;
 
-/* True level-order (BFS) pre-population of upperdir directories up to `max_depth`,
+/**
+ * @brief True level-order (BFS) pre-population of upperdir directories up to `max_depth`,
  * bounded by both a directory budget and a monotonic deadline so fast SSDs cover
  * all levels cleanly while low-IOPS systems never stall. */
 static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max_depth,
@@ -213,7 +214,6 @@ static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max
     while (q_head < q_tail) {
         PrepopNode cur = queue[q_head];
         ++q_head;
-
         if (!cur.rel_path || cur.depth <= 0 ||
             (budget && *budget <= 0) ||
             (deadline_ms > 0 && monotonic_ms() >= deadline_ms)) {
@@ -221,14 +221,14 @@ static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max
             continue;
         }
 
-        int src_fd = (strcmp(cur.rel_path, ".") == 0)
+        int src_fd = strcmp(cur.rel_path, ".") == 0
                          ? dup(root_src_fd)
                          : openat(root_src_fd, cur.rel_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         if (src_fd < 0) {
             free(cur.rel_path);
             continue;
         }
-        int dst_fd = (strcmp(cur.rel_path, ".") == 0)
+        int dst_fd = strcmp(cur.rel_path, ".") == 0
                          ? dup(root_dst_fd)
                          : openat(root_dst_fd, cur.rel_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         if (dst_fd < 0) {
@@ -295,12 +295,12 @@ static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max
                 }
             }
             if (budget) {
-                --(*budget);
+                --*budget;
             }
 
             if (!need_opaque && cur.depth > 1 && (!budget || *budget > 0)) {
                 char child_rel[4096];
-                int cn = (strcmp(cur.rel_path, ".") == 0)
+                int cn = strcmp(cur.rel_path, ".") == 0
                              ? snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name)
                              : snprintf(child_rel, sizeof(child_rel), "%s/%s", cur.rel_path, ent->d_name);
                 if (cn > 0 && (size_t)cn < sizeof(child_rel)) {
@@ -555,7 +555,8 @@ static bool dir_has_direct_reg_files(const char *dir) {
     return found;
 }
 
-/* Fallback for system directories like /etc that contain a locked child mount
+/**
+ * @brief Fallback for system directories like /etc that contain a locked child mount
  * (e.g. /etc/machine-id on LXC/Proxmox/Docker/systemd-nspawn) where the kernel
  * rejects `lowerdir=/etc` directly in an unprivileged user namespace.
  *
@@ -809,15 +810,17 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
     return true;
 }
 
-/* Recursively overlay `dir` (or its writable subdirectories when `dir` contains
- * `sandbox_root` or locked submounts such as WSL2 mounts under /usr/lib). */
+/**
+ * @brief Recursively overlay `dir` (or its writable subdirectories when `dir` contains
+ * `sandbox_root` or locked submounts such as WSL2 mounts under /usr/lib).
+ */
 static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
                                    bool is_userns, int prepop_depth, int split_depth,
                                    char mounted_roots[][256], int *n_mounted) {
     if (!sandbox_root || !dir || is_path_under(dir, sandbox_root)) {
         return;
     }
-    /* /var/log is mounted as a volatile tmpfs separately. */
+    // /var/log is mounted as a volatile tmpfs separately.
     if (strcmp(dir, "/var/log") == 0) {
         return;
     }
@@ -845,6 +848,7 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
     if (pfd < 0) {
         return;
     }
+
     DIR *dp = fdopendir(pfd);
     if (!dp) {
         close(pfd);
@@ -853,7 +857,7 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
 
     int child_prepop = contains_sandbox
                            ? prepop_depth
-                           : ((split_depth <= 1 && prepop_depth > 3) ? 3 : prepop_depth);
+                           : split_depth <= 1 && prepop_depth > 3 ? 3 : prepop_depth;
     struct dirent *ent;
     while ((ent = readdir(dp)) != nullptr) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
@@ -874,9 +878,11 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
     closedir(dp);
 }
 
-/* Dynamically discover and overlay real top-level system directories under "/"
+/**
+ * @brief Dynamically discover and overlay real top-level system directories under "/"
  * without hardcoding distro layouts (covers both usrmerge distros and
- * non-usrmerge distros where /bin, /sbin, /lib, /lib64 are real directories). */
+ * non-usrmerge distros where /bin, /sbin, /lib, /lib64 are real directories).
+ */
 static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns,
                                         char mounted_roots[][256], int *n_mounted) {
     static const char *const skip_top[] = {
@@ -923,7 +929,8 @@ static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns
     closedir(dp);
 }
 
-/* Check whether a directory subtree contains any UNIX domain socket so host
+/**
+ * @brief Check whether a directory subtree contains any UNIX domain socket so host
  * daemon IPC directories under /run are never hidden behind OverlayFS. */
 static bool dir_contains_socket_fd(int dirfd, int depth) {
     if (dirfd < 0 || depth < 0) {
@@ -969,7 +976,8 @@ static bool dir_contains_socket_fd(int dirfd, int depth) {
     return found;
 }
 
-/* Replace /run with a writable volatile tmpfs while preserving all host IPC
+/**
+ * @brief Replace /run with a writable volatile tmpfs while preserving all host IPC
  * sockets and daemon runtime directories via recursive bind-mounts, and
  * overlaying non-socket subdirectories under <sandbox_root>/.work/<pid>_run/.
  * This allows tools on any distro to create new runtime directories directly
@@ -1212,7 +1220,7 @@ static int mount_isolated_tmp(const char *sandbox_root, const char *virt_cwd, bo
     if (saved_x11) {
         ovl_mkdir_p("/tmp/.X11-unix");
         if (mount(x11_save, "/tmp/.X11-unix", nullptr, MS_BIND | MS_REC, nullptr) != 0) {
-            /* Non-fatal: X11 forwarding unavailable inside sandbox */
+            // Non-fatal: X11 forwarding unavailable inside sandbox
         }
     }
 
@@ -1227,7 +1235,7 @@ static int mount_isolated_tmp(const char *sandbox_root, const char *virt_cwd, bo
             ovl_mkdir_p(upper_cwd);
             ovl_mkdir_p(work_cwd);
             if (mount_overlay_explicit(cwd_lower, upper_cwd, work_cwd, cwd_target) != 0) {
-                /* Fallback: bind-mount saved host dir read-only? Keep empty upper_cwd */
+                // Fallback: bind-mount saved host dir read-only? Keep empty upper_cwd
             }
         }
     }
@@ -1237,15 +1245,6 @@ static int mount_isolated_tmp(const char *sandbox_root, const char *virt_cwd, bo
 
 /**
  * @brief Mount an in-memory tmpfs filesystem over a volatile path.
- *
- * Algorithm:
- *   1. Verifies that `path` exists and is a directory via `stat()`.
- *   2. Invokes `mount("tmpfs", path, "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=0755")`.
- *      - `MS_NOSUID`: Prohibits setuid privilege escalation inside tmpfs.
- *      - `MS_NODEV`: Prohibits device node creation in tmpfs.
- *      - `size=256m`: Caps memory utilization to 256 megabytes.
- *   3. Returns 0 on success, -1 on failure.
- *
  * Invariant:
  *   Never mount tmpfs over `/tmp` or `/var/tmp` directly: `sandbox_root`
  *   normally resides under `/var/tmp` (or `/dev/shm`/`/tmp` as fallback), and
@@ -1486,7 +1485,8 @@ static void install_fake_sudo(const char *sandbox_root) {
     }
 }
 
-/* Synthesize writable, password-less /etc/shadow and /etc/gshadow stubs inside
+/**
+ * @brief Synthesize writable, password-less /etc/shadow and /etc/gshadow stubs inside
  * the already-mounted /etc OverlayFS (once per sandbox session, non-strict
  * userns only). Host shadow/gshadow files are mode 0000/0640 root-only and
  * unreadable inside unprivileged user namespaces; without writable stubs,
@@ -1547,7 +1547,7 @@ static void synthesize_shadow_file(const char *src_db, const char *dst_path, con
             fprintf(out, "%s:!:19000:0:99999:7:::\n", line);
         }
     }
-    bool ok = (fclose(out) == 0);
+    bool ok = fclose(out) == 0;
     fclose(in);
     if (!ok || rename(tmp_path, dst_path) != 0) {
         unlink(tmp_path);
@@ -1581,8 +1581,10 @@ static void synthesize_virtual_shadow_stubs() {
     synthesize_empty_writable("/etc/.pwd.lock", "/etc/.sb_pwd_lock_stub");
 }
 
-/* Open libsandbox_preload.so on the host filesystem BEFORE unshare(CLONE_NEWNS)
- * so mount overlays or CWD bind-mounts can never hide the shared library. */
+/**
+ * @brief Open libsandbox_preload.so on the host filesystem BEFORE unshare(CLONE_NEWNS)
+ * so mount overlays or CWD bind-mounts can never hide the shared library.
+ */
 static int open_preload_source_fd() {
     char exe_path[4096];
     ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
@@ -1613,9 +1615,11 @@ static int open_preload_source_fd() {
     return open("/usr/local/lib/libsandbox_preload.so", O_RDONLY | O_CLOEXEC);
 }
 
-/* Stage libsandbox_preload.so atomically into <sandbox_root>/.sandbox_bin/ and
+/**
+ * @brief Stage libsandbox_preload.so atomically into <sandbox_root>/.sandbox_bin/ and
  * prepend it to LD_PRELOAD. Used automatically as a distro-agnostic fallback
- * when SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY (e.g. WSL2 / nested containers). */
+ * when SECCOMP_FILTER_FLAG_NEW_LISTENER returns EBUSY.
+ */
 static void install_preload_shim(const char *sandbox_root, int preload_src_fd) {
     if (!sandbox_root || sandbox_root[0] == '\0') {
         return;
@@ -1734,8 +1738,10 @@ static void install_preload_shim(const char *sandbox_root, int preload_src_fd) {
     }
 }
 
-/* Mask an existing directory with an empty read-only tmpfs (strict mode).
- * Relies directly on mount(2) atomically rejecting non-existent/non-dir targets. */
+/**
+ * @brief Mask an existing directory with an empty read-only tmpfs (strict mode).
+ * Relies directly on mount(2) atomically rejecting non-existent/non-dir targets.
+ */
 static void mask_dir_ro_tmpfs(const char *path) {
     if (!path) {
         return;
@@ -1745,8 +1751,10 @@ static void mask_dir_ro_tmpfs(const char *path) {
     }
 }
 
-/* Mask an existing regular file with read-only /dev/null bind mount (strict mode).
- * Relies directly on mount(2) atomically rejecting missing paths or directories. */
+/**
+ * @brief Mask an existing regular file with read-only /dev/null bind mount (strict mode).
+ * Relies directly on mount(2) atomically rejecting missing paths or directories.
+ */
 static void mask_file_devnull(const char *path) {
     if (!path) {
         return;
@@ -1778,7 +1786,9 @@ static void scrub_strict_env() {
     }
 }
 
-/* Hide host runtime sockets, shared memory, sandbox_root, and sensitive $HOME credentials. */
+/**
+ * @brief Hide host runtime sockets, shared memory, sandbox_root, and sensitive $HOME credentials.
+ */
 static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
     /* Replace /run, /dev/shm, and /mnt/wslg with isolated empty mounts directly
      * via mount(2) (no preceding stat() TOCTOU check). */
@@ -1795,14 +1805,14 @@ static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
         mask_dir_ro_tmpfs(sandbox_root);
     }
 
-    /* Mask sensitive system shadow files and remount /sys read-only if permitted */
+    // Mask sensitive system shadow files and remount /sys read-only if permitted
     mask_file_devnull("/etc/shadow");
     mask_file_devnull("/etc/gshadow");
     if (mount("/sys", "/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
         mount(nullptr, "/sys", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
     }
 
-    /* Mask sensitive credential directories and files inside $HOME */
+    // Mask sensitive credential directories and files inside $HOME
     const char *home = getenv("HOME");
     if (home && home[0] == '/') {
         static const char *const sensitive_dirs[] = {

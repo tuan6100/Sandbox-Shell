@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "sandbox.h"
+#include "transaction.h"
 
 namespace {
 
@@ -182,16 +183,23 @@ TEST_F(SandboxTest, ConflictMergeAppliesAllStrategiesViaCommitHelper) {
     rmdir(tmp_dir);
 }
 
-TEST(SandboxAuthTest, RejectsInvalidCredentials) {
+TEST(SandboxAuthTest, RejectsInvalidCredentialsAndChecksPasswordlessAccounts) {
     EXPECT_EQ(Sandbox_verify_password(nullptr, "password"), 0);
     EXPECT_EQ(Sandbox_verify_password("root", nullptr), 0);
     EXPECT_EQ(Sandbox_verify_password("nonexistent_user_99999", "password"), 0);
+    EXPECT_EQ(Sandbox_verify_password("nonexistent_user_99999", ""), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password(nullptr), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password(""), 0);
+    EXPECT_EQ(Sandbox_user_has_no_password("nonexistent_user_99999"), 0);
 
     const char *curr_user = std::getenv("USER");
     if (curr_user == nullptr) {
         curr_user = "root";
     }
+    // Wrong non-empty password must always be rejected (even for passwordless accounts)
     EXPECT_EQ(Sandbox_verify_password(curr_user, "incorrect_passwd_12345"), 0);
+    // Empty password succeeds if and only if the current user account has no password set
+    EXPECT_EQ(Sandbox_verify_password(curr_user, ""), Sandbox_user_has_no_password(curr_user));
 }
 
 TEST_F(SandboxTest, RejectsSavepointCommandInjectionAndPathTraversal) {
