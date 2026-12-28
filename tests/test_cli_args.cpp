@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include "cli_args.h"
+#include "config.h"
 
 namespace {
 
@@ -182,23 +183,32 @@ TEST(CliArgsTest, ParsesPendingFilterSortOptionsAndInteractiveCommands) {
     PendingViewState vs{};
     char rem[256] = {0};
     ASSERT_TRUE(cli_parse_pending_opts(
-        "--path /etc --name '*.conf' --status modify,conflict --sort size:desc --markers",
+        "--path /etc --name '*.conf' --pattern '!*.bak' --status modify,conflict --sort size:desc --markers",
         &vs, rem, sizeof(rem), true));
     EXPECT_STREQ(vs.path_filter, "/etc");
     EXPECT_STREQ(vs.name_filter, "*.conf");
+    EXPECT_STREQ(vs.pattern_filter, "!*.bak");
     EXPECT_EQ(vs.status_mask, (1 << SB_PENDING_MODIFY) | (1 << SB_PENDING_CONFLICT));
     EXPECT_EQ(vs.sort_by, SB_SORT_SIZE);
     EXPECT_TRUE(vs.sort_desc);
     EXPECT_STREQ(rem, "--markers");
 
-    EXPECT_EQ(cli_handle_interactive_filter_sort("fp /home", &vs), 1);
+    PendingViewState bad_vs{};
+    EXPECT_FALSE(cli_parse_pending_opts("--pattern '/[unterminated/'", &bad_vs, rem, sizeof(rem), true));
+
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fp /home", &vs), CLI_FS_FILTERED);
     EXPECT_STREQ(vs.path_filter, "/home");
-    EXPECT_EQ(cli_handle_interactive_filter_sort("s name asc", &vs), 1);
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fg *.log", &vs), CLI_FS_FILTERED);
+    EXPECT_STREQ(vs.pattern_filter, "*.log");
+    EXPECT_EQ(cli_handle_interactive_filter_sort("/httpd.*\\.conf$/", &vs), CLI_FS_FILTERED);
+    EXPECT_STREQ(vs.pattern_filter, "/httpd.*\\.conf$/");
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fg /[invalid/", &vs), CLI_FS_ERROR);
+    EXPECT_EQ(cli_handle_interactive_filter_sort("s name asc", &vs), CLI_FS_SORTED);
     EXPECT_EQ(vs.sort_by, SB_SORT_NAME);
     EXPECT_FALSE(vs.sort_desc);
-    EXPECT_EQ(cli_handle_interactive_filter_sort("fc", &vs), 1);
+    EXPECT_EQ(cli_handle_interactive_filter_sort("fc", &vs), CLI_FS_CLEARED);
     EXPECT_FALSE(cli_view_state_is_filtered(&vs));
-    EXPECT_EQ(cli_handle_interactive_filter_sort("1-3", &vs), 0);
+    EXPECT_EQ(cli_handle_interactive_filter_sort("1-3", &vs), CLI_FS_NONE);
 }
 
 } // namespace

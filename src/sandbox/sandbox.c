@@ -879,3 +879,21 @@ void Sandbox_remove_sidecar(Sandbox *sandbox, const char *real_path) {
     sb_sidecar_path(sandbox->sandbox_root, real_path, sc, sizeof(sc));
     unlink(sc);
 }
+
+bool sb_resolve_self_exe(char *out, size_t out_size) {
+    if (!out || out_size < 2) {
+        return false;
+    }
+    ssize_t rl = readlink("/proc/self/exe", out, out_size - 1);
+    if (rl <= 0 || (size_t)rl >= out_size) {
+        out[0] = '\0';
+        return false;
+    }
+    out[rl] = '\0';
+
+    constexpr size_t deleted_len = 10; // strlen(" (deleted)")
+    if ((size_t)rl > deleted_len && strcmp(out + rl - deleted_len, " (deleted)") == 0) {
+        out[rl - deleted_len] = '\0';
+    }
+    return out[0] == '/';
+}

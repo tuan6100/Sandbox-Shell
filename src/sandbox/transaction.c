@@ -8,6 +8,7 @@
 #include <fnmatch.h>
 #include <ftw.h>
 #include <linux/fs.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -163,10 +164,11 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
         snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename_str + 4);
 
         struct stat del_st;
-        if (lstat(real_target, &del_st) != 0) {
+        int lrc = lstat(real_target, &del_st);
+        if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox) ? 1 : 0;
+        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_target, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -175,10 +177,11 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
     // Device whiteout: char device (0, 0) -> delete real entry
     if (typeflag == FTW_F && S_ISCHR(sb->st_mode) && sb->st_rdev == 0) {
         struct stat del_st;
-        if (lstat(real_path, &del_st) != 0) {
+        int lrc = lstat(real_path, &del_st);
+        if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox) ? 1 : 0;
+        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_path, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -437,6 +440,56 @@ static bool pattern_matches_str(const char *pattern, const char *text) {
     return strstr(text, pattern) != nullptr;
 }
 
+static bool unified_pattern_matches(const char *pattern, const char *real_path) {
+    if (!pattern || pattern[0] == '\0') {
+        return true;
+    }
+    if (!real_path) {
+        return false;
+    }
+
+    bool negate = false;
+    const char *p = pattern;
+    if (*p == '!') {
+        negate = true;
+        ++p;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    bool matched = false;
+    size_t plen = strlen(p);
+    bool is_slash_regex = plen >= 2 && p[0] == '/' && p[plen - 1] == '/';
+    bool is_re_prefix = strncmp(p, "re:", 3) == 0;
+
+    if (is_slash_regex || is_re_prefix) {
+        char expr[256];
+        if (is_slash_regex) {
+            size_t elen = plen - 2;
+            if (elen >= sizeof(expr)) {
+                elen = sizeof(expr) - 1;
+            }
+            memcpy(expr, p + 1, elen);
+            expr[elen] = '\0';
+        } else {
+            snprintf(expr, sizeof(expr), "%s", p + 3);
+        }
+        regex_t re;
+        if (regcomp(&re, expr, REG_EXTENDED | REG_NOSUB) == 0) {
+            matched = regexec(&re, real_path, 0, nullptr, 0) == 0;
+            regfree(&re);
+        }
+    } else if (strpbrk(p, "*?[") != nullptr) {
+        matched = fnmatch(p, real_path, 0) == 0 ||
+                  fnmatch(p, pending_basename(real_path), 0) == 0;
+    } else {
+        matched = strstr(real_path, p) != nullptr;
+    }
+
+    return negate ? !matched : matched;
+}
+
 static int pending_entry_matches(const PendingEntry *entry, const PendingFilterSort *opts) {
     if (!entry) {
         return 0;
@@ -457,6 +510,11 @@ static int pending_entry_matches(const PendingEntry *entry, const PendingFilterS
     }
     if (opts->name_filter && opts->name_filter[0] != '\0') {
         if (!pattern_matches_str(opts->name_filter, pending_basename(entry->real_path))) {
+            return 0;
+        }
+    }
+    if (opts->pattern_filter && opts->pattern_filter[0] != '\0') {
+        if (!unified_pattern_matches(opts->pattern_filter, entry->real_path)) {
             return 0;
         }
     }
@@ -854,9 +912,6 @@ void Sandbox_print_entry_diff(const PendingEntry *e) {
     free(new_data);
 }
 
-/* ============================================================================
- * 2. Atomic Commit, Conflict Merge, Isolation Lock & Sudo Commit Helper
- * ============================================================================ */
 static unsigned long s_atomic_seq = 0;
 
 typedef struct {
@@ -1297,7 +1352,9 @@ static bool token_eq(const SbToken *a, const SbToken *b) {
     return a->len == b->len && memcmp(a->ptr, b->ptr, a->len) == 0;
 }
 
-/* Replace differing words from sandbox into real file */
+/**
+ * @brief Replace differing words from sandbox into real file
+ */
 static int merge_conflict_words(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = sb_read_entire_file(src, &src_len);
@@ -1875,7 +1932,7 @@ static bool entry_needs_root_privilege(const PendingEntry *e) {
             *sl = '\0';
         }
     }
-    /* Walk up to the nearest existing ancestor directory */
+    // Walk up to the nearest existing ancestor directory
     struct stat pst;
     while (anc[0] == '/') {
         if (stat(anc, &pst) == 0 && S_ISDIR(pst.st_mode)) {
@@ -1986,11 +2043,18 @@ static int sandbox_commit_via_sudo_helper(Sandbox *sandbox, PendingList *list,
                                           const int *selected, int n_selected,
                                           bool verify_toctou, const char *password) {
     char exe_path[4096];
-    ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (rl <= 0 || (size_t)rl >= sizeof(exe_path)) {
+    if (!sb_resolve_self_exe(exe_path, sizeof(exe_path))) {
         return SB_COMMIT_ERR_PERM;
     }
-    exe_path[rl] = '\0';
+    struct stat exe_st;
+    if (lstat(exe_path, &exe_st) != 0 ||
+        !S_ISREG(exe_st.st_mode) ||
+        (exe_st.st_uid != 0 && exe_st.st_uid != getuid()) ||
+        (exe_st.st_mode & 0002) != 0 ||
+        access(exe_path, X_OK) != 0) {
+        fprintf(stderr, "commit: executable '%s' is missing or unsafe to invoke via sudo\n", exe_path);
+        return SB_COMMIT_ERR_PERM;
+    }
 
     char work_dir[4128];
     snprintf(work_dir, sizeof(work_dir), "%s/.work", sandbox->sandbox_root);
@@ -2190,52 +2254,6 @@ int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_pat
     return res >= 0 ? 0 : 1;
 }
 
-int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password) {
-    if (!sandbox || !username || !password) {
-        return SB_COMMIT_ERR_AUTH;
-    }
-
-    if (!Sandbox_verify_password(username, password)) {
-        return SB_COMMIT_ERR_AUTH;
-    }
-
-    int lock_fd = Sandbox_acquire_commit_lock(sandbox, 5000);
-    if (lock_fd < 0) {
-        return SB_COMMIT_ERR_BUSY;
-    }
-
-    PendingList *pl = Sandbox_collect_pending(sandbox);
-    if (!pl) {
-        Sandbox_release_commit_lock(lock_fd);
-        return SB_COMMIT_ERR_IO;
-    }
-
-    int n = PendingList_count(pl);
-    if (n == 0) {
-        PendingList_destroy(pl);
-        Sandbox_release_commit_lock(lock_fd);
-        return 0;
-    }
-
-    int *all_idx = calloc((size_t)n, sizeof(int));
-    if (!all_idx) {
-        PendingList_destroy(pl);
-        Sandbox_release_commit_lock(lock_fd);
-        return SB_COMMIT_ERR_IO;
-    }
-    for (int i = 0; i < n; ++i) {
-        all_idx[i] = i;
-    }
-
-    int result = batch_needs_root_privilege(pl, all_idx, n)
-                     ? sandbox_commit_via_sudo_helper(sandbox, pl, all_idx, n, false, password)
-                     : sandbox_commit_entries_locked(sandbox, pl, all_idx, n, false);
-    free(all_idx);
-    PendingList_destroy(pl);
-    Sandbox_release_commit_lock(lock_fd);
-    return result;
-}
-
 int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *password,
                             PendingList *list, const int *selected, int n_selected) {
     if (!sandbox || !username || !password || !list || !selected || n_selected <= 0) {
@@ -2265,9 +2283,6 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
     return result;
 }
 
-/* ============================================================================
- * 3. Deduplicated Snapshots, Savepoints & Rollback
- * ============================================================================ */
 static bool is_valid_savepoint_name(const char *name) {
     if (!name || name[0] == '\0' || name[0] == '-') {
         return false;
@@ -2505,7 +2520,7 @@ static int snapshot_capture_dedup(const char *sandbox_root, const char *snap_dir
         close(src_fd);
         return -1;
     }
-    int prev_fd = (prev_snap_dir && prev_snap_dir[0] != '\0')
+    int prev_fd = prev_snap_dir && prev_snap_dir[0] != '\0'
                       ? open(prev_snap_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
                       : -1;
 

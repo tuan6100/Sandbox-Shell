@@ -274,6 +274,20 @@ bool sb_sidecar_exists(const char *sandbox_root, const char *real_path);
  */
 bool sb_is_protected_shadow_path(const char *real_path);
 
+/**
+ * @brief Resolve the absolute path of the current executable via `/proc/self/exe`.
+ *
+ * If the executable was replaced/reinstalled while running (e.g. via
+ * `sudo cmake --install` or a package upgrade), Linux appends `" (deleted)"`
+ * to `/proc/self/exe`. This helper strips that suffix so subsequent `sudo`
+ * elevation and preload library discovery continue to find the installed path.
+ *
+ * @param out      Destination buffer for the resolved executable path.
+ * @param out_size Size of destination buffer in bytes.
+ * @return true on success with an absolute path written to `out`, false otherwise.
+ */
+bool sb_resolve_self_exe(char *out, size_t out_size);
+
 #ifdef __cplusplus
 }
 #endif
