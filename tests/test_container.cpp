@@ -249,7 +249,11 @@ TEST(ContainerTest, DistroAgnosticCopyUpAndUnmappedChown) {
     }
 
     const std::string root = Sandbox_get_root(sandbox);
-    const std::string upper_hosts = root + "/upper/etc/hosts";
+    char resolved_hosts[4096] = {0};
+    const std::string host_real = (realpath("/etc/hosts", resolved_hosts) != nullptr)
+                                      ? std::string(resolved_hosts)
+                                      : std::string("/etc/hosts");
+    const std::string upper_hosts = root + "/upper" + host_real;
 
     pid_t pid = fork();
     ASSERT_GE(pid, 0);
@@ -290,6 +294,113 @@ TEST(ContainerTest, DistroAgnosticCopyUpAndUnmappedChown) {
 
     Container_destroy(container);
     Sandbox_destroy(sandbox);
+}
+
+TEST(ContainerTest, AllowWriteBypassesOverlayForRegisteredPath) {
+    Sandbox *sandbox = Sandbox_create();
+    ASSERT_NE(sandbox, nullptr);
+
+    Container *container = Container_create(Sandbox_get_root(sandbox));
+    ASSERT_NE(container, nullptr);
+    if (!container->can_newns) {
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+        GTEST_SKIP() << "Mount namespace unavailable in this environment";
+    }
+
+    char tmpl[] = "/tmp/sb_gtest_aw_XXXXXX";
+    char *base = mkdtemp(tmpl);
+    ASSERT_NE(base, nullptr);
+    const std::string allowed_dir = std::string(base) + "/direct";
+    const std::string isolated_dir = std::string(base) + "/isolated";
+    ASSERT_EQ(mkdir(allowed_dir.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir(isolated_dir.c_str(), 0755), 0);
+
+    Container_add_allow_write(container, allowed_dir.c_str());
+
+    const std::string direct_file = allowed_dir + "/live.txt";
+    const std::string staged_file = isolated_dir + "/staged.txt";
+
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        if (chdir(base) != 0) {
+            _exit(9);
+        }
+        if (Container_enter(container) != 0) {
+            _exit(10);
+        }
+        std::ofstream f1(direct_file, std::ios::binary | std::ios::trunc);
+        if (!f1.is_open()) {
+            _exit(11);
+        }
+        f1 << "direct_ok\n";
+        f1.close();
+
+        std::ofstream f2(staged_file, std::ios::binary | std::ios::trunc);
+        if (!f2.is_open()) {
+            _exit(12);
+        }
+        f2 << "staged_only\n";
+        f2.close();
+        _exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    struct stat st{};
+    EXPECT_EQ(stat(direct_file.c_str(), &st), 0) << "Allowed write path did not pass through to host";
+    EXPECT_NE(stat(staged_file.c_str(), &st), 0) << "Non-allowed sibling path leaked to host";
+
+    unlink(direct_file.c_str());
+    unlink(staged_file.c_str());
+    rmdir(allowed_dir.c_str());
+    rmdir(isolated_dir.c_str());
+    rmdir(base);
+    Container_destroy(container);
+    Sandbox_destroy(sandbox);
+}
+TEST(ContainerTest, EnterDoesNotTrapUserAsNobodyWhenMountNsUnavailable) {
+    Container container{};
+    std::memset(&container, 0, sizeof(container));
+    container.can_newuser = 1;
+    container.can_newns = 0;
+    container.can_newuts = 1;
+    container.strict_mode = 0;
+
+    uid_t orig_uid = getuid();
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        if (Container_enter(&container) != 0) {
+            _exit(2);
+        }
+        if (getuid() != orig_uid) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    // In strict mode, missing mount namespace capability must fail closed
+    container.strict_mode = 1;
+    pid_t strict_pid = fork();
+    ASSERT_GE(strict_pid, 0);
+    if (strict_pid == 0) {
+        Container_enter(&container);
+        _exit(0);
+    }
+    int strict_status = 0;
+    ASSERT_EQ(waitpid(strict_pid, &strict_status, 0), strict_pid);
+    ASSERT_TRUE(WIFEXITED(strict_status));
+    EXPECT_NE(WEXITSTATUS(strict_status), 0);
 }
 #endif
 

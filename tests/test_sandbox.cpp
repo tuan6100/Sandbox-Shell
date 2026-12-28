@@ -513,11 +513,15 @@ TEST_F(SandboxTest, PendingFilterByPathNameStatusAndSortOrders) {
     ASSERT_EQ(mkdir(sub_a.c_str(), 0755), 0);
     ASSERT_EQ(mkdir(sub_b.c_str(), 0755), 0);
 
-    /* Host baseline files for MODIFY and DELETE */
+    /* Host baseline files for MODIFY and DELETE (backdate mtime before Sandbox_create
+     * so fine-grained filesystems never misclassify them as concurrent host conflicts). */
     const std::string host_mod = sub_a + "/config.ini";
     const std::string host_del = sub_b + "/old.log";
     writeFile(host_mod, "1234567890\n"); /* 11 bytes */
     writeFile(host_del, "delete_me_1234567890\n"); /* 21 bytes */
+    timespec past[2] = {{time(nullptr) - 10, 0}, {time(nullptr) - 10, 0}};
+    utimensat(AT_FDCWD, host_mod.c_str(), past, 0);
+    utimensat(AT_FDCWD, host_del.c_str(), past, 0);
 
     const std::string root = Sandbox_get_root(sandbox_);
     const std::string up_tmp = root + "/upper" + tmp_dir;
