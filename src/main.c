@@ -4606,9 +4606,8 @@ int main(int argc, char **argv) {
     g_container = Container_create(Sandbox_get_root(g_sandbox));
     if (g_container && !g_container->can_newns) {
         char self_exe[4096] = "/path/to/sandboxshell";
-        ssize_t elen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
-        if (elen > 0 && (size_t)elen < sizeof(self_exe)) {
-            self_exe[elen] = '\0';
+        if (!sb_resolve_self_exe(self_exe, sizeof(self_exe))) {
+            snprintf(self_exe, sizeof(self_exe), "/path/to/sandboxshell");
         }
         if (g_container->apparmor_userns_restricted) {
             fprintf(stderr,

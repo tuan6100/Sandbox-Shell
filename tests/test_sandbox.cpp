@@ -871,4 +871,15 @@ TEST_F(SandboxTest, CommitDeletesNonEmptyDirectoryAndRollsBackAtomicallyOnFailur
     rmdir(tmp_dir);
 }
 
+TEST_F(SandboxTest, ResolveSelfExeReturnsValidAbsoluteExecutablePath) {
+    char exe[4096] = {0};
+    ASSERT_TRUE(sb_resolve_self_exe(exe, sizeof(exe)));
+    EXPECT_EQ(exe[0], '/');
+    EXPECT_EQ(std::string(exe).find(" (deleted)"), std::string::npos);
+    EXPECT_EQ(access(exe, X_OK), 0);
+
+    EXPECT_FALSE(sb_resolve_self_exe(nullptr, sizeof(exe)));
+    EXPECT_FALSE(sb_resolve_self_exe(exe, 1));
+}
+
 } // namespace

@@ -163,10 +163,11 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
         snprintf(real_target, sizeof(real_target), "%.*s%s", (int)dir_len, real_path, basename_str + 4);
 
         struct stat del_st;
-        if (lstat(real_target, &del_st) != 0) {
+        int lrc = lstat(real_target, &del_st);
+        if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox) ? 1 : 0;
+        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_target, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -175,10 +176,11 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
     // Device whiteout: char device (0, 0) -> delete real entry
     if (typeflag == FTW_F && S_ISCHR(sb->st_mode) && sb->st_rdev == 0) {
         struct stat del_st;
-        if (lstat(real_path, &del_st) != 0) {
+        int lrc = lstat(real_path, &del_st);
+        if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox) ? 1 : 0;
+        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_path, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -854,9 +856,6 @@ void Sandbox_print_entry_diff(const PendingEntry *e) {
     free(new_data);
 }
 
-/* ============================================================================
- * 2. Atomic Commit, Conflict Merge, Isolation Lock & Sudo Commit Helper
- * ============================================================================ */
 static unsigned long s_atomic_seq = 0;
 
 typedef struct {
@@ -1297,7 +1296,9 @@ static bool token_eq(const SbToken *a, const SbToken *b) {
     return a->len == b->len && memcmp(a->ptr, b->ptr, a->len) == 0;
 }
 
-/* Replace differing words from sandbox into real file */
+/**
+ * @brief Replace differing words from sandbox into real file
+ */
 static int merge_conflict_words(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = sb_read_entire_file(src, &src_len);
@@ -1875,7 +1876,7 @@ static bool entry_needs_root_privilege(const PendingEntry *e) {
             *sl = '\0';
         }
     }
-    /* Walk up to the nearest existing ancestor directory */
+    // Walk up to the nearest existing ancestor directory
     struct stat pst;
     while (anc[0] == '/') {
         if (stat(anc, &pst) == 0 && S_ISDIR(pst.st_mode)) {
@@ -1986,11 +1987,18 @@ static int sandbox_commit_via_sudo_helper(Sandbox *sandbox, PendingList *list,
                                           const int *selected, int n_selected,
                                           bool verify_toctou, const char *password) {
     char exe_path[4096];
-    ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (rl <= 0 || (size_t)rl >= sizeof(exe_path)) {
+    if (!sb_resolve_self_exe(exe_path, sizeof(exe_path))) {
         return SB_COMMIT_ERR_PERM;
     }
-    exe_path[rl] = '\0';
+    struct stat exe_st;
+    if (lstat(exe_path, &exe_st) != 0 ||
+        !S_ISREG(exe_st.st_mode) ||
+        (exe_st.st_uid != 0 && exe_st.st_uid != getuid()) ||
+        (exe_st.st_mode & 0002) != 0 ||
+        access(exe_path, X_OK) != 0) {
+        fprintf(stderr, "commit: executable '%s' is missing or unsafe to invoke via sudo\n", exe_path);
+        return SB_COMMIT_ERR_PERM;
+    }
 
     char work_dir[4128];
     snprintf(work_dir, sizeof(work_dir), "%s/.work", sandbox->sandbox_root);
@@ -2265,9 +2273,6 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
     return result;
 }
 
-/* ============================================================================
- * 3. Deduplicated Snapshots, Savepoints & Rollback
- * ============================================================================ */
 static bool is_valid_savepoint_name(const char *name) {
     if (!name || name[0] == '\0' || name[0] == '-') {
         return false;
@@ -2505,7 +2510,7 @@ static int snapshot_capture_dedup(const char *sandbox_root, const char *snap_dir
         close(src_fd);
         return -1;
     }
-    int prev_fd = (prev_snap_dir && prev_snap_dir[0] != '\0')
+    int prev_fd = prev_snap_dir && prev_snap_dir[0] != '\0'
                       ? open(prev_snap_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
                       : -1;
 

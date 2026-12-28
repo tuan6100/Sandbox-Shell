@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "container.h"
+#include "sandbox.h"
 #include "unotify.h"
 #include <dirent.h>
 #include <errno.h>
@@ -753,9 +754,11 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
     free(bind_files);
 
     /* Overlay each subdirectory using the saved host mount as lowerdir so all
-     * nested files remain readable and copy-up into <sandbox_root>/upper<dir>/<sub>. */
-    int sub_prepop = prepop_depth > 3 ? 3 : prepop_depth;
-    int64_t sub_deadline = monotonic_ms() + 2000LL;
+     * nested files remain readable and copy-up into <sandbox_root>/upper<dir>/<sub>.
+     * Give each subdirectory its own fair deadline/budget so huge trees (e.g.
+     * node_modules, python, firmware) never starve sibling system dirs such as
+     * /usr/lib/sysimage, /usr/lib/systemd, or /usr/lib/.build-id. */
+    int sub_prepop = prepop_depth > 12 ? 12 : prepop_depth;
     for (int i = 0; i < n_subdirs; ++i) {
         char sub_low[8704];
         char sub_up[8704];
@@ -776,13 +779,14 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
                     rmdir(sub_up);
                 }
                 mount(sub_low, sub_tgt, nullptr, MS_BIND | MS_REC, nullptr);
-            } else if (is_userns && sub_need_prepop && sub_prepop > 0 && monotonic_ms() < sub_deadline) {
+            } else if (is_userns && sub_need_prepop && sub_prepop > 0) {
                 umount2(sub_tgt, MNT_DETACH);
                 int slfd = open(sub_low, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
                 int sufd = open(sub_up, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
                 if (slfd >= 0 && sufd >= 0) {
-                    int sub_budget = 512;
-                    pre_populate_upper_dirs_fd(slfd, sufd, sub_prepop, &sub_budget, sub_deadline);
+                    int sub_budget = 1024;
+                    int64_t per_sub_deadline = monotonic_ms() + 250LL;
+                    pre_populate_upper_dirs_fd(slfd, sufd, sub_prepop, &sub_budget, per_sub_deadline);
                 } else {
                     if (slfd >= 0) {
                         close(slfd);
@@ -815,13 +819,13 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
  * `sandbox_root` or locked submounts such as WSL2 mounts under /usr/lib).
  */
 static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
-                                   bool is_userns, int prepop_depth, int split_depth,
+                                   bool is_userns, bool strict, int prepop_depth, int split_depth,
                                    char mounted_roots[][256], int *n_mounted) {
     if (!sandbox_root || !dir || is_path_under(dir, sandbox_root)) {
         return;
     }
-    // /var/log is mounted as a volatile tmpfs separately.
-    if (strcmp(dir, "/var/log") == 0) {
+    // In strict mode, /var/log is masked by an empty volatile tmpfs separately.
+    if (strict && strcmp(dir, "/var/log") == 0) {
         return;
     }
 
@@ -857,7 +861,7 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
 
     int child_prepop = contains_sandbox
                            ? prepop_depth
-                           : split_depth <= 1 && prepop_depth > 3 ? 3 : prepop_depth;
+                           : split_depth <= 1 && prepop_depth > 8 ? 8 : prepop_depth;
     struct dirent *ent;
     while ((ent = readdir(dp)) != nullptr) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
@@ -870,7 +874,7 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
         char child[4096];
         int n = snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
         if (n > 0 && (size_t)n < sizeof(child)) {
-            mount_overlay_adaptive(sandbox_root, child, is_userns,
+            mount_overlay_adaptive(sandbox_root, child, is_userns, strict,
                                    child_prepop, split_depth - 1,
                                    mounted_roots, n_mounted);
         }
@@ -883,7 +887,7 @@ static void mount_overlay_adaptive(const char *sandbox_root, const char *dir,
  * without hardcoding distro layouts (covers both usrmerge distros and
  * non-usrmerge distros where /bin, /sbin, /lib, /lib64 are real directories).
  */
-static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns,
+static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns, bool strict,
                                         char mounted_roots[][256], int *n_mounted) {
     static const char *const skip_top[] = {
         "proc", "sys", "dev", "run", "tmp",
@@ -923,7 +927,7 @@ static void mount_dynamic_root_overlays(const char *sandbox_root, bool is_userns
         char path[4096];
         int n = snprintf(path, sizeof(path), "/%s", ent->d_name);
         if (n > 0 && (size_t)n < sizeof(path)) {
-            mount_overlay_adaptive(sandbox_root, path, is_userns, 4, 2, mounted_roots, n_mounted);
+            mount_overlay_adaptive(sandbox_root, path, is_userns, strict, 12, 2, mounted_roots, n_mounted);
         }
     }
     closedir(dp);
@@ -977,6 +981,70 @@ static bool dir_contains_socket_fd(int dirfd, int depth) {
 }
 
 /**
+ * @brief Populate a non-socket runtime subdirectory directly into the volatile `/run`
+ * tmpfs so package managers can cleanly delete `/run/<pkg>`
+ * without hitting `EBUSY` on a mountpoint or `EACCES` on lowerdir `0700` subdirs.
+ */
+static void copy_run_subdir_tree_fd(int src_fd, int dst_fd, int depth, int *budget) {
+    if (src_fd < 0 || dst_fd < 0 || depth <= 0 || !budget || *budget <= 0) {
+        return;
+    }
+    int sdup = dup(src_fd);
+    if (sdup < 0) {
+        return;
+    }
+    DIR *dp = fdopendir(sdup);
+    if (!dp) {
+        close(sdup);
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != nullptr && *budget > 0) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        struct stat st;
+        if (fstatat(sdup, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        --(*budget);
+        if (S_ISDIR(st.st_mode)) {
+            mode_t mode = (st.st_mode & 07777) | 0700;
+            if (mkdirat(dst_fd, ent->d_name, mode) == 0 || errno == EEXIST) {
+                int c_src = openat(sdup, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                int c_dst = openat(dst_fd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (c_src >= 0 && c_dst >= 0) {
+                    copy_run_subdir_tree_fd(c_src, c_dst, depth - 1, budget);
+                }
+                if (c_src >= 0) {
+                    close(c_src);
+                }
+                if (c_dst >= 0) {
+                    close(c_dst);
+                }
+            }
+        } else if (S_ISLNK(st.st_mode)) {
+            char tgt[4096];
+            ssize_t rl = readlinkat(sdup, ent->d_name, tgt, sizeof(tgt) - 1);
+            if (rl > 0) {
+                tgt[rl] = '\0';
+                if (symlinkat(tgt, dst_fd, ent->d_name) != 0) {
+                    /* non-fatal */
+                }
+            }
+        } else if (S_ISREG(st.st_mode) && st.st_size <= (256LL * 1024LL)) {
+            size_t nlen = strlen(ent->d_name);
+            bool is_pid_or_lock = (nlen > 4 && strcmp(ent->d_name + nlen - 4, ".pid") == 0) ||
+                                  (nlen > 5 && strcmp(ent->d_name + nlen - 5, ".lock") == 0);
+            if (!is_pid_or_lock) {
+                copy_reg_file_at(sdup, ent->d_name, dst_fd, &st);
+            }
+        }
+    }
+    closedir(dp);
+}
+
+/**
  * @brief Replace /run with a writable volatile tmpfs while preserving all host IPC
  * sockets and daemon runtime directories via recursive bind-mounts, and
  * overlaying non-socket subdirectories under <sandbox_root>/.work/<pid>_run/.
@@ -988,7 +1056,7 @@ static void mount_volatile_run_overlays(const char *sandbox_root) {
         "user", "systemd", "udev", "dbus",
         "wsl", "WSL", "mount", "shm", "credentials",
         "docker", "podman", "containerd",
-        "postgresql", "mysqld", "X11", "wayland", "sudo",
+        "X11", "wayland", "sudo",
         nullptr
     };
 
@@ -1102,6 +1170,25 @@ static void mount_volatile_run_overlays(const char *sandbox_root) {
         if (preserve_host) {
             if (staged_run) {
                 mount(src, target, nullptr, MS_BIND | MS_REC, nullptr);
+            }
+            continue;
+        }
+
+        if (staged_run && new_run_fd >= 0) {
+            /* Copy small non-socket runtime subdirs directly into the /run tmpfs
+             * instead of mounting a separate overlay mountpoint per subdir, so
+             * rmdir("/run/<pkg>") never fails with EBUSY/EACCES during removal. */
+            int c_src = openat(rfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            int c_dst = openat(new_run_fd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (c_src >= 0 && c_dst >= 0) {
+                int run_budget = 256;
+                copy_run_subdir_tree_fd(c_src, c_dst, 4, &run_budget);
+            }
+            if (c_src >= 0) {
+                close(c_src);
+            }
+            if (c_dst >= 0) {
+                close(c_dst);
             }
             continue;
         }
@@ -1587,16 +1674,20 @@ static void synthesize_virtual_shadow_stubs() {
  */
 static int open_preload_source_fd() {
     char exe_path[4096];
-    ssize_t rl = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (rl > 0 && (size_t)rl < sizeof(exe_path)) {
-        exe_path[rl] = '\0';
+    if (sb_resolve_self_exe(exe_path, sizeof(exe_path))) {
         char *slash = strrchr(exe_path, '/');
         if (slash) {
             *slash = '\0';
             static const char *const rel_candidates[] = {
                 "libsandbox_preload.so",
+#ifdef SANDBOX_PRELOAD_REL_LIBDIR
+                SANDBOX_PRELOAD_REL_LIBDIR "/libsandbox_preload.so",
+#endif
                 "../libsandbox_preload.so",
+                "../lib/sandboxshell/libsandbox_preload.so",
+                "../lib64/sandboxshell/libsandbox_preload.so",
                 "../lib/libsandbox_preload.so",
+                "../lib64/libsandbox_preload.so",
                 "src/sandbox/libsandbox_preload.so",
                 nullptr
             };
@@ -1612,7 +1703,25 @@ static int open_preload_source_fd() {
             }
         }
     }
-    return open("/usr/local/lib/libsandbox_preload.so", O_RDONLY | O_CLOEXEC);
+    static const char *const abs_candidates[] = {
+#ifdef SANDBOX_PRELOAD_INSTALL_DIR
+        SANDBOX_PRELOAD_INSTALL_DIR "/libsandbox_preload.so",
+#endif
+        "/usr/local/lib/sandboxshell/libsandbox_preload.so",
+        "/usr/local/lib64/sandboxshell/libsandbox_preload.so",
+        "/usr/local/lib/libsandbox_preload.so",
+        "/usr/local/lib64/libsandbox_preload.so",
+        "/usr/lib/sandboxshell/libsandbox_preload.so",
+        "/usr/lib64/sandboxshell/libsandbox_preload.so",
+        nullptr
+    };
+    for (int i = 0; abs_candidates[i] != nullptr; ++i) {
+        int fd = open(abs_candidates[i], O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+    return -1;
 }
 
 /**
@@ -1650,6 +1759,8 @@ static void install_preload_shim(const char *sandbox_root, int preload_src_fd) {
             lseek(src_fd, 0, SEEK_SET);
         }
         if (src_fd < 0) {
+            fprintf(stderr, "sandbox: warning: libsandbox_preload.so not found; "
+                            "re-run 'cmake --install' so package managers work in fallback mode\n");
             return;
         }
 
@@ -2309,7 +2420,7 @@ int Container_enter(Container *c) {
          * directories (/usr, /etc, /opt, /var/<subdirs>, plus /bin, /sbin, /lib on
          * non-usrmerge distros), automatically splitting directories that
          * contain sandbox_root or locked submounts. */
-        mount_dynamic_root_overlays(c->sandbox_root, is_userns, mounted_roots, &n_mounted);
+        mount_dynamic_root_overlays(c->sandbox_root, is_userns, strict, mounted_roots, &n_mounted);
 
         if (is_userns && !strict) {
             synthesize_virtual_shadow_stubs();
@@ -2323,11 +2434,12 @@ int Container_enter(Container *c) {
             record_mounted_root(mounted_roots, &n_mounted, "/tmp");
         }
 
-        /* Volatile memory-backed log path. Do NOT mount tmpfs over /var/cache
-         * (package managers store large caches there) or /run itself (host
-         * daemons expose UNIX sockets there). Instead, dynamically overlay
-         * non-socket /run subdirectories with volatile upperdirs. */
-        mount_tmpfs("/var/log");
+        /* In strict mode, hide host logs behind an empty volatile tmpfs.
+         * In normal mode, /var/log is overlaid by mount_dynamic_root_overlays()
+         * so package managers (dnf/apt remove) can cleanly delete /var/log/<pkg>. */
+        if (strict) {
+            mount_tmpfs("/var/log");
+        }
         if (is_userns) {
             /* Mask /sys/fs/selinux with an empty read-only tmpfs inside
              * unprivileged user namespaces (standard rootless container
