@@ -42,6 +42,7 @@ typedef struct command {
     char *redir_in; // stdin  source file
     char *redir_out; // stdout destination file
     char *redir_append; // stdout append-to file
+    bool pipe_to_next; // true if connected to next via '|', false if sequential (';' / '\n')
     struct command *next;
 } Command;
 

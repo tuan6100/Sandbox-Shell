@@ -122,6 +122,18 @@ TEST(ParserTest, SeparatesCommandsWithSemicolon) {
         {{"touch", "a.txt"}},
         {{"touch", "b.txt"}},
     });
+
+    Tokenizer tok_semi = Tokenizer_new("echo a ; echo b");
+    Command *semi = parse_commands(&tok_semi);
+    ASSERT_NE(semi, nullptr);
+    EXPECT_FALSE(semi->pipe_to_next);
+    free_commands(semi);
+
+    Tokenizer tok_pipe = Tokenizer_new("echo a | cat");
+    Command *piped = parse_commands(&tok_pipe);
+    ASSERT_NE(piped, nullptr);
+    EXPECT_TRUE(piped->pipe_to_next);
+    free_commands(piped);
 }
 
 } // namespace

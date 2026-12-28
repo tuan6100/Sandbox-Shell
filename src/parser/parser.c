@@ -21,6 +21,7 @@ static Command *alloc_command() {
     cmd->redir_in = nullptr;
     cmd->redir_out = nullptr;
     cmd->redir_append = nullptr;
+    cmd->pipe_to_next = false;
     cmd->next = nullptr;
     memset(cmd->args, 0, sizeof(cmd->args));
     return cmd;
@@ -81,10 +82,21 @@ Command *parse_commands(Tokenizer *tokenizer) {
         }
 
         case TOKEN_PIPE:
+            free(tok.value);
+            current->args[current->argc] = nullptr;
+            current->pipe_to_next = true;
+            current->next = alloc_command();
+            current = current->next;
+            if (!current) {
+                goto done;
+            }
+            break;
+
         case TOKEN_SEMICOLON:
         case TOKEN_NEWLINE:
             free(tok.value);
             current->args[current->argc] = nullptr;
+            current->pipe_to_next = false;
             current->next = alloc_command();
             current = current->next;
             if (!current) {
