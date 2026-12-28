@@ -721,7 +721,32 @@ TEST_F(SandboxTest, PendingFilterByPathNameStatusAndSortOrders) {
     EXPECT_EQ(PendingList_get(pl, view[2])->kind, SB_PENDING_MODIFY);
     EXPECT_EQ(PendingList_get(pl, view[3])->kind, SB_PENDING_DELETE);
 
-    /* 7. Non-mutating guarantee: PendingList still has all 4 entries */
+    /* 7. Pattern filter: glob, regex (/.../, re:...), and negation (!) */
+    opts = {};
+    opts.pattern_filter = "*.log";
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 2);
+
+    opts = {};
+    opts.pattern_filter = "!*.log";
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 2);
+
+    opts = {};
+    opts.pattern_filter = "/\\.(ini|txt)$/";
+    opts.sort_by = SB_SORT_NAME;
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 2);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_mod.c_str());
+    EXPECT_STREQ(PendingList_get(pl, view[1])->real_path, host_z.c_str());
+
+    opts = {};
+    opts.pattern_filter = "re:/alpha/zebra\\.txt$";
+    vn = PendingList_build_view(pl, &opts, view);
+    ASSERT_EQ(vn, 1);
+    EXPECT_STREQ(PendingList_get(pl, view[0])->real_path, host_z.c_str());
+
+    /* 8. Non-mutating guarantee: PendingList still has all 4 entries */
     EXPECT_EQ(PendingList_count(pl), 4);
 
     PendingList_destroy(pl);

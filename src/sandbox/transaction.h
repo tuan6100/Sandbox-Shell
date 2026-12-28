@@ -104,11 +104,12 @@ typedef enum {
  * @brief Filter and sort criteria applied to a PendingList view.
  */
 typedef struct {
-    const char *path_filter; // Substring or glob (*, ?) matched against real_path
-    const char *name_filter; // Substring or glob (*, ?) matched against basename
-    int status_mask; // 0 = all; otherwise bitmask of (1 << SbPendingKind)
-    SbSortField sort_by; // Sort key (SB_SORT_NONE = keep discovery order)
-    int sort_desc; // 1 = descending, 0 = ascending
+    const char *path_filter;    // Substring or glob (*, ?) matched against real_path
+    const char *name_filter;    // Substring or glob (*, ?) matched against basename
+    const char *pattern_filter; // Glob, /regex/, re:regex, or substring (optional '!' negate)
+    int status_mask;            // 0 = all; otherwise bitmask of (1 << SbPendingKind)
+    SbSortField sort_by;        // Sort key (SB_SORT_NONE = keep discovery order)
+    int sort_desc;              // 1 = descending, 0 = ascending
 } PendingFilterSort;
 
 
@@ -183,15 +184,6 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms);
  * @param lock_fd Lock file descriptor (no-op if < 0).
  */
 void Sandbox_release_commit_lock(int lock_fd);
-
-/**
- * @brief Commit all staged changes to the real filesystem after authentication.
- * @param sandbox Active sandbox.
- * @param username Current OS username.
- * @param password User login password (or "" for passwordless accounts).
- * @return Number of files committed on success, or negative SandboxCommitError code.
- */
-int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password);
 
 /**
  * @brief Selectively commit specified pending entries to the real filesystem.

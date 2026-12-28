@@ -62,10 +62,23 @@ typedef struct {
 typedef struct {
     char path_filter[256];
     char name_filter[256];
+    char pattern_filter[256];
     int status_mask;
     SbSortField sort_by;
     bool sort_desc;
 } PendingViewState;
+
+/**
+ * @enum CliFilterSortResult
+ * @brief Outcome returned by cli_handle_interactive_filter_sort().
+ */
+typedef enum {
+    CLI_FS_ERROR = -1,   // Invalid filter/sort syntax or regex
+    CLI_FS_NONE = 0,     // Input is not a filter/sort command
+    CLI_FS_SORTED = 1,   // Sort order changed (selection preserved)
+    CLI_FS_FILTERED = 2, // Active filter applied/updated (auto-select matching view)
+    CLI_FS_CLEARED = 3   // All filters cleared (selection preserved)
+} CliFilterSortResult;
 
 CliArgs cli_args_parse(int argc, char **argv);
 void cli_args_print_usage(const char *prog);

@@ -8,6 +8,7 @@
 #include <fnmatch.h>
 #include <ftw.h>
 #include <linux/fs.h>
+#include <regex.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -439,6 +440,56 @@ static bool pattern_matches_str(const char *pattern, const char *text) {
     return strstr(text, pattern) != nullptr;
 }
 
+static bool unified_pattern_matches(const char *pattern, const char *real_path) {
+    if (!pattern || pattern[0] == '\0') {
+        return true;
+    }
+    if (!real_path) {
+        return false;
+    }
+
+    bool negate = false;
+    const char *p = pattern;
+    if (*p == '!') {
+        negate = true;
+        ++p;
+    }
+    if (*p == '\0') {
+        return true;
+    }
+
+    bool matched = false;
+    size_t plen = strlen(p);
+    bool is_slash_regex = plen >= 2 && p[0] == '/' && p[plen - 1] == '/';
+    bool is_re_prefix = strncmp(p, "re:", 3) == 0;
+
+    if (is_slash_regex || is_re_prefix) {
+        char expr[256];
+        if (is_slash_regex) {
+            size_t elen = plen - 2;
+            if (elen >= sizeof(expr)) {
+                elen = sizeof(expr) - 1;
+            }
+            memcpy(expr, p + 1, elen);
+            expr[elen] = '\0';
+        } else {
+            snprintf(expr, sizeof(expr), "%s", p + 3);
+        }
+        regex_t re;
+        if (regcomp(&re, expr, REG_EXTENDED | REG_NOSUB) == 0) {
+            matched = regexec(&re, real_path, 0, nullptr, 0) == 0;
+            regfree(&re);
+        }
+    } else if (strpbrk(p, "*?[") != nullptr) {
+        matched = fnmatch(p, real_path, 0) == 0 ||
+                  fnmatch(p, pending_basename(real_path), 0) == 0;
+    } else {
+        matched = strstr(real_path, p) != nullptr;
+    }
+
+    return negate ? !matched : matched;
+}
+
 static int pending_entry_matches(const PendingEntry *entry, const PendingFilterSort *opts) {
     if (!entry) {
         return 0;
@@ -459,6 +510,11 @@ static int pending_entry_matches(const PendingEntry *entry, const PendingFilterS
     }
     if (opts->name_filter && opts->name_filter[0] != '\0') {
         if (!pattern_matches_str(opts->name_filter, pending_basename(entry->real_path))) {
+            return 0;
+        }
+    }
+    if (opts->pattern_filter && opts->pattern_filter[0] != '\0') {
+        if (!unified_pattern_matches(opts->pattern_filter, entry->real_path)) {
             return 0;
         }
     }
@@ -2196,52 +2252,6 @@ int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_pat
         close(rfd);
     }
     return res >= 0 ? 0 : 1;
-}
-
-int Sandbox_commit(Sandbox *sandbox, const char *username, const char *password) {
-    if (!sandbox || !username || !password) {
-        return SB_COMMIT_ERR_AUTH;
-    }
-
-    if (!Sandbox_verify_password(username, password)) {
-        return SB_COMMIT_ERR_AUTH;
-    }
-
-    int lock_fd = Sandbox_acquire_commit_lock(sandbox, 5000);
-    if (lock_fd < 0) {
-        return SB_COMMIT_ERR_BUSY;
-    }
-
-    PendingList *pl = Sandbox_collect_pending(sandbox);
-    if (!pl) {
-        Sandbox_release_commit_lock(lock_fd);
-        return SB_COMMIT_ERR_IO;
-    }
-
-    int n = PendingList_count(pl);
-    if (n == 0) {
-        PendingList_destroy(pl);
-        Sandbox_release_commit_lock(lock_fd);
-        return 0;
-    }
-
-    int *all_idx = calloc((size_t)n, sizeof(int));
-    if (!all_idx) {
-        PendingList_destroy(pl);
-        Sandbox_release_commit_lock(lock_fd);
-        return SB_COMMIT_ERR_IO;
-    }
-    for (int i = 0; i < n; ++i) {
-        all_idx[i] = i;
-    }
-
-    int result = batch_needs_root_privilege(pl, all_idx, n)
-                     ? sandbox_commit_via_sudo_helper(sandbox, pl, all_idx, n, false, password)
-                     : sandbox_commit_entries_locked(sandbox, pl, all_idx, n, false);
-    free(all_idx);
-    PendingList_destroy(pl);
-    Sandbox_release_commit_lock(lock_fd);
-    return result;
 }
 
 int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *password,

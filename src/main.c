@@ -2059,6 +2059,9 @@ static void print_pending_table_view(PendingList *pl, const int *view_idx, int v
         if (vs->name_filter[0] != '\0') {
             printf(" name=\"%s\"", vs->name_filter);
         }
+        if (vs->pattern_filter[0] != '\0') {
+            printf(" pattern=\"%s\"", vs->pattern_filter);
+        }
         if (vs->status_mask != 0) {
             char sm[64];
             cli_format_status_mask(vs->status_mask, sm, sizeof(sm));
@@ -2979,10 +2982,10 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
             char prompt_buf[192];
             if (view_n > 0) {
                 snprintf(prompt_buf, sizeof(prompt_buf),
-                         "  Inspect [1-%d|path, 0=list, fp/fn/fs/fc=filter, s <key>=sort, *=all, q=quit]: ", view_n);
+                         "  Inspect [1-%d|path, 0=list, fp/fn/fg/fs/fc=filter, s <key>=sort, q=quit]: ", view_n);
             } else {
                 snprintf(prompt_buf, sizeof(prompt_buf),
-                         "  Inspect [0 shown — fp/fn/fs/fc=filter, s <key>=sort, 0=list, q=quit]: ");
+                         "  Inspect [0 shown — fp/fn/fg/fs/fc=filter, s <key>=sort, 0=list, q=quit]: ");
             }
             if (!read_interactive_line(prompt_buf, line, sizeof(line), inspect_hist, inspect_hist_cnt)) {
                 break;
@@ -3023,11 +3026,11 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
                 continue;
             }
             if (!show_pending_diff_paged_view(pl, view_idx, view_n, p)) {
-                printf("  ! Invalid selection '%s' (enter 1-%d, file name, fp/fn/fc, s path|name|size|status, 0 = list, or q)\n", p, view_n);
+                printf("  ! Invalid selection '%s' (enter 1-%d, file name, fp/fn/fg/fs/fc, s path|name|size|status, 0 = list, or q)\n", p, view_n);
             }
         }
     } else {
-        printf("Tip: run 'sb status --path <expr> --name <expr> --sort <path|name|size|status>' or 'sb status <1-%d|file>'.\n\n", view_n);
+        printf("Tip: run 'sb status --path <expr> --name <expr> --pattern <glob|/re/> --sort <path|name|size|status>' or 'sb status <1-%d|file>'.\n\n", view_n);
     }
 
     free(view_idx);
@@ -3068,9 +3071,17 @@ static char *read_preview(const char *path, size_t max_len) {
     return buf;
 }
 
+static void print_interactive_select_help(const char *action_verb) {
+    printf("  \033[2mSelect (%s): 1 3 / 2-4 = pick | +N/-N = toggle | * = select all | n/n! = clear shown/all | v <#> = diff\033[0m\n",
+           action_verb);
+    printf("  \033[2mFilter/Sort: fp <path> | fn <name> | fg <glob|/regex/|!pat> | fs <status> | fc = clear | s <key> [asc|desc]\033[0m\n");
+    printf("  \033[2mActions    : 0 = list | d / <Enter> = proceed | q = cancel\033[0m\n");
+}
+
 /**
  * @brief Shared interactive file selector for `commit` and `rollback -i/--select`.
- * Supports live path/name/status filtering and sorting while preserving selections across views.
+ * Filtering immediately selects the matching entries; `*` selects all staged files
+ * without clearing active filters; compact usage instructions stay visible after refreshes.
  */
 static bool interactive_select_pending(PendingList *pl, int *sel,
                                        const char *action_verb,
@@ -3086,10 +3097,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
     cli_view_state_to_opts(vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
-    printf("Select files to %s.\n", action_verb);
-    printf("  1 3 / 2-4 = select   +N/-N = add/remove   * = select shown   n = clear shown   n! = clear all   v <#> = diff\n");
-    printf("  fp <path> = filter path   fn <name> = filter name   fs <status> = filter status   fc = clear filter\n");
-    printf("  s <path|name|size|status|none> [asc|desc] = sort   0 = list   d/done/<enter> = proceed   q = cancel\n\n");
+    print_interactive_select_help(action_verb);
 
     char hist[32][256];
     int hist_cnt = 0;
@@ -3130,8 +3138,9 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                     sel[view_idx[k]] = 1;
                 }
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
+                print_interactive_select_help(action_verb);
             } else {
-                printf("  ! No files selected (enter 1-%d, a-b, '*' for shown, or 'q' to cancel)\n", view_n);
+                printf("  ! No files selected (enter 1-%d, a-b, '*' for all, or 'q' to cancel)\n", view_n);
             }
             continue;
         }
@@ -3153,17 +3162,26 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
         }
 
         int fs_rc = cli_handle_interactive_filter_sort(p, vs);
-        if (fs_rc != 0) {
+        if (fs_rc != CLI_FS_NONE) {
             if (fs_rc > 0) {
                 cli_view_state_to_opts(vs, &opts);
                 view_n = PendingList_build_view(pl, &opts, view_idx);
+                if (fs_rc == CLI_FS_FILTERED) {
+                    /* Immediately select the filtered subset so pressing Enter commits it. */
+                    memset(sel, 0, (size_t)n * sizeof(int));
+                    for (int k = 0; k < view_n; ++k) {
+                        sel[view_idx[k]] = 1;
+                    }
+                }
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
+                print_interactive_select_help(action_verb);
             }
             continue;
         }
 
         if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            print_interactive_select_help(action_verb);
             continue;
         }
         if ((strncmp(p, "v ", 2) == 0) || (strncmp(p, "view ", 5) == 0) ||
@@ -3175,15 +3193,18 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             continue;
         }
         if (strcmp(p, "*") == 0 || strcmp(p, "a") == 0) {
-            for (int k = 0; k < view_n; ++k) {
-                sel[view_idx[k]] = 1;
+            /* Select all staged files directly without clearing the active filter. */
+            for (int i = 0; i < n; ++i) {
+                sel[i] = 1;
             }
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            print_interactive_select_help(action_verb);
             continue;
         }
         if (strcmp(p, "n!") == 0) {
             memset(sel, 0, (size_t)n * sizeof(int));
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            print_interactive_select_help(action_verb);
             continue;
         }
         if (strcmp(p, "n") == 0) {
@@ -3198,11 +3219,12 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             if (hidden_sel > 0) {
                 printf("  Note: %d file(s) remain selected outside current filter (use 'n!' to clear all or 'fc' to show all).\n", hidden_sel);
             }
+            print_interactive_select_help(action_verb);
             continue;
         }
 
         if (view_n == 0) {
-            printf("  ! No files match current filter (use 'fc' to clear filters)\n");
+            printf("  ! No files match current filter (use 'fc' to clear filters or '*' to select all)\n");
             continue;
         }
 
@@ -3246,7 +3268,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
         tok = strtok_r(p, " \t,", &sp);
         while (tok) {
             if (!parser_parse_selection_token(tok, tmp_view_sel, view_n, nullptr)) {
-                printf("  ! invalid: '%s' (use 1-%d, a-b, +a-b, -a-b, fp/fn/fc, or s <key>)\n", tok, view_n);
+                printf("  ! invalid: '%s' (use 1-%d, a-b, +a-b, -a-b, fp/fn/fg/fs/fc, *, or s <key>)\n", tok, view_n);
             } else {
                 any = 1;
             }
@@ -3258,6 +3280,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             }
             memcpy(sel, tmp_sel, (size_t)n * sizeof(int));
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
+            print_interactive_select_help(action_verb);
         }
         free(tmp_view_sel);
         free(tmp_sel);
@@ -4713,6 +4736,7 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "sb status");
         Autocomplete_add(g_autocomplete, "sb status --path");
         Autocomplete_add(g_autocomplete, "sb status --name");
+        Autocomplete_add(g_autocomplete, "sb status --pattern");
         Autocomplete_add(g_autocomplete, "sb status --status");
         Autocomplete_add(g_autocomplete, "sb status --sort");
         Autocomplete_add(g_autocomplete, "sb commit");
@@ -4723,12 +4747,14 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "sb commit --markers");
         Autocomplete_add(g_autocomplete, "sb commit --path");
         Autocomplete_add(g_autocomplete, "sb commit --name");
+        Autocomplete_add(g_autocomplete, "sb commit --pattern");
         Autocomplete_add(g_autocomplete, "sb commit --sort");
         Autocomplete_add(g_autocomplete, "sb rollback");
         Autocomplete_add(g_autocomplete, "sb rollback -i");
         Autocomplete_add(g_autocomplete, "sb rollback -f");
         Autocomplete_add(g_autocomplete, "sb rollback --path");
         Autocomplete_add(g_autocomplete, "sb rollback --name");
+        Autocomplete_add(g_autocomplete, "sb rollback --pattern");
         Autocomplete_add(g_autocomplete, "sb rollback --sort");
         Autocomplete_add(g_autocomplete, "sb savepoint");
         Autocomplete_add(g_autocomplete, "sb auto-commit");

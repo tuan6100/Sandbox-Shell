@@ -4,6 +4,7 @@
 #include "parser.h"
 #include "config.h"
 #include <ctype.h>
+#include <regex.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -212,12 +213,13 @@ void cli_print_sb_help(const char *topic) {
         printf("Options:\n");
         printf("  --path, -p <expr>       Filter by real path substring or glob (*, ?)\n");
         printf("  --name, -n <expr>       Filter by filename substring or glob (e.g. '*.log')\n");
+        printf("  --pattern, -g <expr>    Filter by glob, /regex/, re:<regex>, or !negated pattern\n");
         printf("  --status <kinds>        Filter by status: new, modify, delete, conflict (comma-separated)\n");
         printf("  --sort, -o <key[:dir]>  Sort by path, name, size, status, or none (asc|desc)\n");
         printf("  --asc / --desc (-r)     Sort direction\n\n");
         printf("Interactive inspect prompt keys:\n");
         printf("  <1-N> | <name>          Open scrollable diff viewer (arrows / PgUp / PgDn / q)\n");
-        printf("  fp/fn/fs <expr> | fc    Filter by path/name/status or clear filters\n");
+        printf("  fp/fn/fg/fs <expr> | fc Filter by path/name/pattern/status or clear filters\n");
         printf("  s <key> [asc|desc]      Sort table live\n");
         printf("  0 | q                   Reprint list or quit inspect mode\n\n");
         printf("Examples:\n");
@@ -236,6 +238,7 @@ void cli_print_sb_help(const char *topic) {
         printf("Filter & Sort Options:\n");
         printf("  --path, -p <expr>       Pre-filter and select matching paths\n");
         printf("  --name, -n <expr>       Pre-filter and select matching filenames\n");
+        printf("  --pattern, -g <expr>    Pre-filter by glob, /regex/, re:<regex>, or !negated pattern\n");
         printf("  --status <kinds>        Pre-filter by new, modify, delete, conflict\n");
         printf("  --sort, -o <key[:dir]>  Sort display order (path, name, size, status)\n\n");
         printf("Conflict Resolution Flags:\n");
@@ -302,6 +305,40 @@ void cli_print_sb_help(const char *topic) {
     fprintf(stderr, "sb help: unknown command '%s'. Run 'sb help' for the list of commands.\n", cmd);
 }
 
+static bool cli_validate_pattern(const char *pattern) {
+    if (!pattern || pattern[0] == '\0') {
+        return true;
+    }
+    const char *p = pattern[0] == '!' ? pattern + 1 : pattern;
+    size_t plen = strlen(p);
+    bool is_slash_regex = plen >= 2 && p[0] == '/' && p[plen - 1] == '/';
+    bool is_re_prefix = strncmp(p, "re:", 3) == 0;
+    if (!is_slash_regex && !is_re_prefix) {
+        return true;
+    }
+    char expr[256];
+    if (is_slash_regex) {
+        size_t elen = plen - 2;
+        if (elen >= sizeof(expr)) {
+            elen = sizeof(expr) - 1;
+        }
+        memcpy(expr, p + 1, elen);
+        expr[elen] = '\0';
+    } else {
+        cli_copy_trunc(expr, sizeof(expr), p + 3);
+    }
+    regex_t re;
+    int rc = regcomp(&re, expr, REG_EXTENDED | REG_NOSUB);
+    if (rc != 0) {
+        char errbuf[128];
+        regerror(rc, &re, errbuf, sizeof(errbuf));
+        fprintf(stderr, "error: invalid regex pattern '%s': %s\n", pattern, errbuf);
+        return false;
+    }
+    regfree(&re);
+    return true;
+}
+
 void cli_view_state_to_opts(const PendingViewState *vs, PendingFilterSort *out) {
     memset(out, 0, sizeof(*out));
     if (!vs) {
@@ -309,13 +346,15 @@ void cli_view_state_to_opts(const PendingViewState *vs, PendingFilterSort *out) 
     }
     out->path_filter = vs->path_filter[0] != '\0' ? vs->path_filter : nullptr;
     out->name_filter = vs->name_filter[0] != '\0' ? vs->name_filter : nullptr;
+    out->pattern_filter = vs->pattern_filter[0] != '\0' ? vs->pattern_filter : nullptr;
     out->status_mask = vs->status_mask;
     out->sort_by = vs->sort_by;
     out->sort_desc = vs->sort_desc ? 1 : 0;
 }
 
 bool cli_view_state_is_filtered(const PendingViewState *vs) {
-    return vs && (vs->path_filter[0] != '\0' || vs->name_filter[0] != '\0' || vs->status_mask != 0);
+    return vs && (vs->path_filter[0] != '\0' || vs->name_filter[0] != '\0' ||
+                  vs->pattern_filter[0] != '\0' || vs->status_mask != 0);
 }
 
 bool cli_view_state_is_active(const PendingViewState *vs) {
@@ -512,6 +551,21 @@ bool cli_parse_pending_opts(const char *arg, PendingViewState *vs,
             cli_copy_trunc(vs->name_filter, sizeof(vs->name_filter), val);
         } else if (strncmp(tok, "--name=", 7) == 0) {
             cli_copy_trunc(vs->name_filter, sizeof(vs->name_filter), tok + 7);
+        } else if (strcmp(tok, "--pattern") == 0 || strcmp(tok, "-g") == 0) {
+            char val[256];
+            if (!parser_next_token(&cur, val, sizeof(val))) {
+                fprintf(stderr, "error: %s requires a glob or /regex/ pattern\n", tok);
+                return false;
+            }
+            if (!cli_validate_pattern(val)) {
+                return false;
+            }
+            cli_copy_trunc(vs->pattern_filter, sizeof(vs->pattern_filter), val);
+        } else if (strncmp(tok, "--pattern=", 10) == 0) {
+            if (!cli_validate_pattern(tok + 10)) {
+                return false;
+            }
+            cli_copy_trunc(vs->pattern_filter, sizeof(vs->pattern_filter), tok + 10);
         } else if (strcmp(tok, "--status") == 0) {
             char val[128];
             if (!parser_next_token(&cur, val, sizeof(val))) {
@@ -577,14 +631,15 @@ bool cli_parse_pending_opts(const char *arg, PendingViewState *vs,
 
 int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
     if (!p || !vs) {
-        return 0;
+        return CLI_FS_NONE;
     }
 
     if (strcmp(p, "fc") == 0 || strcmp(p, "f clear") == 0 || strcmp(p, "filter clear") == 0 || strcmp(p, "f reset") == 0) {
         vs->path_filter[0] = '\0';
         vs->name_filter[0] = '\0';
+        vs->pattern_filter[0] = '\0';
         vs->status_mask = 0;
-        return 1;
+        return CLI_FS_CLEARED;
     }
 
     const char *val = nullptr;
@@ -599,8 +654,8 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
         while (*val == ' ' || *val == '\t') {
             ++val;
         }
-        snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
-        return 1;
+        cli_copy_trunc(vs->path_filter, sizeof(vs->path_filter), val);
+        return cli_view_state_is_filtered(vs) ? CLI_FS_FILTERED : CLI_FS_CLEARED;
     }
 
     if (strcmp(p, "fn") == 0 || strncmp(p, "fn ", 3) == 0) {
@@ -614,8 +669,26 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
         while (*val == ' ' || *val == '\t') {
             ++val;
         }
-        snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
-        return 1;
+        cli_copy_trunc(vs->name_filter, sizeof(vs->name_filter), val);
+        return cli_view_state_is_filtered(vs) ? CLI_FS_FILTERED : CLI_FS_CLEARED;
+    }
+
+    if (strcmp(p, "fg") == 0 || strncmp(p, "fg ", 3) == 0) {
+        val = p[2] == ' ' ? p + 3 : "";
+    } else if (strcmp(p, "f pattern") == 0 || strncmp(p, "f pattern ", 10) == 0) {
+        val = p[9] == ' ' ? p + 10 : "";
+    } else if (strcmp(p, "filter pattern") == 0 || strncmp(p, "filter pattern ", 15) == 0) {
+        val = p[14] == ' ' ? p + 15 : "";
+    }
+    if (val != nullptr) {
+        while (*val == ' ' || *val == '\t') {
+            ++val;
+        }
+        if (!cli_validate_pattern(val)) {
+            return CLI_FS_ERROR;
+        }
+        cli_copy_trunc(vs->pattern_filter, sizeof(vs->pattern_filter), val);
+        return cli_view_state_is_filtered(vs) ? CLI_FS_FILTERED : CLI_FS_CLEARED;
     }
 
     if (strcmp(p, "fs") == 0 || strncmp(p, "fs ", 3) == 0) {
@@ -631,9 +704,19 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
         }
         if (!cli_parse_status_mask(val, &vs->status_mask)) {
             printf("  ! Invalid status '%s' (use new, modify, delete, conflict, or all)\n", val);
-            return -1;
+            return CLI_FS_ERROR;
         }
-        return 1;
+        return cli_view_state_is_filtered(vs) ? CLI_FS_FILTERED : CLI_FS_CLEARED;
+    }
+
+    size_t plen = strlen(p);
+    if ((plen >= 3 && p[0] == '/' && p[plen - 1] == '/') ||
+        (plen >= 4 && p[0] == '!' && p[1] == '/' && p[plen - 1] == '/')) {
+        if (!cli_validate_pattern(p)) {
+            return CLI_FS_ERROR;
+        }
+        cli_copy_trunc(vs->pattern_filter, sizeof(vs->pattern_filter), p);
+        return CLI_FS_FILTERED;
     }
 
     if (strncmp(p, "f ", 2) == 0 || strncmp(p, "filter ", 7) == 0) {
@@ -644,13 +727,15 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
         if (*val == '\0' || strcmp(val, "clear") == 0) {
             vs->path_filter[0] = '\0';
             vs->name_filter[0] = '\0';
+            vs->pattern_filter[0] = '\0';
             vs->status_mask = 0;
-        } else if (strchr(val, '/') != nullptr) {
-            snprintf(vs->path_filter, sizeof(vs->path_filter), "%s", val);
-        } else {
-            snprintf(vs->name_filter, sizeof(vs->name_filter), "%s", val);
+            return CLI_FS_CLEARED;
         }
-        return 1;
+        if (!cli_validate_pattern(val)) {
+            return CLI_FS_ERROR;
+        }
+        cli_copy_trunc(vs->pattern_filter, sizeof(vs->pattern_filter), val);
+        return CLI_FS_FILTERED;
     }
 
     if (strncmp(p, "s ", 2) == 0 || strncmp(p, "sort ", 5) == 0) {
@@ -660,14 +745,14 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
         const char *cur = arg;
         if (!parser_next_token(&cur, tok1, sizeof(tok1))) {
             printf("  ! Usage: s <path|name|size|status|none> [asc|desc]\n");
-            return -1;
+            return CLI_FS_ERROR;
         }
         SbSortField field = SB_SORT_NONE;
         bool desc = false;
         bool explicit_dir = false;
         if (!cli_parse_sort_spec(tok1, &field, &desc, &explicit_dir)) {
             printf("  ! Invalid sort key '%s' (use path, name, size, status, or none)\n", tok1);
-            return -1;
+            return CLI_FS_ERROR;
         }
         if (parser_next_token(&cur, tok2, sizeof(tok2))) {
             if (strcasecmp(tok2, "desc") == 0 || strcasecmp(tok2, "d") == 0) {
@@ -678,7 +763,7 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
                 explicit_dir = true;
             } else {
                 printf("  ! Invalid sort direction '%s' (use asc or desc)\n", tok2);
-                return -1;
+                return CLI_FS_ERROR;
             }
         }
         if (field == SB_SORT_NONE) {
@@ -690,8 +775,8 @@ int cli_handle_interactive_filter_sort(const char *p, PendingViewState *vs) {
             vs->sort_by = field;
             vs->sort_desc = desc;
         }
-        return 1;
+        return CLI_FS_SORTED;
     }
 
-    return 0;
+    return CLI_FS_NONE;
 }
