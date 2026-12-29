@@ -2,6 +2,18 @@
 #define UNOTIFY_H
 
 /**
+ * Seccomp User-Notification Supervisor for SandboxShell
+ *
+ * Provides a distro-agnostic kernel syscall supervisor (SECCOMP_RET_USER_NOTIF)
+ * for unprivileged user-namespace OverlayFS sandboxes, enabling transparent
+ * copy-up of host-root lowerdir files and virtualized chown/fchown handling.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
  * @brief Install a distro-agnostic seccomp_unotify supervisor for the current
  *        unprivileged user-namespace process tree.
  *
@@ -19,5 +31,9 @@
  *         or could not be installed (non-fatal).
  */
 int unotify_install_supervisor();
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* UNOTIFY_H */
