@@ -76,10 +76,10 @@ void cli_args_print_usage(const char *prog) {
     printf("      Allow the sandbox to write directly to the specified\n");
     printf("      real-filesystem path. May be repeated for multiple paths.\n\n");
     printf("  --auto-commit         (-ac)\n");
-    printf("      Authenticate once at startup so `sb commit` applies changes\n");
+    printf("      Authenticate once at startup so `sbx commit` applies changes\n");
     printf("      immediately without re-prompting for confirmation or password.\n");
     printf("      Does NOT auto-apply commands automatically; toggle anytime with\n");
-    printf("      `sb auto-commit off` / `sb auto-commit on`.\n\n");
+    printf("      `sbx auto-commit off` / `sbx auto-commit on`.\n\n");
     printf("  --strict              (--untrusted, -s)\n");
     printf("      Hardened mode for untrusted code: no network (CLONE_NEWNET),\n");
     printf("      PID/IPC isolation, seccomp-bpf filter, PR_SET_NO_NEW_PRIVS,\n");
@@ -90,12 +90,12 @@ void cli_args_print_usage(const char *prog) {
     printf("  --help                (-h)\n");
     printf("      Print this help and exit.\n\n");
     printf("Sandbox built-in commands (inside shell):\n");
-    printf("  sb status      [opts | <#|file>]   Inspect staged changes and file diffs.\n");
-    printf("  sb commit      [opts]              Commit staged changes to the real host.\n");
-    printf("  sb rollback    [sp|~N|-i|-f <f>]   Discard staged changes or rewind state.\n");
-    printf("  sb savepoint   [name]              Create a named rollback checkpoint.\n");
-    printf("  sb auto-commit [on|off|status]     Toggle prompt-free commit mode.\n");
-    printf("  sb help        [command]           Show detailed help for built-in commands.\n");
+    printf("  sbx status      [opts | <#|file>]   Inspect staged changes and file diffs.\n");
+    printf("  sbx commit      [opts]              Commit staged changes to the real host.\n");
+    printf("  sbx rollback    [sp|~N|-i|-f <f>]   Discard staged changes or rewind state.\n");
+    printf("  sbx savepoint   [name]              Create a named rollback checkpoint.\n");
+    printf("  sbx auto-commit [on|off|status]     Toggle prompt-free commit mode.\n");
+    printf("  sbx help        [command]           Show detailed help for built-in commands.\n");
 }
 
 SbCommand cli_parse_sb_command(const char *input) {
@@ -112,11 +112,11 @@ SbCommand cli_parse_sb_command(const char *input) {
     while (*p && isspace((unsigned char)*p)) {
         ++p;
     }
-    if (strncmp(p, "sb", 2) != 0 || (p[2] != '\0' && !isspace((unsigned char)p[2]))) {
+    if (strncmp(p, "sbx", 3) != 0 || (p[3] != '\0' && !isspace((unsigned char)p[3]))) {
         return res;
     }
 
-    p += 2;
+    p += 3;
     while (*p && isspace((unsigned char)*p)) {
         ++p;
     }
@@ -183,32 +183,32 @@ void cli_print_sb_help(const char *topic) {
     }
 
     if (cmd[0] == '\0') {
-        printf("\n\033[1m%s %s — Built-in Commands (sb)\033[0m\n",
+        printf("\n\033[1m%s %s — Built-in Commands (sbx)\033[0m\n",
                SANDBOX_PROJECT_NAME, SANDBOX_PROJECT_VERSION);
         printf("%s\n", SANDBOX_PROJECT_DESCRIPTION);
-        printf("All sandbox controls are grouped under `sb` to avoid colliding with system commands.\n\n");
-        printf("  \033[36msb status\033[0m      [options | <#|file>]\n");
+        printf("All sandbox controls are grouped under `sbx` to avoid colliding with system commands.\n\n");
+        printf("  \033[36msbx status\033[0m      [options | <#|file>]\n");
         printf("      List staged changes (NEW/MODIFY/DELETE/CONFLICT) with disk size delta,\n");
         printf("      filter/sort results, and inspect colorized diffs interactively.\n\n");
-        printf("  \033[36msb commit\033[0m      [options]\n");
+        printf("  \033[36msbx commit\033[0m      [options]\n");
         printf("      Atomically apply staged changes to the real host filesystem with\n");
         printf("      interactive file selection, conflict merge, and OS authentication.\n\n");
-        printf("  \033[36msb rollback\033[0m    [savepoint | ~N | -i [opts] | -f <file>]\n");
+        printf("  \033[36msbx rollback\033[0m    [savepoint | ~N | -i [opts] | -f <file>]\n");
         printf("      Discard all staged changes, rewind to a savepoint or N commands back,\n");
         printf("      or selectively revert individual files.\n\n");
-        printf("  \033[36msb savepoint\033[0m   [name]\n");
+        printf("  \033[36msbx savepoint\033[0m   [name]\n");
         printf("      Capture a deduplicated snapshot checkpoint of the current sandbox state.\n\n");
-        printf("  \033[36msb auto-commit\033[0m [on | off | status]\n");
-        printf("      Toggle prompt-free `sb commit` mode (authenticate once, commit without\n");
+        printf("  \033[36msbx auto-commit\033[0m [on | off | status]\n");
+        printf("      Toggle prompt-free `sbx commit` mode (authenticate once, commit without\n");
         printf("      re-prompting; turning off wipes the cached password from memory).\n\n");
-        printf("  \033[36msb help\033[0m        [status | commit | rollback | savepoint | auto-commit]\n");
+        printf("  \033[36msbx help\033[0m        [status | commit | rollback | savepoint | auto-commit]\n");
         printf("      Show this overview or detailed usage and examples for a specific command.\n\n");
         printf("Standard shell built-ins: cd, pwd, export, unset, exit\n\n");
         return;
     }
 
     if (strcmp(cmd, "status") == 0) {
-        printf("\n\033[1mUsage:\033[0m sb status [FILTER/SORT OPTIONS] [<#|filename>]\n\n");
+        printf("\n\033[1mUsage:\033[0m sbx status [FILTER/SORT OPTIONS] [<#|filename>]\n\n");
         printf("Inspect pending sandbox modifications and view colorized line-by-line diffs.\n\n");
         printf("Options:\n");
         printf("  --path, -p <expr>       Filter by real path substring or glob (*, ?)\n");
@@ -223,15 +223,15 @@ void cli_print_sb_help(const char *topic) {
         printf("  s <key> [asc|desc]      Sort table live\n");
         printf("  0 | q                   Reprint list or quit inspect mode\n\n");
         printf("Examples:\n");
-        printf("  sb status\n");
-        printf("  sb status --path /etc --sort size:desc\n");
-        printf("  sb status --name '*.conf' --status modify,conflict\n");
-        printf("  sb status 1\n\n");
+        printf("  sbx status\n");
+        printf("  sbx status --path /etc --sort size:desc\n");
+        printf("  sbx status --name '*.conf' --status modify,conflict\n");
+        printf("  sbx status 1\n\n");
         return;
     }
 
     if (strcmp(cmd, "commit") == 0) {
-        printf("\n\033[1mUsage:\033[0m sb commit [FILTER/SORT OPTIONS] [CONFLICT STRATEGY]\n\n");
+        printf("\n\033[1mUsage:\033[0m sbx commit [FILTER/SORT OPTIONS] [CONFLICT STRATEGY]\n\n");
         printf("Commit staged sandbox changes atomically to the real host filesystem.\n");
         printf("If any entry fails, all already-written changes in the batch are rolled back.\n");
         printf("System paths outside user-writable directories automatically elevate via `sudo`.\n\n");
@@ -243,66 +243,67 @@ void cli_print_sb_help(const char *topic) {
         printf("  --sort, -o <key[:dir]>  Sort display order (path, name, size, status)\n\n");
         printf("Conflict Resolution Flags:\n");
         printf("  --replace, -r           Overwrite host file with sandbox version\n");
-        printf("  --top, -t               Prepend sandbox content above host file\n");
-        printf("  --end, -e               Append sandbox content below host file\n");
+        printf("  --top, -t               Merge differing sandbox hunks above host hunks\n");
+        printf("  --end, -e               Merge differing sandbox hunks below host hunks\n");
         printf("  --words, -w             Merge differing words via LCS word diff\n");
-        printf("  --markers, -m           Write git-style <<<<<<< / ======= / >>>>>>> markers\n\n");
+        printf("  --markers, -m           Write git-style <<<<<<< / ======= / >>>>>>> markers\n");
+        printf("  (interactive)           Use `e <#> [vim|nano]` or option [6] to edit in $VISUAL/$EDITOR\n\n");
         printf("Auto-Commit (Fast-Commit) Mode:\n");
-        printf("  When `sb auto-commit` is ON, `sb commit` skips interactive selection, y/N,\n");
+        printf("  When `sbx auto-commit` is ON, `sbx commit` skips interactive selection, y/N,\n");
         printf("  and password prompts. Conflicts still require an explicit merge flag.\n\n");
         printf("Examples:\n");
-        printf("  sb commit\n");
-        printf("  sb commit --path /home --sort name\n");
-        printf("  sb commit --markers\n\n");
+        printf("  sbx commit\n");
+        printf("  sbx commit --path /home --sort name\n");
+        printf("  sbx commit --markers\n\n");
         return;
     }
 
     if (strcmp(cmd, "rollback") == 0) {
-        printf("\n\033[1mUsage:\033[0m sb rollback [TARGET | OPTIONS]\n\n");
+        printf("\n\033[1mUsage:\033[0m sbx rollback [TARGET | OPTIONS]\n\n");
         printf("Discard staged sandbox changes without touching the real host filesystem.\n\n");
         printf("Modes:\n");
-        printf("  sb rollback                     Discard ALL pending changes (reset to clean)\n");
-        printf("  sb rollback <savepoint>         Rewind sandbox state to a named/numbered savepoint\n");
-        printf("  sb rollback ~<N>                Rewind N commands back in command history\n");
-        printf("  sb rollback -i [filter/sort]    Interactively select individual files to revert\n");
-        printf("  sb rollback -f <file>           Revert a specific file by path/name/index\n\n");
+        printf("  sbx rollback                     Discard ALL pending changes (reset to clean)\n");
+        printf("  sbx rollback <savepoint>         Rewind sandbox state to a named/numbered savepoint\n");
+        printf("  sbx rollback ~<N>                Rewind N commands back in command history\n");
+        printf("  sbx rollback -i [filter/sort]    Interactively select individual files to revert\n");
+        printf("  sbx rollback -f <file>           Revert a specific file by path/name/index\n\n");
         printf("Examples:\n");
-        printf("  sb rollback\n");
-        printf("  sb rollback sp1\n");
-        printf("  sb rollback ~2\n");
-        printf("  sb rollback -i --name '*.tmp'\n");
-        printf("  sb rollback -f config.ini\n\n");
+        printf("  sbx rollback\n");
+        printf("  sbx rollback sp1\n");
+        printf("  sbx rollback ~2\n");
+        printf("  sbx rollback -i --name '*.tmp'\n");
+        printf("  sbx rollback -f config.ini\n\n");
         return;
     }
 
     if (strcmp(cmd, "savepoint") == 0) {
-        printf("\n\033[1mUsage:\033[0m sb savepoint [name]\n\n");
+        printf("\n\033[1mUsage:\033[0m sbx savepoint [name]\n\n");
         printf("Create a deduplicated snapshot checkpoint of the current sandbox state.\n");
         printf("If [name] is omitted, an incremental numeric ID (1, 2, ...) is assigned.\n");
         printf("Allowed characters in [name]: [A-Za-z0-9_.-] (no '..' or leading '-').\n\n");
         printf("Examples:\n");
-        printf("  sb savepoint\n");
-        printf("  sb savepoint before_upgrade\n");
-        printf("  sb rollback before_upgrade\n\n");
+        printf("  sbx savepoint\n");
+        printf("  sbx savepoint before_upgrade\n");
+        printf("  sbx rollback before_upgrade\n\n");
         return;
     }
 
     if (strcmp(cmd, "auto-commit") == 0 || strcmp(cmd, "autocommit") == 0 ||
         strcmp(cmd, "-ac") == 0 || strcmp(cmd, "--auto-commit") == 0) {
-        printf("\n\033[1mUsage:\033[0m sb auto-commit [on | off | status]\n\n");
-        printf("Control prompt-free (fast-commit) mode for `sb commit`.\n");
+        printf("\n\033[1mUsage:\033[0m sbx auto-commit [on | off | status]\n\n");
+        printf("Control prompt-free (fast-commit) mode for `sbx commit`.\n");
         printf("Unlike direct host execution, changes remain isolated in the sandbox until\n");
-        printf("you explicitly run `sb commit` — only confirmation and password prompts are\n");
+        printf("you explicitly run `sbx commit` — only confirmation and password prompts are\n");
         printf("skipped using your one-time verified credentials.\n\n");
         printf("Subcommands:\n");
-        printf("  sb auto-commit on       Authenticate once and enable prompt-free `sb commit`\n");
-        printf("  sb auto-commit off      Disable and securely wipe cached credentials from RAM\n");
-        printf("  sb auto-commit status   Display whether auto-commit mode is currently active\n\n");
+        printf("  sbx auto-commit on       Authenticate once and enable prompt-free `sbx commit`\n");
+        printf("  sbx auto-commit off      Disable and securely wipe cached credentials from RAM\n");
+        printf("  sbx auto-commit status   Display whether auto-commit mode is currently active\n\n");
         printf("Note: Cannot be enabled in --strict mode.\n\n");
         return;
     }
 
-    fprintf(stderr, "sb help: unknown command '%s'. Run 'sb help' for the list of commands.\n", cmd);
+    fprintf(stderr, "sbx help: unknown command '%s'. Run 'sbx help' for the list of commands.\n", cmd);
 }
 
 static bool cli_validate_pattern(const char *pattern) {
