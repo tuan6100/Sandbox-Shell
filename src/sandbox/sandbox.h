@@ -39,18 +39,6 @@ typedef enum {
 /**
  * @struct Sandbox
  * @brief Represents an active filesystem sandbox instance.
- *
- * @var Sandbox::sandbox_root
- *   Absolute path on the host filesystem where sandbox mirror files, overlay
- *   upperdirs, metadata sidecars, and checkpoints reside.
- * @var Sandbox::allowed_writes
- *   Array of real host paths explicitly permitted for direct, unsandboxed writes.
- * @var Sandbox::allowed_write_count
- *   Number of entries currently stored in allowed_writes.
- * @var Sandbox::is_active
- *   Flag indicating whether the sandbox environment is active (1) or closed (0).
- * @var Sandbox::sandbox_pid
- *   PID of active child process inside the sandbox, or -1.
  */
 typedef struct {
     char sandbox_root[4096]; // Path to sandbox root directory (PATH_MAX)
@@ -80,15 +68,15 @@ SandboxError Sandbox_allow_write(Sandbox *sandbox, const char *path);
 
 /**
  * @brief Get absolute root directory path of the sandbox.
- * @param sandbox Active sandbox.
- * @return String pointer to sandbox root path.
+ * @param sandbox Active sandbox (may be NULL).
+ * @return Constant pointer to sandbox root path, or NULL if sandbox is NULL.
  */
 const char *Sandbox_get_root(Sandbox *sandbox);
 
 /**
  * @brief Clean up and destroy the sandbox environment.
- * @param sandbox Active sandbox.
- * @return SANDBOX_SUCCESS on success.
+ * @param sandbox Active sandbox (safely ignored if NULL).
+ * @return SANDBOX_SUCCESS on success, or SANDBOX_ERROR_CLEANUP on removal failure.
  */
 SandboxError Sandbox_destroy(Sandbox *sandbox);
 
@@ -116,8 +104,8 @@ int Sandbox_verify_password(const char *username, const char *password);
 
 /**
  * @brief Check whether a local OS user account has no password set
- *        (empty password in /etc/passwd or /etc/shadow, or locked cloud/WSL
- *        account with no password hash such as "!", "!!", "*", "!*").
+ * (empty password in /etc/passwd or /etc/shadow, or locked cloud/WSL
+ * account with no password hash such as "!", "!!", "*", "!*").
  * @param username Host OS username.
  * @return 1 if the user has no password set, 0 otherwise (fail-closed).
  */
@@ -160,13 +148,8 @@ uint32_t Sandbox_calc_crc(const char *path);
  */
 void Sandbox_remove_sidecar(Sandbox *sandbox, const char *real_path);
 
-/* ============================================================================
- * Low-Level Sandbox FS, Baseline & Sidecar Helpers (shared with transaction.c)
- * ============================================================================ */
-
 /**
  * @brief Advance the sandbox session baseline timestamp to current CLOCK_REALTIME.
- *
  * Called at sandbox creation, after a successful commit, and after a full
  * rollback so OverlayFS conflict detection only flags host file modifications
  * occurring after the latest synchronized baseline.
@@ -177,8 +160,7 @@ void sb_refresh_baseline(Sandbox *sandbox);
 
 /**
  * @brief Recursively create a directory path and all missing parent components
- *        with mode 0755 (equivalent to `mkdir -p`, ignoring EEXIST).
- *
+ * with mode 0755 (equivalent to `mkdir -p`, ignoring EEXIST).
  * @param path Directory path to create (must be non-empty and < 8192 bytes).
  * @return 0 on success, -1 on invalid path or mkdir failure.
  */
@@ -203,11 +185,9 @@ int sb_rm_rf_safe(const char *path);
 
 /**
  * @brief Read an entire file into a heap-allocated, NUL-terminated buffer.
- *
  * Enforces an upper size cap (64 MiB) to guard against unbounded memory usage
  * during diff rendering or conflict merging.
- *
- * @param path    Path to the file to read.
+ * @param path Path to the file to read.
  * @param out_len Optional output receiving the exact number of bytes read.
  * @return Heap-allocated buffer (caller must free()), or NULL on I/O, size-limit,
  *         or allocation failure.
@@ -216,46 +196,39 @@ char *sb_read_entire_file(const char *path, size_t *out_len);
 
 /**
  * @brief Format the baseline CRC-32 sidecar path for a host file.
- *
  * Produces `<sandbox_root>/.sandbox_meta<real_path>.crc32`.
- *
  * @param sandbox_root Sandbox root directory path.
- * @param real_path    Absolute real-filesystem path.
- * @param out          Destination buffer for formatted sidecar path.
- * @param out_size     Size of destination buffer in bytes.
+ * @param real_path Absolute real-filesystem path.
+ * @param out Destination buffer for formatted sidecar path.
+ * @param out_size Size of destination buffer in bytes.
  */
 void sb_sidecar_path(const char *sandbox_root, const char *real_path, char *out, size_t out_size);
 
 /**
  * @brief Persist a baseline CRC-32 checksum into a file's metadata sidecar.
- *
  * Automatically creates missing intermediate directories under
  * `<sandbox_root>/.sandbox_meta` and writes the checksum as 8-digit lowercase hex.
- *
  * @param sandbox_root Sandbox root directory path.
- * @param real_path    Absolute real-filesystem path.
- * @param crc          IEEE 802.3 CRC-32 checksum to store.
+ * @param real_path Absolute real-filesystem path.
+ * @param crc IEEE 802.3 CRC-32 checksum to store.
  */
 void sb_write_sidecar_crc(const char *sandbox_root, const char *real_path, uint32_t crc);
 
 /**
  * @brief Read the baseline CRC-32 checksum stored in a metadata sidecar.
- *
- * @note Returns 0 both when the sidecar does not exist and when the stored
- *       checksum is genuinely 0 (empty file). Use sb_sidecar_exists() to
- *       distinguish these two cases.
- *
  * @param sandbox_root Sandbox root directory path.
- * @param real_path    Absolute real-filesystem path.
- * @return Stored CRC-32 value, or 0 if absent/unreadable.
+ * @param real_path Absolute real-filesystem path.
+ * @return Stored CRC-32 value, or 0 if absent/unreadable
+ * @note Returns 0 both when the sidecar does not exist and when the stored
+ * checksum is genuinely 0 (empty file). Use sb_sidecar_exists() to
+ * distinguish these two cases.
  */
 uint32_t sb_read_sidecar_crc(const char *sandbox_root, const char *real_path);
 
 /**
  * @brief Check whether a baseline CRC-32 sidecar file exists for real_path.
- *
  * @param sandbox_root Sandbox root directory path.
- * @param real_path    Absolute real-filesystem path.
+ * @param real_path Absolute real-filesystem path.
  * @return true if the sidecar file exists, false otherwise.
  */
 bool sb_sidecar_exists(const char *sandbox_root, const char *real_path);
@@ -282,7 +255,7 @@ bool sb_is_protected_shadow_path(const char *real_path);
  * to `/proc/self/exe`. This helper strips that suffix so subsequent `sudo`
  * elevation and preload library discovery continue to find the installed path.
  *
- * @param out      Destination buffer for the resolved executable path.
+ * @param out Destination buffer for the resolved executable path.
  * @param out_size Size of destination buffer in bytes.
  * @return true on success with an absolute path written to `out`, false otherwise.
  */
