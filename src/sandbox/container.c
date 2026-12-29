@@ -47,10 +47,10 @@ static bool probe_unshare(int flag) {
         return false;
     }
     if (pid == 0) {
-        // Child: verify unshare(2), uid_map write (Ubuntu 24.04+/26.04 AppArmor
-        // allows unshare(CLONE_NEWUSER) itself but restricts writing uid_map and
-        // mount(2) inside the resulting userns, leaving processes as uid 65534),
-        // and mount(MS_PRIVATE) when probing CLONE_NEWNS.
+        /* Child: verify unshare(2), uid_map write (Ubuntu 24.04+/26.04 AppArmor
+         * allows unshare(CLONE_NEWUSER) itself but restricts writing uid_map and
+         * mount(2) inside the resulting userns, leaving processes as uid 65534),
+         * and mount(MS_PRIVATE) when probing CLONE_NEWNS. */
         if (unshare(flag) != 0) {
             _exit(1);
         }
@@ -190,7 +190,8 @@ typedef struct {
 /**
  * @brief True level-order (BFS) pre-population of upperdir directories up to `max_depth`,
  * bounded by both a directory budget and a monotonic deadline so fast SSDs cover
- * all levels cleanly while low-IOPS systems never stall. */
+ * all levels cleanly while low-IOPS systems never stall.
+ */
 static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max_depth,
                                        int *budget, int64_t deadline_ms) {
     if (max_depth <= 0 || (budget && *budget <= 0) || (deadline_ms > 0 && monotonic_ms() >= deadline_ms)) {
@@ -432,8 +433,23 @@ static int mount_overlay_depth(const char *sandbox_root, const char *real_dir, b
     if (is_userns && need_prepopulate && prepop_depth > 0 && ufd >= 0) {
         umount2(real_dir, MNT_DETACH);
         int dir_budget = 8192;
-        int64_t deadline = monotonic_ms() + 2500LL;
-        pre_populate_upper_dirs_fd(rfd, ufd, prepop_depth, &dir_budget, deadline);
+        int64_t budget_ms = 2500LL;
+        int eff_depth = prepop_depth;
+        if (strcmp(real_dir, "/usr") == 0) {
+            dir_budget = 32768;
+            budget_ms = 6000LL;
+            if (eff_depth > 6) {
+                eff_depth = 6;
+            }
+        } else if (strncmp(real_dir, "/usr/", 5) == 0) {
+            dir_budget = 16384;
+            budget_ms = 4000LL;
+            if (eff_depth > 6) {
+                eff_depth = 6;
+            }
+        }
+        int64_t deadline = monotonic_ms() + budget_ms;
+        pre_populate_upper_dirs_fd(rfd, ufd, eff_depth, &dir_budget, deadline);
         rfd = -1;
         ufd = -1;
         char work2[8192];
@@ -609,6 +625,11 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             umount2(saved, MNT_DETACH);
             return false;
         }
+    } else {
+        /* Keep the staged top-level lowerdir synchronized with live host
+         * additions, modifications, and deletions on every command so two
+         * sandbox sessions never diverge after an external host unlink/edit. */
+        lfd = open(lower, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     }
 
     char **subdirs = nullptr;
@@ -640,7 +661,7 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (need_stage) {
+            if (lfd >= 0) {
                 mkdirat(lfd, ent->d_name, (st.st_mode & 07777) | 0755);
             }
             if (n_subdirs >= cap_subdirs) {
@@ -658,31 +679,54 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
                 }
             }
         } else if (S_ISLNK(st.st_mode)) {
-            if (need_stage) {
+            if (lfd >= 0) {
                 char target[4096];
                 ssize_t rl = readlinkat(sfd, ent->d_name, target, sizeof(target) - 1);
                 if (rl > 0) {
                     target[rl] = '\0';
-                    if (symlinkat(target, lfd, ent->d_name) != 0) {
+                    bool need_link = need_stage;
+                    if (!need_link) {
+                        char cur_tgt[4096];
+                        ssize_t cl = readlinkat(lfd, ent->d_name, cur_tgt, sizeof(cur_tgt) - 1);
+                        if (cl != rl || memcmp(cur_tgt, target, (size_t)rl) != 0) {
+                            unlinkat(lfd, ent->d_name, 0);
+                            need_link = true;
+                        }
+                    }
+                    if (need_link && symlinkat(target, lfd, ent->d_name) != 0) {
                         /* non-fatal */
                     }
                 }
             }
         } else if (S_ISREG(st.st_mode)) {
             bool staged = false;
-            if (need_stage) {
-                staged = copy_reg_file_at(sfd, ent->d_name, lfd, &st);
-                if (!staged) {
-                    int stub = openat(lfd, ent->d_name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-                    if (stub >= 0) {
-                        close(stub);
+            if (lfd >= 0) {
+                bool need_copy = need_stage;
+                if (!need_copy) {
+                    struct stat cur_st;
+                    if (fstatat(lfd, ent->d_name, &cur_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                        !S_ISREG(cur_st.st_mode) ||
+                        cur_st.st_size != st.st_size ||
+                        cur_st.st_mtim.tv_sec != st.st_mtim.tv_sec ||
+                        cur_st.st_mtim.tv_nsec != st.st_mtim.tv_nsec) {
+                        unlinkat(lfd, ent->d_name, 0);
+                        need_copy = true;
+                    } else {
+                        int test_r = openat(sfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                        if (test_r >= 0) {
+                            close(test_r);
+                            staged = st.st_size <= (4LL * 1024LL * 1024LL);
+                        }
                     }
                 }
-            } else {
-                int test_r = openat(sfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                if (test_r >= 0) {
-                    close(test_r);
-                    staged = st.st_size <= (4LL * 1024LL * 1024LL);
+                if (need_copy) {
+                    staged = copy_reg_file_at(sfd, ent->d_name, lfd, &st);
+                    if (!staged) {
+                        int stub = openat(lfd, ent->d_name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+                        if (stub >= 0) {
+                            close(stub);
+                        }
+                    }
                 }
             }
             if (!staged) {
@@ -703,6 +747,37 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             }
         }
     }
+
+    if (!need_stage && lfd >= 0) {
+        /* Prune entries from staged lowerdir that were deleted on the real host. */
+        int ldup = dup(lfd);
+        if (ldup >= 0) {
+            DIR *ldp = fdopendir(ldup);
+            if (ldp) {
+                struct dirent *lent;
+                while ((lent = readdir(ldp)) != nullptr) {
+                    if (lent->d_name[0] == '.' &&
+                        (lent->d_name[1] == '\0' ||
+                         (lent->d_name[1] == '.' && lent->d_name[2] == '\0'))) {
+                        continue;
+                    }
+                    struct stat host_st;
+                    if (fstatat(sfd, lent->d_name, &host_st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT) {
+                        struct stat lst;
+                        if (fstatat(lfd, lent->d_name, &lst, AT_SYMLINK_NOFOLLOW) == 0) {
+                            unlinkat(lfd, lent->d_name, S_ISDIR(lst.st_mode) ? AT_REMOVEDIR : 0);
+                        }
+                    }
+                }
+                closedir(ldp);
+            } else {
+                close(ldup);
+            }
+        }
+        close(lfd);
+        lfd = -1;
+    }
+
     closedir(dp);
 
     if (need_stage) {
@@ -2580,6 +2655,10 @@ int Container_enter(Container *c) {
                 }
                 _exit(EXIT_FAILURE);
             }
+            /* Ensure PID 1 inside the strict PID namespace dies immediately if
+             * the outer supervisor receives SIGINT/SIGKILL (^C / ^Z). Note that
+             * getppid() is always 0 for PID 1 across PID namespace boundaries. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (c->can_newns && mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == 0) {
                 /* Remount /proc/sys read-only so kernel tunables cannot be modified */
                 if (mount("/proc/sys", "/proc/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {

@@ -23,40 +23,19 @@ extern "C" {
 /**
  * @struct Container
  * @brief Encapsulates container configuration and namespace capabilities.
- *
- * @var Container::sandbox_root
- *   Absolute path on the host filesystem where sandbox working files,
- *   overlay upper layers (upper/), workdirs (.work/), sidecar metadata
- *   (.sandbox_meta/), and execution shims (.sandbox_bin/) reside.
- *   Buffer size 4096 matches Linux PATH_MAX.
- *
- * @var Container::can_newuser
- *   Capability flag (1 = permitted, 0 = unsupported/prohibited).
- *   Indicates whether CLONE_NEWUSER can be invoked via unshare(2).
- *   Required on unprivileged systems to create mount and UTS namespaces.
- *
- * @var Container::can_newns
- *   Capability flag (1 = permitted, 0 = unsupported/prohibited).
- *   Indicates whether private mount namespaces (CLONE_NEWNS) can be created.
- *   Enables private OverlayFS, tmpfs, and bind-mount configurations.
- *
- * @var Container::can_newuts
- *   Capability flag (1 = permitted, 0 = unsupported/prohibited).
- *   Indicates whether UTS namespaces (CLONE_NEWUTS) can be created to isolate
- *   the hostname (e.g. sethostname("sandbox")).
  */
 typedef struct {
-    char sandbox_root[4096];
-    int can_newuser;
-    int can_newns;
-    int can_newuts;
-    int can_newnet;
-    int can_newipc;
-    int can_newpid;
-    int strict_mode;
-    int apparmor_userns_restricted;
-    char *allowed_writes[256];
-    int allowed_write_count;
+    char sandbox_root[4096]; // Absolute host path holding overlay upper/, .work/, .sandbox_meta/, and shims (PATH_MAX)
+    int can_newuser; // 1 if unprivileged CLONE_NEWUSER is permitted, 0 if unsupported/prohibited
+    int can_newns; // 1 if private mount namespaces (CLONE_NEWNS) can be created, 0 otherwise
+    int can_newuts; // 1 if UTS namespaces (CLONE_NEWUTS) can isolate hostname, 0 otherwise
+    int can_newnet; // 1 if network namespaces (CLONE_NEWNET) can be created (used in strict mode), 0 otherwise
+    int can_newipc; // 1 if IPC namespaces (CLONE_NEWIPC) can be created (used in strict mode), 0 otherwise
+    int can_newpid; // 1 if PID namespaces (CLONE_NEWPID) can be created (used in strict mode), 0 otherwise
+    int strict_mode; // 1 to enforce hardened isolation (net/ipc/pid/seccomp/masking), 0 for default dev mode
+    int apparmor_userns_restricted; // 1 if kernel.apparmor_restrict_unprivileged_userns blocks unprivileged userns
+    char *allowed_writes[256]; // Canonical host paths bind-mounted directly through the overlay (ignored in strict mode)
+    int allowed_write_count; // Number of registered paths in allowed_writes (max 256)
 } Container;
 
 /**
@@ -81,8 +60,8 @@ void Container_add_allow_write(Container *c, const char *path);
  * masks /run, /dev/shm, /var/tmp, GUI sockets and sensitive $HOME credential
  * paths, drops GUI/agent environment variables, sets PR_SET_NO_NEW_PRIVS,
  * and installs a seccomp-bpf syscall filter.
- * @param c       Pointer to Container struct.
- * @param enable  Non-zero to enable strict mode, 0 for default dev mode.
+ * @param c Pointer to Container struct.
+ * @param enable Non-zero to enable strict mode, 0 for default dev mode.
  */
 void Container_set_strict(Container *c, int enable);
 
@@ -91,7 +70,7 @@ void Container_set_strict(Container *c, int enable);
  * Must be executed in the child process immediately after fork(2) and before
  * execvp(2). Configures namespaces, identity mapping, OverlayFS layers, volatile
  * tmpfs mounts, DrvFS bind-mounts, and the fake sudo execution shim.
- * @param c  Pointer to Container struct initialized by Container_create().
+ * @param c Pointer to Container struct initialized by Container_create().
  * @return 0 on success, -1 on failure (degraded execution should proceed).
  */
 int Container_enter(Container *c);
@@ -101,7 +80,7 @@ int Container_enter(Container *c);
  * Because namespace and mount configurations are maintained by the kernel
  * per-process, destroying the parent-side struct has no effect on running
  * child processes.
- * @param c  Pointer to Container struct (safely ignored if NULL).
+ * @param c Pointer to Container struct (safely ignored if NULL).
  */
 void Container_destroy(Container *c);
 
