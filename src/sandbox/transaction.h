@@ -22,7 +22,7 @@ extern "C" {
 
 /**
  * @enum SandboxCommitError
- * @brief Negative status codes returned by Sandbox_commit / Sandbox_commit_selected.
+ * @brief Negative status codes returned by Sandbox_commit_selected().
  */
 typedef enum {
     SB_COMMIT_ERR_AUTH = -1, // Authentication failed or invalid arguments
@@ -61,8 +61,8 @@ typedef enum {
  * @brief Describes a single staged filesystem mutation.
  */
 typedef struct {
-    SbPendingKind kind;
-    SbConflictResolution conflict_resolution;
+    SbPendingKind kind; // Type of staged mutation (NEW, MODIFY, DELETE, CONFLICT)
+    SbConflictResolution conflict_resolution; // Merge strategy applied when kind == SB_PENDING_CONFLICT
     char real_path[4096]; // Absolute real-FS destination path (PATH_MAX)
     char src_path[4096]; // Sandbox source path (empty for DELETE)
     char whiteout_path[4096]; // OverlayFS whiteout path to remove after commit
@@ -82,9 +82,9 @@ typedef struct {
  * @brief Dynamic collection of PendingEntry records staged in the sandbox.
  */
 typedef struct {
-    PendingEntry *items;
-    int count;
-    int capacity;
+    PendingEntry *items; // Heap-allocated contiguous array of pending entries
+    int count; // Number of valid entries currently stored
+    int capacity; // Allocated array capacity in entries
 } PendingList;
 
 /**
@@ -92,10 +92,10 @@ typedef struct {
  * @brief Supported sort keys for pending sandbox change lists.
  */
 typedef enum {
-    SB_SORT_NONE = 0,
-    SB_SORT_PATH = 1,   // Full real_path lexicographical order
-    SB_SORT_NAME = 2,   // File basename lexicographical order
-    SB_SORT_SIZE = 3,   // Net size_delta order
+    SB_SORT_NONE = 0, // Preserve original discovery order
+    SB_SORT_PATH = 1, // Full real_path lexicographical order
+    SB_SORT_NAME = 2, // File basename lexicographical order
+    SB_SORT_SIZE = 3, // Net size_delta order
     SB_SORT_STATUS = 4, // Status priority (CONFLICT, NEW, MODIFY, DELETE)
 } SbSortField;
 
@@ -104,12 +104,12 @@ typedef enum {
  * @brief Filter and sort criteria applied to a PendingList view.
  */
 typedef struct {
-    const char *path_filter;    // Substring or glob (*, ?) matched against real_path
-    const char *name_filter;    // Substring or glob (*, ?) matched against basename
+    const char *path_filter; // Substring or glob (*, ?) matched against real_path
+    const char *name_filter; // Substring or glob (*, ?) matched against basename
     const char *pattern_filter; // Glob, /regex/, re:regex, or substring (optional '!' negate)
-    int status_mask;            // 0 = all; otherwise bitmask of (1 << SbPendingKind)
-    SbSortField sort_by;        // Sort key (SB_SORT_NONE = keep discovery order)
-    int sort_desc;              // 1 = descending, 0 = ascending
+    int status_mask; // 0 = all; otherwise bitmask of (1 << SbPendingKind)
+    SbSortField sort_by; // Sort key (SB_SORT_NONE = keep discovery order)
+    int sort_desc; // 1 = descending, 0 = ascending
 } PendingFilterSort;
 
 
@@ -200,7 +200,7 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
 
 /**
  * @brief Internal entry point invoked via `sudo` to commit system paths that
- *        require root privileges while preserving atomicity and rollback.
+ * require root privileges while preserving atomicity and rollback.
  * @param sandbox_root  Sandbox root directory path.
  * @param manifest_path Path to the binary commit manifest inside sandbox_root/.work/.
  * @return Process exit code (0 if result written, non-zero on fatal error).
@@ -234,7 +234,7 @@ int Sandbox_rollback_all(Sandbox *sandbox);
 
 /**
  * @brief Selectively discard specific staged changes from the sandbox without
- *        affecting other pending modifications or touching the real host FS.
+ * affecting other pending modifications or touching the real host FS.
  * @param sandbox    Active sandbox.
  * @param list       Pending list obtained from Sandbox_collect_pending().
  * @param selected   Array of 0-based indices into list to roll back.
@@ -253,9 +253,11 @@ int Sandbox_rollback_to_savepoint(Sandbox *sandbox, const char *name);
 
 /**
  * @brief Roll back sandbox filesystem state to N commands ago.
+ * If `steps` exceeds the number of recorded history checkpoints,
+ * falls back to Sandbox_rollback_all() to restore the clean baseline.
  * @param sandbox Active sandbox.
- * @param steps Number of commands to rewind (e.g. 1 for ~1).
- * @return 0 on success, -1 if steps out of range.
+ * @param steps Number of commands to rewind (must be >= 1, e.g. 1 for ~1).
+ * @return 0 on success, -1 if sandbox is NULL, steps <= 0, or restore fails.
  */
 int Sandbox_rollback_history(Sandbox *sandbox, int steps);
 

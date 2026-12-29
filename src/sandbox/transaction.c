@@ -1219,10 +1219,25 @@ static int copy_file_native(const char *src, const char *dst) {
     return ok ? 0 : -1;
 }
 
+static bool sb_line_eq(const SbLine *a, const SbLine *b) {
+    return a->len == b->len && (a->len == 0 || memcmp(a->ptr, b->ptr, a->len) == 0);
+}
+
+static void write_lines_range(FILE *fp, const SbLine *lines, size_t start, size_t end) {
+    for (size_t k = start; k < end; ++k) {
+        if (lines[k].len > 0) {
+            fwrite(lines[k].ptr, 1, lines[k].len, fp);
+        }
+        fputc('\n', fp);
+    }
+}
+
 /**
- * @brief Write to top: prepend sandbox file content to real file atomically
+ * @brief LCS-based line merge for SB_CONFLICT_TOP, SB_CONFLICT_END, and
+ * SB_CONFLICT_MARKERS so shared/unchanged lines from both host and sandbox
+ * are emitted once instead of duplicating the entire file content.
  */
-static int merge_conflict_top(const char *src, const char *dst) {
+static int merge_conflict_lines_lcs(const char *src, const char *dst, SbConflictResolution res) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = sb_read_entire_file(src, &src_len);
     char *real_data = sb_read_entire_file(dst, &dst_len);
@@ -1231,53 +1246,138 @@ static int merge_conflict_top(const char *src, const char *dst) {
         free(real_data);
         return copy_file_native(src, dst);
     }
+
+    bool is_binary = memchr(sb_data, '\0', src_len) != nullptr ||
+                     memchr(real_data, '\0', dst_len) != nullptr;
+    size_t m = 0, n = 0;
+    SbLine *real_lines = is_binary ? nullptr : split_lines(real_data, dst_len, &m);
+    SbLine *sb_lines = is_binary ? nullptr : split_lines(sb_data, src_len, &n);
+
+    bool can_lcs = !is_binary && (m == 0 || real_lines != nullptr) && (n == 0 || sb_lines != nullptr) &&
+                   m <= 3000 && n <= 3000 && (m * n <= 4000000);
+    int *dp = can_lcs ? calloc((m + 1) * (n + 1), sizeof(int)) : nullptr;
+
     AtomicDest ad;
     if (atomic_dest_open(dst, &ad) != 0) {
+        free(dp);
+        free(real_lines);
+        free(sb_lines);
         free(sb_data);
         free(real_data);
         return -1;
     }
-    fwrite(sb_data, 1, src_len, ad.fp);
-    if (src_len > 0 && sb_data[src_len - 1] != '\n') {
-        fputc('\n', ad.fp);
+
+    if (!dp) {
+        // Fallback for binary or very large files
+        if (res == SB_CONFLICT_TOP) {
+            fwrite(sb_data, 1, src_len, ad.fp);
+            if (src_len > 0 && sb_data[src_len - 1] != '\n') {
+                fputc('\n', ad.fp);
+            }
+            fwrite(real_data, 1, dst_len, ad.fp);
+        } else if (res == SB_CONFLICT_END) {
+            fwrite(real_data, 1, dst_len, ad.fp);
+            if (dst_len > 0 && real_data[dst_len - 1] != '\n') {
+                fputc('\n', ad.fp);
+            }
+            fwrite(sb_data, 1, src_len, ad.fp);
+        } else {
+            fprintf(ad.fp, "<<<<<<< REAL (HOST)\n");
+            fwrite(real_data, 1, dst_len, ad.fp);
+            if (dst_len > 0 && real_data[dst_len - 1] != '\n') {
+                fputc('\n', ad.fp);
+            }
+            fprintf(ad.fp, "=======\n");
+            fwrite(sb_data, 1, src_len, ad.fp);
+            if (src_len > 0 && sb_data[src_len - 1] != '\n') {
+                fputc('\n', ad.fp);
+            }
+            fprintf(ad.fp, ">>>>>>> SANDBOX\n");
+        }
+    } else {
+        for (int i = (int)m - 1; i >= 0; --i) {
+            for (int j = (int)n - 1; j >= 0; --j) {
+                if (sb_line_eq(&real_lines[i], &sb_lines[j])) {
+                    dp[(size_t)i * (n + 1) + (size_t)j] = 1 + dp[(size_t)(i + 1) * (n + 1) + (size_t)(j + 1)];
+                } else {
+                    int down = dp[(size_t)(i + 1) * (n + 1) + (size_t)j];
+                    int right = dp[(size_t)i * (n + 1) + (size_t)(j + 1)];
+                    dp[(size_t)i * (n + 1) + (size_t)j] = down >= right ? down : right;
+                }
+            }
+        }
+
+        size_t i = 0, j = 0;
+        while (i < m || j < n) {
+            if (i < m && j < n && sb_line_eq(&real_lines[i], &sb_lines[j])) {
+                write_lines_range(ad.fp, real_lines, i, i + 1);
+                ++i;
+                ++j;
+                continue;
+            }
+            size_t ni = i, nj = j;
+            while (ni < m || nj < n) {
+                if (ni < m && nj < n && sb_line_eq(&real_lines[ni], &sb_lines[nj])) {
+                    break;
+                }
+                if (ni < m && (nj >= n || dp[(ni + 1) * (n + 1) + nj] >= dp[ni * (n + 1) + (nj + 1)])) {
+                    ++ni;
+                } else if (nj < n) {
+                    ++nj;
+                }
+            }
+            size_t h_len = ni - i;
+            size_t s_len = nj - j;
+            if (res == SB_CONFLICT_TOP) {
+                write_lines_range(ad.fp, sb_lines, j, nj);
+                write_lines_range(ad.fp, real_lines, i, ni);
+            } else if (res == SB_CONFLICT_END) {
+                write_lines_range(ad.fp, real_lines, i, ni);
+                write_lines_range(ad.fp, sb_lines, j, nj);
+            } else {
+                if (h_len > 0 && s_len > 0) {
+                    fprintf(ad.fp, "<<<<<<< REAL (HOST)\n");
+                    write_lines_range(ad.fp, real_lines, i, ni);
+                    fprintf(ad.fp, "=======\n");
+                    write_lines_range(ad.fp, sb_lines, j, nj);
+                    fprintf(ad.fp, ">>>>>>> SANDBOX\n");
+                } else if (h_len > 0) {
+                    write_lines_range(ad.fp, real_lines, i, ni);
+                } else if (s_len > 0) {
+                    write_lines_range(ad.fp, sb_lines, j, nj);
+                }
+            }
+            i = ni;
+            j = nj;
+        }
     }
-    fwrite(real_data, 1, dst_len, ad.fp);
+
     int rc = atomic_dest_commit(&ad, src);
+    free(dp);
+    free(real_lines);
+    free(sb_lines);
     free(sb_data);
     free(real_data);
     return rc;
 }
 
-/**
- * @brief Write to end: append sandbox file content to real file atomically
- */
+static int merge_conflict_top(const char *src, const char *dst) {
+    return merge_conflict_lines_lcs(src, dst, SB_CONFLICT_TOP);
+}
+
 static int merge_conflict_end(const char *src, const char *dst) {
-    size_t src_len = 0, dst_len = 0;
-    char *sb_data = sb_read_entire_file(src, &src_len);
-    char *real_data = sb_read_entire_file(dst, &dst_len);
-    if (!sb_data || !real_data) {
-        free(sb_data);
-        free(real_data);
-        return copy_file_native(src, dst);
-    }
-    AtomicDest ad;
-    if (atomic_dest_open(dst, &ad) != 0) {
-        free(sb_data);
-        free(real_data);
-        return -1;
-    }
-    fwrite(real_data, 1, dst_len, ad.fp);
-    if (dst_len > 0 && real_data[dst_len - 1] != '\n') {
-        fputc('\n', ad.fp);
-    }
-    fwrite(sb_data, 1, src_len, ad.fp);
-    int rc = atomic_dest_commit(&ad, src);
-    free(sb_data);
-    free(real_data);
-    return rc;
+    return merge_conflict_lines_lcs(src, dst, SB_CONFLICT_END);
 }
 
 static int merge_conflict_markers(const char *src, const char *dst) {
+    return merge_conflict_lines_lcs(src, dst, SB_CONFLICT_MARKERS);
+}
+
+/**
+ * @brief Atomically append sandbox log lines onto an existing host log file
+ * when the upper copy was synthesized from an unreadable root-only log file.
+ */
+static int commit_append_only_log(const char *src, const char *dst) {
     size_t src_len = 0, dst_len = 0;
     char *sb_data = sb_read_entire_file(src, &src_len);
     char *real_data = sb_read_entire_file(dst, &dst_len);
@@ -1292,17 +1392,15 @@ static int merge_conflict_markers(const char *src, const char *dst) {
         free(real_data);
         return -1;
     }
-    fprintf(ad.fp, "<<<<<<< REAL (HOST)\n");
-    fwrite(real_data, 1, dst_len, ad.fp);
-    if (dst_len > 0 && real_data[dst_len - 1] != '\n') {
-        fputc('\n', ad.fp);
+    if (dst_len > 0) {
+        fwrite(real_data, 1, dst_len, ad.fp);
+        if (src_len > 0 && real_data[dst_len - 1] != '\n') {
+            fputc('\n', ad.fp);
+        }
     }
-    fprintf(ad.fp, "=======\n");
-    fwrite(sb_data, 1, src_len, ad.fp);
-    if (src_len > 0 && sb_data[src_len - 1] != '\n') {
-        fputc('\n', ad.fp);
+    if (src_len > 0) {
+        fwrite(sb_data, 1, src_len, ad.fp);
     }
-    fprintf(ad.fp, ">>>>>>> SANDBOX\n");
     int rc = atomic_dest_commit(&ad, src);
     free(sb_data);
     free(real_data);
@@ -1453,6 +1551,13 @@ static int merge_conflict_words(const char *src, const char *dst) {
 }
 
 static int apply_file_commit(const char *src, const char *dst, SbConflictResolution res, int is_conflict) {
+    char xval[8] = {0};
+    if (getxattr(src, "user.sandbox.append_only", xval, sizeof(xval)) > 0 && xval[0] == '1') {
+        struct stat dst_st;
+        if (lstat(dst, &dst_st) == 0 && S_ISREG(dst_st.st_mode)) {
+            return commit_append_only_log(src, dst);
+        }
+    }
     if (!is_conflict || res == SB_CONFLICT_REPLACE) {
         return copy_file_native(src, dst);
     }
