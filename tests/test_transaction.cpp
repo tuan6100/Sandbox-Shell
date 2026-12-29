@@ -466,6 +466,51 @@ namespace Sandbox_print_entry_diff_test {
 
 } // namespace Sandbox_print_entry_diff_test
 
+namespace Sandbox_write_conflict_markers_file_test {
+
+    TEST(Sandbox_write_conflict_markers_file, GeneratesLcsMarkersWithoutDuplicatingSharedLinesAndRejectsInvalidInputs) {
+        EXPECT_EQ(Sandbox_write_conflict_markers_file(nullptr, "/tmp/a", "/tmp/b"), -1);
+        EXPECT_EQ(Sandbox_write_conflict_markers_file("/tmp/a", nullptr, "/tmp/b"), -1);
+        EXPECT_EQ(Sandbox_write_conflict_markers_file("/tmp/a", "/tmp/b", nullptr), -1);
+        EXPECT_EQ(Sandbox_write_conflict_markers_file("", "/tmp/a", "/tmp/b"), -1);
+
+        char tmp_dir[] = "/tmp/sb_mkfile_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+        const std::string host_f = std::string(tmp_dir) + "/host.txt";
+        const std::string sb_f = std::string(tmp_dir) + "/sb.txt";
+        const std::string out_f = std::string(tmp_dir) + "/merged.txt";
+        const std::string victim_f = std::string(tmp_dir) + "/victim.txt";
+        const std::string sym_out = std::string(tmp_dir) + "/sym_out.txt";
+
+        writeFile(host_f, "common 1\ncommon 2\nhost_only\n");
+        writeFile(sb_f, "common 1\ncommon 2\nsandbox_only\n");
+        writeFile(victim_f, "keep_untouched\n");
+        ASSERT_EQ(symlink(victim_f.c_str(), sym_out.c_str()), 0);
+
+        EXPECT_EQ(Sandbox_write_conflict_markers_file(sb_f.c_str(), host_f.c_str(), out_f.c_str()), 0);
+        EXPECT_EQ(readFile(out_f),
+                  "common 1\ncommon 2\n<<<<<<< REAL (HOST)\nhost_only\n=======\nsandbox_only\n>>>>>>> SANDBOX\n");
+
+        // Must refuse to overwrite a symlink destination (O_NOFOLLOW)
+        EXPECT_EQ(Sandbox_write_conflict_markers_file(sb_f.c_str(), host_f.c_str(), sym_out.c_str()), -1);
+        EXPECT_EQ(readFile(victim_f), "keep_untouched\n");
+
+        // Missing source file must fail cleanly
+        EXPECT_EQ(Sandbox_write_conflict_markers_file((std::string(tmp_dir) + "/missing").c_str(),
+                                                      host_f.c_str(), out_f.c_str()),
+                  -1);
+
+        unlink(host_f.c_str());
+        unlink(sb_f.c_str());
+        unlink(out_f.c_str());
+        unlink(sym_out.c_str());
+        unlink(victim_f.c_str());
+        rmdir(tmp_dir);
+    }
+
+} // namespace Sandbox_write_conflict_markers_file_test
+
 namespace Sandbox_acquire_commit_lock_test {
 
 class Sandbox_acquire_commit_lock : public TransactionFixture {};

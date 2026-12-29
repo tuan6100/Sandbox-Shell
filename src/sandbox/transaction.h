@@ -172,6 +172,16 @@ void PendingList_destroy(PendingList *pl);
 void Sandbox_print_entry_diff(const PendingEntry *e);
 
 /**
+ * @brief Write an LCS conflict-marker file combining real host (`host_dst`)
+ *        and staged sandbox (`sb_src`) contents into `out_path` for manual editing.
+ * @param sb_src   Path to the staged file inside the sandbox.
+ * @param host_dst Path to the current file on the real host filesystem.
+ * @param out_path Destination file path (opened with O_NOFOLLOW, mode 0600).
+ * @return 0 on success, -1 on invalid arguments or I/O error.
+ */
+int Sandbox_write_conflict_markers_file(const char *sb_src, const char *host_dst, const char *out_path);
+
+/**
  * @brief Acquire the per-UID global commit lock (non-blocking flock with timeout).
  * @param sandbox Active sandbox (used to place lock in the same non-overlaid parent dir).
  * @param timeout_ms Maximum time in milliseconds to wait for another session's commit.
