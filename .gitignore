@@ -19,3 +19,6 @@ CMakeUserPresets.json
 .vs
 .DS_Store
 .keys
+.logs
+docs
+!docs/doxygen-awesome.css
