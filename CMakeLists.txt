@@ -25,6 +25,8 @@ set(SANDBOX_ENABLE_SANITIZERS "AUTO" CACHE STRING
     "Enable ASan+UBSan on sandboxshell and static libraries: AUTO (ON for Debug), ON, or OFF")
 set_property(CACHE SANDBOX_ENABLE_SANITIZERS PROPERTY STRINGS AUTO ON OFF)
 
+option(SANDBOX_ENABLE_COVERAGE "Enable GCC/Clang --coverage instrumentation for C libraries" OFF)
+
 add_subdirectory(src)
 
 enable_testing()
