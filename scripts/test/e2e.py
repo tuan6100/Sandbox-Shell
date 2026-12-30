@@ -585,7 +585,7 @@ class Runner:
                 assert out.strip() == "1", f"/etc/hosts copy-up failed: {out!r}"
                 out = sh.send_body("cat existing.txt")
                 assert "modified" in out, f"workspace modify failed: {out!r}"
-                out = sh.send("sb status", expect="Inspect [")
+                out = sh.send("sbx status", expect="Inspect [")
                 sh.send("q")
                 hosts_real = os.path.realpath("/etc/hosts")
                 assert ("/etc/hosts" in out or hosts_real in out) and "existing.txt" in out and "new_ws.txt" in out, f"status missing entries: {out}"
@@ -617,12 +617,12 @@ class Runner:
                 sh.send("python3 -c \"open('dir_b/mid.log','w').write('B'*100)\"")
                 sh.send("echo x > dir_b/tiny.tmp")
 
-                out1 = sh.send("sb status --path dir_a --sort size:desc", expect="Inspect [")
+                out1 = sh.send("sbx status --path dir_a --sort size:desc", expect="Inspect [")
                 sh.send("q")
                 assert "big.log" in out1 and "mod.txt" in out1 and "mid.log" not in out1, f"path filter failed: {out1}"
                 assert out1.index("big.log") < out1.index("mod.txt"), f"size:desc order wrong: {out1}"
 
-                out2 = sh.send("sb status --name '*.log' --sort name", expect="Inspect [")
+                out2 = sh.send("sbx status --name '*.log' --sort name", expect="Inspect [")
                 assert "big.log" in out2 and "mid.log" in out2 and "tiny.tmp" not in out2, f"name filter failed: {out2}"
                 out3 = sh.send("fp dir_b", expect="Inspect [")
                 assert "mid.log" in out3 and "big.log" not in out3, f"interactive fp failed: {out3}"
@@ -642,14 +642,14 @@ class Runner:
             sh = self.spawn(["-ws", wd])
             try:
                 sh.send("echo keep > keep.txt")
-                out = sh.send("sb savepoint sp1")
+                out = sh.send("sbx savepoint sp1")
                 assert "sp1" in out, f"savepoint failed: {out}"
                 sh.send("echo drop > drop.txt")
-                sh.send("sb rollback sp1")
+                sh.send("sbx rollback sp1")
                 out = sh.send("ls -1")
                 assert "keep.txt" in out and "drop.txt" not in out, f"savepoint rollback failed: {out}"
                 sh.send("echo step2 > step2.txt")
-                sh.send("sb rollback ~1")
+                sh.send("sbx rollback ~1")
                 out = sh.send("ls -1")
                 assert "keep.txt" in out and "step2.txt" not in out, f"history ~1 rollback failed: {out}"
             finally:
@@ -667,15 +667,15 @@ class Runner:
                 sh.send("echo a > alpha.tmp")
                 sh.send("echo b > beta.log")
                 sh.send("echo c > gamma.txt")
-                out = sh.send("sb rollback -i --name '*.tmp'", expect="shown] > ")
+                out = sh.send("sbx rollback -i --name '*.tmp'", expect="shown] > ")
                 assert "alpha.tmp" in out and "beta.log" not in out, f"rollback filter failed: {out}"
                 sh.send("d", expect="(y/N): ")
                 out = sh.send("y")
                 assert "Rolled back 1 selected file" in out, f"rollback -i failed: {out}"
-                sh.send("sb rollback -f beta.log", expect="(y/N): ")
+                sh.send("sbx rollback -f beta.log", expect="(y/N): ")
                 out = sh.send("y")
                 assert "Rolled back 1 selected file" in out, f"rollback -f failed: {out}"
-                out = sh.send("sb status", expect="Inspect [")
+                out = sh.send("sbx status", expect="Inspect [")
                 sh.send("q")
                 assert "gamma.txt" in out and "alpha.tmp" not in out and "beta.log" not in out, f"wrong remaining files: {out}"
             finally:
@@ -695,14 +695,14 @@ class Runner:
                 sh.send("python3 -c \"open('a_first.txt','w').write('A'*100)\"")
                 sh.send("python3 -c \"open('b_second.txt','w').write('B'*200)\"")
                 sh.send("python3 -c \"open('c_third.txt','w').write('C'*400)\"")
-                sh.send("sb commit", expect="selected] > ")
+                sh.send("sbx commit", expect="selected] > ")
                 sh.send("s name asc", expect="selected] > ")
                 out_sel = sh.send("1-2", expect="selected] > ")
                 assert "2/3 selected" in out_sel and "+300 B" in out_sel, f"dynamic size wrong: {out_sel}"
                 sh.send("d", expect="(y/N): ")
                 out_c = self.confirm_and_auth_commit(sh, timeout=30.0)
                 assert "Committed 2 file(s)" in out_c, f"commit failed: {out_c}"
-                out_st = sh.send("sb status", expect="Inspect [")
+                out_st = sh.send("sbx status", expect="Inspect [")
                 sh.send("q")
                 assert "c_third.txt" in out_st and "a_first.txt" not in out_st, f"post-commit status wrong: {out_st}"
             finally:
@@ -723,7 +723,7 @@ class Runner:
             sh = self.spawn(["-ws", "/tmp"])
             try:
                 sh.send(f"echo root_commit_ok > {target}")
-                sh.send(f"sb commit --path {target}", expect="(y/N): ")
+                sh.send(f"sbx commit --path {target}", expect="(y/N): ")
                 out = self.confirm_and_auth_commit(sh, timeout=30.0)
                 assert "Committed 1 file(s)" in out, f"root-assisted commit failed: {out}"
             finally:
@@ -756,10 +756,10 @@ class Runner:
                 time.sleep(0.05)
                 with open(fhost, "w") as f:
                     f.write("host_concurrent_edit\n")
-                out = sh.send("sb status", expect="Inspect [")
+                out = sh.send("sbx status", expect="Inspect [")
                 sh.send("q")
                 assert "CONFLICT" in out, f"expected CONFLICT in status: {out}"
-                sh.send("sb commit --markers", expect="(y/N): ")
+                sh.send("sbx commit --markers", expect="(y/N): ")
                 out_c = self.confirm_and_auth_commit(sh, timeout=30.0)
                 assert "Committed 1 file(s)" in out_c, f"conflict commit failed: {out_c}"
             finally:
@@ -829,9 +829,9 @@ class Runner:
             assert "PKG_INSTALL_OK" in out, f"{pm} install {pkg} failed:\n{out[-800:]}"
             out_w = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg}'")
             assert f"/{pkg}" in out_w, f"{pkg} not found after install: {out_w!r}"
-            out_rb = sh.send_body("sb rollback", timeout=60.0)
+            out_rb = sh.send_body("sbx rollback", timeout=60.0)
             assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
-            out_st = sh.send_body("sb status")
+            out_st = sh.send_body("sbx status")
             assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
             if not was_on_host:
                 out_gone = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg} && echo STILL_PRESENT || echo GONE_OK'")
@@ -862,7 +862,7 @@ class Runner:
                 out_w = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg}'")
                 assert f"/{pkg}" in out_w, f"{pkg} not found in sandbox: {out_w!r}"
 
-                os.write(sh.master, b"sb commit --replace\n")
+                os.write(sh.master, b"sbx commit --replace\n")
                 tok, out_c0 = sh.wait_any(["selected] > ", "(y/N): "], timeout=60.0)
                 assert tok is not None, f"commit prompt did not appear:\n{out_c0[-600:]}"
                 if tok == "selected] > ":
@@ -1002,9 +1002,9 @@ class Runner:
             assert not os.path.exists(nvm_dir), f"{nvm_dir} leaked to host before rollback!"
             assert not os.path.exists(os.path.join(wd, "js_out.json")), "js_out.json leaked to host!"
 
-            out_rb = sh.send_body("sb rollback", timeout=90.0)
+            out_rb = sh.send_body("sbx rollback", timeout=90.0)
             assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
-            out_st = sh.send_body("sb status")
+            out_st = sh.send_body("sbx status")
             assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
             out_gone = sh.send_body(
                 f"sh -c '(test -d \"{nvm_dir}\" || test -f js_out.json) && echo STILL_PRESENT || echo GONE_OK'"
@@ -1099,7 +1099,7 @@ class Runner:
                 assert not os.path.exists(os.path.join(wd, "rust_out.txt")), "rust_out.txt leaked to host!"
 
                 if do_commit:
-                    os.write(sh.master, b"sb commit --replace\n")
+                    os.write(sh.master, b"sbx commit --replace\n")
                     tok, out_c0 = sh.wait_any(["selected] > ", "(y/N): "], timeout=90.0)
                     assert tok is not None, f"commit prompt did not appear:\n{out_c0[-600:]}"
                     if tok == "selected] > ":
@@ -1108,7 +1108,7 @@ class Runner:
                     out_done = self.confirm_and_auth_commit(sh, timeout=240.0)
                     assert "Committed " in out_done and "to the real filesystem" in out_done, f"rustup commit failed:\n{out_done[-800:]}"
                 else:
-                    out_rb = sh.send_body("sb rollback", timeout=90.0)
+                    out_rb = sh.send_body("sbx rollback", timeout=90.0)
                     assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
                     out_gone = sh.send_body(
                         f"sh -c '(test -d \"{cargo_home}\" || test -f hello) && echo STILL_PRESENT || echo GONE_OK'"
@@ -1143,43 +1143,43 @@ class Runner:
     def t16_sb_help_and_auto_commit_toggle(self):
         wd = tempfile.mkdtemp(prefix="sb_e2e_t16_", dir=self.home)
         try:
-            # 1. Verify `sb help`, `sb help commit`, and `sb auto-commit status`
+            # 1. Verify `sbx help`, `sbx help commit`, and `sbx auto-commit status`
             sh = self.spawn(["-ws", wd])
             try:
-                out_h = sh.send_body("sb help")
-                for expected_cmd in ("sb status", "sb commit", "sb rollback", "sb savepoint", "sb auto-commit"):
-                    assert expected_cmd in out_h, f"sb help missing {expected_cmd!r}: {out_h!r}"
-                out_hc = sh.send_body("sb help commit")
-                assert "--markers" in out_hc and "Auto-Commit" in out_hc, f"sb help commit incomplete: {out_hc!r}"
-                out_ac0 = sh.send_body("sb auto-commit status")
+                out_h = sh.send_body("sbx help")
+                for expected_cmd in ("sbx status", "sbx commit", "sbx rollback", "sbx savepoint", "sbx auto-commit"):
+                    assert expected_cmd in out_h, f"sbx help missing {expected_cmd!r}: {out_h!r}"
+                out_hc = sh.send_body("sbx help commit")
+                assert "--markers" in out_hc and "Auto-Commit" in out_hc, f"sbx help commit incomplete: {out_hc!r}"
+                out_ac0 = sh.send_body("sbx auto-commit status")
                 assert "disabled" in out_ac0, f"expected auto-commit disabled initially: {out_ac0!r}"
                 out_bare = sh.send_body("help savepoint")
-                assert "sb savepoint" in out_bare, f"help savepoint failed: {out_bare!r}"
+                assert "sbx savepoint" in out_bare, f"help savepoint failed: {out_bare!r}"
             finally:
                 sh.close()
 
-            # 2. Redesigned -ac mode: does NOT auto-commit after normal commands, commits prompt-free on `sb commit`, and can be turned off
+            # 2. Redesigned -ac mode: does NOT auto-commit after normal commands, commits prompt-free on `sbx commit`, and can be turned off
             if self.can_commit():
                 env_ac = {"SANDBOX_PASSWORD": self.password} if self.password else None
                 sh2 = self.spawn(["-ws", wd, "--auto-commit"], env=env_ac)
                 try:
                     sh2.send("echo staged_only > f1.txt")
-                    assert not os.path.exists(os.path.join(wd, "f1.txt")), "auto-commit leaked f1.txt before 'sb commit'!"
-                    out_c1 = sh2.send_body("sb commit", timeout=30.0)
-                    assert "Committed 1 file(s)" in out_c1, f"prompt-free sb commit failed: {out_c1!r}"
-                    assert os.path.exists(os.path.join(wd, "f1.txt")), "f1.txt not committed after 'sb commit'!"
+                    assert not os.path.exists(os.path.join(wd, "f1.txt")), "auto-commit leaked f1.txt before 'sbx commit'!"
+                    out_c1 = sh2.send_body("sbx commit", timeout=30.0)
+                    assert "Committed 1 file(s)" in out_c1, f"prompt-free sbx commit failed: {out_c1!r}"
+                    assert os.path.exists(os.path.join(wd, "f1.txt")), "f1.txt not committed after 'sbx commit'!"
 
-                    out_off = sh2.send_body("sb auto-commit off")
-                    assert "disabled" in out_off, f"sb auto-commit off failed: {out_off!r}"
+                    out_off = sh2.send_body("sbx auto-commit off")
+                    assert "disabled" in out_off, f"sbx auto-commit off failed: {out_off!r}"
                     sh2.send("echo needs_confirm > f2.txt")
-                    out_c2 = sh2.send("sb commit", expect="(y/N): ", timeout=20.0)
+                    out_c2 = sh2.send("sbx commit", expect="(y/N): ", timeout=20.0)
                     assert "(y/N): " in out_c2, f"expected confirmation prompt after auto-commit off: {out_c2!r}"
                     sh2.send("n")
                     assert not os.path.exists(os.path.join(wd, "f2.txt")), "cancelled commit wrote f2.txt!"
                 finally:
                     sh2.close()
-                return "sb help + prompt-free -ac + sb auto-commit off verified"
-            return "sb help + help <cmd> + sb auto-commit status verified"
+                return "sbx help + prompt-free -ac + sbx auto-commit off verified"
+            return "sbx help + help <cmd> + sbx auto-commit status verified"
         finally:
             shutil.rmtree(wd, ignore_errors=True)
 
@@ -1201,7 +1201,7 @@ class Runner:
             ("T13 Cleanup zero leaks (exit + SIGTERM)", self.t13_cleanup_no_leaks),
             ("T14 Curl/wget install (nvm + Node.js) -> JS programs -> rollback", self.t14_curl_install_nvm_rollback),
             ("T15 Wget/curl install (rustup + rustc/cargo) -> Rust programs", self.t15_curl_wget_install_rustup),
-            ("T16 Unified sb help & toggleable auto-commit", self.t16_sb_help_and_auto_commit_toggle),
+            ("T16 Unified sbx help & toggleable auto-commit", self.t16_sb_help_and_auto_commit_toggle),
         ]
         for name, fn in cases:
             self.run_case(name, fn)
