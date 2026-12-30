@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -30,6 +31,45 @@ static _Thread_local bool g_in_hook = false;
 static unsigned int g_overflow_uid = 65534U;
 static bool g_overflow_uid_loaded = false;
 static unsigned long g_copyup_seq = 0;
+static unsigned long g_remount_count = 0;
+static int g_remount_lock = 0;
+
+typedef struct {
+    dev_t old_dev;
+    char mountpoint[4096];
+} DetachedMountRec;
+
+static constexpr int MAX_DETACHED_MOUNTS = 64;
+static DetachedMountRec g_detached_mounts[MAX_DETACHED_MOUNTS];
+static int g_detached_mount_count = 0;
+
+static void record_detached_mount(dev_t dev, const char *mountpoint) {
+    if (!mountpoint || mountpoint[0] != '/') {
+        return;
+    }
+    for (int i = 0; i < g_detached_mount_count; ++i) {
+        if (g_detached_mounts[i].old_dev == dev) {
+            return;
+        }
+    }
+    if (g_detached_mount_count < MAX_DETACHED_MOUNTS) {
+        g_detached_mounts[g_detached_mount_count].old_dev = dev;
+        snprintf(g_detached_mounts[g_detached_mount_count].mountpoint,
+                 sizeof(g_detached_mounts[g_detached_mount_count].mountpoint),
+                 "%s", mountpoint);
+        ++g_detached_mount_count;
+    }
+}
+
+static const char *lookup_detached_mountpoint(dev_t dev) {
+    int cnt = __atomic_load_n(&g_detached_mount_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < cnt; ++i) {
+        if (g_detached_mounts[i].old_dev == dev) {
+            return g_detached_mounts[i].mountpoint;
+        }
+    }
+    return nullptr;
+}
 
 static uid_t get_overflow_uid() {
     if (__atomic_load_n(&g_overflow_uid_loaded, __ATOMIC_ACQUIRE)) {
@@ -352,9 +392,640 @@ static void prepare_open_write(int dirfd, const char *path, int flags) {
     g_in_hook = false;
 }
 
+static bool is_path_under_dir(const char *path, const char *dir) {
+    if (!path || !dir || dir[0] == '\0') {
+        return false;
+    }
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') {
+        --dlen;
+    }
+    if (dlen == 1 && dir[0] == '/') {
+        return path[0] == '/';
+    }
+    if (strncmp(path, dir, dlen) != 0) {
+        return false;
+    }
+    return path[dlen] == '\0' || path[dlen] == '/';
+}
+
+static void unescape_mountinfo(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) {
+        return;
+    }
+    size_t di = 0;
+    for (size_t si = 0; src && src[si] != '\0' && di + 1 < dst_sz; ++si) {
+        if (src[si] == '\\' &&
+            src[si + 1] >= '0' && src[si + 1] <= '7' &&
+            src[si + 2] >= '0' && src[si + 2] <= '7' &&
+            src[si + 3] >= '0' && src[si + 3] <= '7') {
+            int val = (src[si + 1] - '0') * 64 + (src[si + 2] - '0') * 8 + (src[si + 3] - '0');
+            dst[di++] = (char)val;
+            si += 3;
+        } else {
+            dst[di++] = src[si];
+        }
+    }
+    dst[di] = '\0';
+}
+
+typedef struct {
+    char mountpoint[4096];
+    char lowerdir[4096];
+    char upperdir[4096];
+    char workdir[4096];
+    bool has_userxattr;
+    bool has_child_mounts;
+} PreloadOverlayInfo;
+
+static void extract_ovl_opt(const char *opts, const char *key, char *out, size_t out_sz) {
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = opts;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len > klen && strncmp(p, key, klen) == 0) {
+            size_t vlen = len - klen;
+            if (vlen >= out_sz) {
+                vlen = out_sz - 1;
+            }
+            memcpy(out, p + klen, vlen);
+            out[vlen] = '\0';
+            return;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+}
+
+static bool opts_contain_token(const char *opts, const char *tok) {
+    size_t tlen = strlen(tok);
+    const char *p = opts;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len == tlen && strncmp(p, tok, tlen) == 0) {
+            return true;
+        }
+        if (!comma) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return false;
+}
+
+static char *read_proc_mountinfo_raw() {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/mountinfo", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return nullptr;
+    }
+    size_t cap = 32768;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        close(fd);
+        return nullptr;
+    }
+    for (;;) {
+        if (len + 4096 >= cap) {
+            if (cap >= 4U * 1024U * 1024U) {
+                break;
+            }
+            size_t ncap = cap * 2;
+            char *nbuf = realloc(buf, ncap);
+            if (!nbuf) {
+                free(buf);
+                close(fd);
+                return nullptr;
+            }
+            buf = nbuf;
+            cap = ncap;
+        }
+        ssize_t nr = read(fd, buf + len, cap - len - 1);
+        if (nr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            close(fd);
+            return nullptr;
+        }
+        if (nr == 0) {
+            break;
+        }
+        len += (size_t)nr;
+    }
+    close(fd);
+    buf[len] = '\0';
+    return buf;
+}
+
+static bool find_overlay_mount_for_path(const char *abs_path, PreloadOverlayInfo *out) {
+    if (!abs_path || abs_path[0] != '/' || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    char *raw = read_proc_mountinfo_raw();
+    if (!raw) {
+        return false;
+    }
+
+    size_t best_len = 0;
+    char *line = raw;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen > 0 && llen < 16384) {
+            char copy[16384];
+            memcpy(copy, line, llen);
+            copy[llen] = '\0';
+
+            char *sep = strstr(copy, " - ");
+            if (sep) {
+                *sep = '\0';
+                const char *post = sep + 3;
+                char *p = copy;
+                char *mp_tok = nullptr;
+                for (int field = 0; field < 5; ++field) {
+                    while (*p == ' ') {
+                        ++p;
+                    }
+                    char *start = p;
+                    while (*p && *p != ' ') {
+                        ++p;
+                    }
+                    if (field == 4) {
+                        if (*p) {
+                            *p = '\0';
+                        }
+                        mp_tok = start;
+                    }
+                }
+                char fstype[64] = {0};
+                char source[256] = {0};
+                char super_raw[8192] = {0};
+                if (mp_tok && mp_tok[0] != '\0' &&
+                    sscanf(post, "%63s %255s %8191s", fstype, source, super_raw) >= 3 &&
+                    strcmp(fstype, "overlay") == 0) {
+                    char mp[4096];
+                    unescape_mountinfo(mp_tok, mp, sizeof(mp));
+                    size_t mplen = strlen(mp);
+                    if (mplen >= best_len && is_path_under_dir(abs_path, mp)) {
+                        char super_opts[8192];
+                        unescape_mountinfo(super_raw, super_opts, sizeof(super_opts));
+                        char lower[4096], upper[4096], work[4096];
+                        extract_ovl_opt(super_opts, "lowerdir=", lower, sizeof(lower));
+                        extract_ovl_opt(super_opts, "upperdir=", upper, sizeof(upper));
+                        extract_ovl_opt(super_opts, "workdir=", work, sizeof(work));
+                        if (lower[0] != '\0' && upper[0] != '\0' && work[0] != '\0') {
+                            best_len = mplen;
+                            snprintf(out->mountpoint, sizeof(out->mountpoint), "%s", mp);
+                            snprintf(out->lowerdir, sizeof(out->lowerdir), "%s", lower);
+                            snprintf(out->upperdir, sizeof(out->upperdir), "%s", upper);
+                            snprintf(out->workdir, sizeof(out->workdir), "%s", work);
+                            out->has_userxattr = opts_contain_token(super_opts, "userxattr");
+                        }
+                    }
+                }
+            }
+        }
+        if (!nl) {
+            break;
+        }
+        line = nl + 1;
+    }
+
+    if (best_len == 0) {
+        free(raw);
+        return false;
+    }
+
+    line = raw;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen > 0 && llen < 16384) {
+            char copy[16384];
+            memcpy(copy, line, llen);
+            copy[llen] = '\0';
+            char *sep = strstr(copy, " - ");
+            if (sep) {
+                *sep = '\0';
+                char *p = copy;
+                char *mp_tok = nullptr;
+                for (int field = 0; field < 5; ++field) {
+                    while (*p == ' ') {
+                        ++p;
+                    }
+                    char *start = p;
+                    while (*p && *p != ' ') {
+                        ++p;
+                    }
+                    if (field == 4) {
+                        if (*p) {
+                            *p = '\0';
+                        }
+                        mp_tok = start;
+                    }
+                }
+                if (mp_tok && mp_tok[0] != '\0') {
+                    char mp[4096];
+                    unescape_mountinfo(mp_tok, mp, sizeof(mp));
+                    if (strlen(mp) > best_len && is_path_under_dir(mp, out->mountpoint)) {
+                        out->has_child_mounts = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!nl) {
+            break;
+        }
+        line = nl + 1;
+    }
+
+    free(raw);
+    return true;
+}
+
+static bool preload_mkdir_p_0755(const char *path) {
+    char tmp[8192];
+    int n = snprintf(tmp, sizeof(tmp), "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        return false;
+    }
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)syscall(SYS_mkdirat, AT_FDCWD, tmp, 0755);
+            *p = '/';
+        }
+    }
+    if (syscall(SYS_mkdirat, AT_FDCWD, tmp, 0755) != 0 && errno != EEXIST) {
+        return false;
+    }
+    struct stat st;
+    return lstat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool promote_overlay_dir_on_demand(const char *dir_abs) {
+    if (!dir_abs || dir_abs[0] != '/') {
+        return false;
+    }
+    uid_t ovf = get_overflow_uid();
+    struct stat cur_st;
+    if (lstat(dir_abs, &cur_st) == 0 && S_ISDIR(cur_st.st_mode) && cur_st.st_uid != ovf) {
+        return true;
+    }
+
+    while (__atomic_exchange_n(&g_remount_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        /* spin briefly */
+    }
+
+    bool result = false;
+    if (lstat(dir_abs, &cur_st) == 0 && S_ISDIR(cur_st.st_mode) && cur_st.st_uid != ovf) {
+        result = true;
+        goto unlock;
+    }
+
+    PreloadOverlayInfo mi;
+    if (!find_overlay_mount_for_path(dir_abs, &mi) || mi.has_child_mounts) {
+        goto unlock;
+    }
+
+    char new_work[4200];
+    unsigned long seq = __atomic_fetch_add(&g_copyup_seq, 1UL, __ATOMIC_RELAXED) + 1UL;
+    const char *work_marker = strstr(mi.workdir, "/.work/");
+    if (work_marker) {
+        size_t prefix_len = (size_t)(work_marker - mi.workdir);
+        int wn = snprintf(new_work, sizeof(new_work), "%.*s/.work/odp_%d_%lu",
+                          (int)prefix_len, mi.workdir, (int)getpid(), seq);
+        if (wn <= 0 || (size_t)wn >= sizeof(new_work)) {
+            goto unlock;
+        }
+    } else {
+        int wn = snprintf(new_work, sizeof(new_work), "%s_odp_%d_%lu",
+                          mi.workdir, (int)getpid(), seq);
+        if (wn <= 0 || (size_t)wn >= sizeof(new_work)) {
+            goto unlock;
+        }
+    }
+    if (!preload_mkdir_p_0755(new_work)) {
+        goto unlock;
+    }
+
+    size_t mplen = strlen(mi.mountpoint);
+    while (mplen > 1 && mi.mountpoint[mplen - 1] == '/') {
+        --mplen;
+    }
+    const char *rel = dir_abs + mplen;
+    while (*rel == '/') {
+        ++rel;
+    }
+
+    struct stat mp_st;
+    bool has_mp_st = lstat(mi.mountpoint, &mp_st) == 0;
+
+    if (umount2(mi.mountpoint, MNT_DETACH) != 0) {
+        (void)syscall(SYS_unlinkat, AT_FDCWD, new_work, AT_REMOVEDIR);
+        goto unlock;
+    }
+    if (has_mp_st) {
+        record_detached_mount(mp_st.st_dev, mi.mountpoint);
+    }
+
+    bool single_lower = strchr(mi.lowerdir, ':') == nullptr;
+    if (*rel != '\0') {
+        char rel_copy[4096];
+        snprintf(rel_copy, sizeof(rel_copy), "%s", rel);
+        char cur_upper[8192];
+        char cur_lower[8192];
+        snprintf(cur_upper, sizeof(cur_upper), "%s", mi.upperdir);
+        snprintf(cur_lower, sizeof(cur_lower), "%s", single_lower ? mi.lowerdir : "");
+
+        char *saveptr = nullptr;
+        for (char *tok = strtok_r(rel_copy, "/", &saveptr); tok != nullptr; tok = strtok_r(nullptr, "/", &saveptr)) {
+            size_t ulen = strlen(cur_upper);
+            size_t tlen = strlen(tok);
+            if (ulen + 1 + tlen >= sizeof(cur_upper)) {
+                break;
+            }
+            cur_upper[ulen] = '/';
+            memcpy(cur_upper + ulen + 1, tok, tlen + 1);
+
+            bool has_sticky = false;
+            if (single_lower) {
+                size_t llen = strlen(cur_lower);
+                if (llen + 1 + tlen < sizeof(cur_lower)) {
+                    cur_lower[llen] = '/';
+                    memcpy(cur_lower + llen + 1, tok, tlen + 1);
+                    struct stat lst;
+                    if (lstat(cur_lower, &lst) == 0 && (lst.st_mode & S_ISVTX) != 0) {
+                        has_sticky = true;
+                    }
+                }
+            }
+
+            mode_t mode = has_sticky ? 01777 : 0777;
+            if (syscall(SYS_mkdirat, AT_FDCWD, cur_upper, mode) == 0) {
+                int cfd = (int)syscall(SYS_openat, AT_FDCWD, cur_upper,
+                                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+                if (cfd >= 0) {
+                    (void)syscall(SYS_fchmod, cfd, (unsigned int)mode);
+                    close(cfd);
+                }
+            }
+        }
+    }
+
+    char opts[16384];
+    int rc = -1;
+    if (mi.has_userxattr) {
+        int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s,userxattr",
+                          mi.lowerdir, mi.upperdir, new_work);
+        if (on > 0 && (size_t)on < sizeof(opts)) {
+            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+        }
+    }
+    if (rc != 0) {
+        int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s",
+                          mi.lowerdir, mi.upperdir, new_work);
+        if (on > 0 && (size_t)on < sizeof(opts)) {
+            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+        }
+    }
+    if (rc != 0) {
+        int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s%s",
+                          mi.lowerdir, mi.upperdir, mi.workdir,
+                          mi.has_userxattr ? ",userxattr" : "");
+        if (on > 0 && (size_t)on < sizeof(opts)) {
+            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+        }
+    }
+    if (rc == 0) {
+        __atomic_fetch_add(&g_remount_count, 1UL, __ATOMIC_RELEASE);
+        result = lstat(dir_abs, &cur_st) == 0 && S_ISDIR(cur_st.st_mode) && cur_st.st_uid != ovf;
+    }
+
+unlock:
+    __atomic_store_n(&g_remount_lock, 0, __ATOMIC_RELEASE);
+    return result;
+}
+
+static bool split_parent_leaf_preload(const char *path, char *parent_out, size_t parent_sz,
+                                      char *leaf_out, size_t leaf_sz) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        --len;
+    }
+    if (len == 0 || (len == 1 && (path[0] == '/' || path[0] == '.'))) {
+        return false;
+    }
+    const char *sl = nullptr;
+    for (size_t i = len; i > 0; --i) {
+        if (path[i - 1] == '/') {
+            sl = path + (i - 1);
+            break;
+        }
+    }
+    if (!sl) {
+        if (len >= leaf_sz || parent_sz < 2) {
+            return false;
+        }
+        parent_out[0] = '.';
+        parent_out[1] = '\0';
+        memcpy(leaf_out, path, len);
+        leaf_out[len] = '\0';
+        return true;
+    }
+    size_t plen = (size_t)(sl - path);
+    size_t llen = len - plen - 1;
+    if (llen == 0 || llen >= leaf_sz) {
+        return false;
+    }
+    if (plen == 0) {
+        if (parent_sz < 2) {
+            return false;
+        }
+        parent_out[0] = '/';
+        parent_out[1] = '\0';
+    } else {
+        if (plen >= parent_sz) {
+            return false;
+        }
+        memcpy(parent_out, path, plen);
+        parent_out[plen] = '\0';
+    }
+    memcpy(leaf_out, sl + 1, llen);
+    leaf_out[llen] = '\0';
+    return true;
+}
+
+static bool inspect_parent_preload(int dirfd, const char *path,
+                                   char *parent_abs_out, size_t parent_abs_sz,
+                                   char *leaf_out, size_t leaf_sz,
+                                   bool *parent_overflow_out, bool *base_detached_out) {
+    *parent_overflow_out = false;
+    *base_detached_out = false;
+    parent_abs_out[0] = '\0';
+    leaf_out[0] = '\0';
+
+    char parent_rel[4096];
+    if (!split_parent_leaf_preload(path, parent_rel, sizeof(parent_rel), leaf_out, leaf_sz)) {
+        return false;
+    }
+    int pfd = (int)syscall(SYS_openat, dirfd, parent_rel, O_PATH | O_CLOEXEC, 0);
+    if (pfd < 0) {
+        return false;
+    }
+    struct stat pst;
+    if (fstat(pfd, &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+        close(pfd);
+        return false;
+    }
+    bool is_ovl = fd_is_virtual_fs(pfd, true);
+    if (!is_ovl) {
+        close(pfd);
+        return false;
+    }
+    bool is_ovf = pst.st_uid == get_overflow_uid();
+    *parent_overflow_out = is_ovf;
+    if (!is_ovf && __atomic_load_n(&g_remount_count, __ATOMIC_ACQUIRE) == 0UL) {
+        close(pfd);
+        return false;
+    }
+
+    char fd_link[64];
+    char raw_abs[4096];
+    snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", pfd);
+    ssize_t rl = readlink(fd_link, raw_abs, sizeof(raw_abs) - 1);
+    close(pfd);
+    if (rl <= 0 || (size_t)rl >= sizeof(raw_abs)) {
+        return false;
+    }
+    raw_abs[rl] = '\0';
+    if (raw_abs[0] != '/') {
+        return false;
+    }
+    constexpr size_t deleted_len = 10; /* " (deleted)" */
+    if ((size_t)rl > deleted_len && strcmp(raw_abs + rl - deleted_len, " (deleted)") == 0) {
+        return false;
+    }
+
+    /* When pfd came from an fd opened before a MNT_DETACH remount, d_path()
+     * stops at the detached mount's root (omitting the mountpoint prefix).
+     * Reconstruct the full path using the recorded detached mountpoint. */
+    const char *detached_mp = lookup_detached_mountpoint(pst.st_dev);
+    if (detached_mp) {
+        *base_detached_out = true;
+        if (strcmp(raw_abs, "/") == 0) {
+            snprintf(parent_abs_out, parent_abs_sz, "%s", detached_mp);
+        } else if (is_path_under_dir(raw_abs, detached_mp)) {
+            snprintf(parent_abs_out, parent_abs_sz, "%s", raw_abs);
+        } else {
+            size_t mpl = strlen(detached_mp);
+            while (mpl > 1 && detached_mp[mpl - 1] == '/') {
+                --mpl;
+            }
+            int pn = snprintf(parent_abs_out, parent_abs_sz, "%.*s%s", (int)mpl, detached_mp, raw_abs);
+            if (pn <= 0 || (size_t)pn >= parent_abs_sz) {
+                return false;
+            }
+        }
+        /* Re-evaluate whether the target directory on the current mount still needs promotion. */
+        struct stat cur_st;
+        if (lstat(parent_abs_out, &cur_st) == 0 && S_ISDIR(cur_st.st_mode)) {
+            *parent_overflow_out = cur_st.st_uid == get_overflow_uid();
+        }
+        return true;
+    }
+
+    int pn = snprintf(parent_abs_out, parent_abs_sz, "%s", raw_abs);
+    if (pn <= 0 || (size_t)pn >= parent_abs_sz) {
+        return false;
+    }
+    if (path[0] != '/') {
+        struct stat cur_st;
+        if (lstat(parent_abs_out, &cur_st) == 0 && cur_st.st_dev != pst.st_dev) {
+            *base_detached_out = true;
+        }
+    }
+    return is_ovf || *base_detached_out;
+}
+
 static int do_openat_hook(int dirfd, const char *path, int flags, mode_t mode) {
+    if (!g_in_hook && path && (flags & OPEN_WRITE_MASK) != 0 &&
+        __atomic_load_n(&g_remount_count, __ATOMIC_ACQUIRE) > 0UL && path[0] != '/') {
+        int saved_errno = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (ovf) {
+                promote_overlay_dir_on_demand(parent_abs);
+            }
+            int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+            if (npfd >= 0) {
+                if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) {
+                    maybe_copy_up_at(npfd, leaf, (flags & O_NOFOLLOW) == 0, nullptr);
+                }
+                int fd = (int)syscall(SYS_openat, npfd, leaf, flags, mode);
+                int err = errno;
+                close(npfd);
+                g_in_hook = false;
+                errno = fd < 0 ? err : saved_errno;
+                return fd;
+            }
+        }
+        g_in_hook = false;
+        errno = saved_errno;
+    }
+
     prepare_open_write(dirfd, path, flags);
-    return (int)syscall(SYS_openat, dirfd, path, flags, mode);
+    int fd = (int)syscall(SYS_openat, dirfd, path, flags, mode);
+    if (fd < 0 && errno == EACCES && !g_in_hook && path && (flags & OPEN_WRITE_MASK) != 0) {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                if (path[0] == '/') {
+                    if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) {
+                        maybe_copy_up_at(dirfd, path, (flags & O_NOFOLLOW) == 0, nullptr);
+                    }
+                    fd = (int)syscall(SYS_openat, dirfd, path, flags, mode);
+                    saved = errno;
+                } else {
+                    int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (npfd >= 0) {
+                        if ((flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL)) {
+                            maybe_copy_up_at(npfd, leaf, (flags & O_NOFOLLOW) == 0, nullptr);
+                        }
+                        fd = (int)syscall(SYS_openat, npfd, leaf, flags, mode);
+                        saved = errno;
+                        close(npfd);
+                    }
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return fd;
 }
 
 int open(const char *path, int flags, ...) {
@@ -415,6 +1086,22 @@ int openat64(int dirfd, const char *path, int flags, ...) {
         va_end(ap);
     }
     return do_openat_hook(dirfd, path, flags, mode);
+}
+
+int __open_2(const char *path, int flags) {
+    return do_openat_hook(AT_FDCWD, path, flags, 0);
+}
+
+int __open64_2(const char *path, int flags) {
+    return do_openat_hook(AT_FDCWD, path, flags, 0);
+}
+
+int __openat_2(int dirfd, const char *path, int flags) {
+    return do_openat_hook(dirfd, path, flags, 0);
+}
+
+int __openat64_2(int dirfd, const char *path, int flags) {
+    return do_openat_hook(dirfd, path, flags, 0);
 }
 
 int creat(const char *path, mode_t mode) {
@@ -654,11 +1341,286 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
         maybe_copy_up_at(olddirfd, oldpath, (flags & AT_SYMLINK_FOLLOW) != 0, nullptr);
         g_in_hook = false;
     }
-    return (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
+    int rc = (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
+    if (rc != 0 && errno == EACCES && !g_in_hook && newpath && newpath[0] != '\0') {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(newdirfd, newpath, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (!ovf || promote_overlay_dir_on_demand(parent_abs))) {
+            if (newpath[0] == '/') {
+                rc = (int)syscall(SYS_linkat, olddirfd, oldpath, newdirfd, newpath, flags);
+                saved = errno;
+            } else {
+                int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (npfd >= 0) {
+                    rc = (int)syscall(SYS_linkat, olddirfd, oldpath, npfd, leaf, flags);
+                    saved = errno;
+                    close(npfd);
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return rc;
 }
 
 int link(const char *oldpath, const char *newpath) {
     return linkat(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+    if (!g_in_hook && path && path[0] != '\0' && path[0] != '/' &&
+        __atomic_load_n(&g_remount_count, __ATOMIC_ACQUIRE) > 0UL) {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (npfd >= 0) {
+                    int rc = (int)syscall(SYS_unlinkat, npfd, leaf, flags);
+                    int err = errno;
+                    close(npfd);
+                    g_in_hook = false;
+                    errno = rc < 0 ? err : saved;
+                    return rc;
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+
+    int rc = (int)syscall(SYS_unlinkat, dirfd, path, flags);
+    if (rc != 0 && errno == EACCES && !g_in_hook && path && path[0] != '\0') {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                if (path[0] == '/') {
+                    rc = (int)syscall(SYS_unlinkat, dirfd, path, flags);
+                    saved = errno;
+                } else {
+                    int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (npfd >= 0) {
+                        rc = (int)syscall(SYS_unlinkat, npfd, leaf, flags);
+                        saved = errno;
+                        close(npfd);
+                    }
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return rc;
+}
+
+int unlink(const char *path) {
+    return unlinkat(AT_FDCWD, path, 0);
+}
+
+int rmdir(const char *path) {
+    return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int mkdirat(int dirfd, const char *path, mode_t mode) {
+    if (!g_in_hook && path && path[0] != '\0' && path[0] != '/' &&
+        __atomic_load_n(&g_remount_count, __ATOMIC_ACQUIRE) > 0UL) {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (npfd >= 0) {
+                    int rc = (int)syscall(SYS_mkdirat, npfd, leaf, mode);
+                    int err = errno;
+                    close(npfd);
+                    g_in_hook = false;
+                    errno = rc < 0 ? err : saved;
+                    return rc;
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+
+    int rc = (int)syscall(SYS_mkdirat, dirfd, path, mode);
+    if (rc != 0 && errno == EACCES && !g_in_hook && path && path[0] != '\0') {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(dirfd, path, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                if (path[0] == '/') {
+                    rc = (int)syscall(SYS_mkdirat, dirfd, path, mode);
+                    saved = errno;
+                } else {
+                    int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (npfd >= 0) {
+                        rc = (int)syscall(SYS_mkdirat, npfd, leaf, mode);
+                        saved = errno;
+                        close(npfd);
+                    }
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return rc;
+}
+
+int mkdir(const char *path, mode_t mode) {
+    return mkdirat(AT_FDCWD, path, mode);
+}
+
+int symlinkat(const char *target, int newdirfd, const char *linkpath) {
+    if (!g_in_hook && linkpath && linkpath[0] != '\0' && linkpath[0] != '/' &&
+        __atomic_load_n(&g_remount_count, __ATOMIC_ACQUIRE) > 0UL) {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(newdirfd, linkpath, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (npfd >= 0) {
+                    int rc = (int)syscall(SYS_symlinkat, target, npfd, leaf);
+                    int err = errno;
+                    close(npfd);
+                    g_in_hook = false;
+                    errno = rc < 0 ? err : saved;
+                    return rc;
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+
+    int rc = (int)syscall(SYS_symlinkat, target, newdirfd, linkpath);
+    if (rc != 0 && errno == EACCES && !g_in_hook && linkpath && linkpath[0] != '\0') {
+        int saved = errno;
+        g_in_hook = true;
+        char parent_abs[4096], leaf[4096];
+        bool ovf = false, det = false;
+        if (inspect_parent_preload(newdirfd, linkpath, parent_abs, sizeof(parent_abs),
+                                   leaf, sizeof(leaf), &ovf, &det) &&
+            (ovf || det)) {
+            if (!ovf || promote_overlay_dir_on_demand(parent_abs)) {
+                if (linkpath[0] == '/') {
+                    rc = (int)syscall(SYS_symlinkat, target, newdirfd, linkpath);
+                    saved = errno;
+                } else {
+                    int npfd = (int)syscall(SYS_openat, AT_FDCWD, parent_abs,
+                                            O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (npfd >= 0) {
+                        rc = (int)syscall(SYS_symlinkat, target, npfd, leaf);
+                        saved = errno;
+                        close(npfd);
+                    }
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return rc;
+}
+
+int symlink(const char *target, const char *linkpath) {
+    return symlinkat(target, AT_FDCWD, linkpath);
+}
+
+static int raw_renameat2(int olddirfd, const char *oldpath,
+                         int newdirfd, const char *newpath, unsigned int flags) {
+#ifdef SYS_renameat2
+    if (flags != 0) {
+        return (int)syscall(SYS_renameat2, olddirfd, oldpath, newdirfd, newpath, flags);
+    }
+#else
+    (void)flags;
+#endif
+    return (int)syscall(SYS_renameat, olddirfd, oldpath, newdirfd, newpath);
+}
+
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
+    int rc = raw_renameat2(olddirfd, oldpath, newdirfd, newpath, flags);
+    if (rc != 0 && errno == EACCES && !g_in_hook && oldpath && newpath) {
+        int saved = errno;
+        g_in_hook = true;
+        char op[4096], ol[4096], np[4096], nl[4096];
+        bool o_ovf = false, o_det = false, n_ovf = false, n_det = false;
+        bool o_hit = inspect_parent_preload(olddirfd, oldpath, op, sizeof(op), ol, sizeof(ol), &o_ovf, &o_det);
+        bool n_hit = inspect_parent_preload(newdirfd, newpath, np, sizeof(np), nl, sizeof(nl), &n_ovf, &n_det);
+        if (o_hit || n_hit) {
+            if (o_ovf) {
+                promote_overlay_dir_on_demand(op);
+            }
+            if (n_ovf) {
+                promote_overlay_dir_on_demand(np);
+            }
+            if (oldpath[0] == '/' && newpath[0] == '/') {
+                rc = raw_renameat2(olddirfd, oldpath, newdirfd, newpath, flags);
+                saved = errno;
+            } else {
+                int ofd = (o_hit && op[0] != '\0')
+                              ? (int)syscall(SYS_openat, AT_FDCWD, op, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+                              : -1;
+                int nfd = (n_hit && np[0] != '\0')
+                              ? (int)syscall(SYS_openat, AT_FDCWD, np, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+                              : -1;
+                rc = raw_renameat2(ofd >= 0 ? ofd : olddirfd, ofd >= 0 ? ol : oldpath,
+                                   nfd >= 0 ? nfd : newdirfd, nfd >= 0 ? nl : newpath, flags);
+                saved = errno;
+                if (ofd >= 0) {
+                    close(ofd);
+                }
+                if (nfd >= 0) {
+                    close(nfd);
+                }
+            }
+        }
+        g_in_hook = false;
+        errno = saved;
+    }
+    return rc;
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    return renameat2(olddirfd, oldpath, newdirfd, newpath, 0);
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    return renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
 }
 
 static bool fopen_mode_is_write(const char *mode) {
