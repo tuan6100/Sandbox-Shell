@@ -47,10 +47,10 @@ static bool probe_unshare(int flag) {
         return false;
     }
     if (pid == 0) {
-        // Child: verify unshare(2), uid_map write (Ubuntu 24.04+/26.04 AppArmor
-        // allows unshare(CLONE_NEWUSER) itself but restricts writing uid_map and
-        // mount(2) inside the resulting userns, leaving processes as uid 65534),
-        // and mount(MS_PRIVATE) when probing CLONE_NEWNS.
+        /* Child: verify unshare(2), uid_map write (Ubuntu 24.04+/26.04 AppArmor
+         * allows unshare(CLONE_NEWUSER) itself but restricts writing uid_map and
+         * mount(2) inside the resulting userns, leaving processes as uid 65534),
+         * and mount(MS_PRIVATE) when probing CLONE_NEWNS. */
         if (unshare(flag) != 0) {
             _exit(1);
         }
@@ -190,7 +190,8 @@ typedef struct {
 /**
  * @brief True level-order (BFS) pre-population of upperdir directories up to `max_depth`,
  * bounded by both a directory budget and a monotonic deadline so fast SSDs cover
- * all levels cleanly while low-IOPS systems never stall. */
+ * all levels cleanly while low-IOPS systems never stall.
+ */
 static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max_depth,
                                        int *budget, int64_t deadline_ms) {
     if (max_depth <= 0 || (budget && *budget <= 0) || (deadline_ms > 0 && monotonic_ms() >= deadline_ms)) {
@@ -372,6 +373,49 @@ static int mount_overlay_explicit(const char *lower, const char *upper, const ch
     return -1;
 }
 
+static int mount_overlay_snapshot(const char *sandbox_root, const char *snap_dir, int idx) {
+    if (!sandbox_root || !snap_dir || snap_dir[0] != '/' ||
+        is_path_under(sandbox_root, snap_dir) ||
+        is_path_under(snap_dir, sandbox_root)) {
+        return -1;
+    }
+
+    char lower[8192];
+    char upper[8192];
+    char work[8192];
+    int ln = snprintf(lower, sizeof(lower), "%s/lower_snap%s", sandbox_root, snap_dir);
+    /* Use dedicated upper_snap/ tree so snapshot overlays mounted inside an
+     * already-overlaid parent (e.g. /home/<user>/ws or /tmp/ws) never nest
+     * their upperdir inside the parent overlay's upper/ tree (which causes EBUSY). */
+    int un = snprintf(upper, sizeof(upper), "%s/upper_snap%s", sandbox_root, snap_dir);
+    int wn = snprintf(work, sizeof(work), "%s/.work/%d_snap_%d", sandbox_root, (int)getpid(), idx);
+    if (ln <= 0 || (size_t)ln >= sizeof(lower) ||
+        un <= 0 || (size_t)un >= sizeof(upper) ||
+        wn <= 0 || (size_t)wn >= sizeof(work)) {
+        return -1;
+    }
+
+    struct stat lst;
+    if (lstat(lower, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+        return -1;
+    }
+    ovl_mkdir_p(upper);
+    ovl_mkdir_p(work);
+    struct stat ust, wst;
+    if (lstat(upper, &ust) != 0 || !S_ISDIR(ust.st_mode) ||
+        lstat(work, &wst) != 0 || !S_ISDIR(wst.st_mode)) {
+        return -1;
+    }
+
+    // Ensure mountpoint exists even if the host directory was deleted after snapshot capture
+    struct stat tst;
+    if (lstat(snap_dir, &tst) != 0) {
+        (void)ovl_mkdir_p(snap_dir);
+    }
+
+    return mount_overlay_explicit(lower, upper, work, snap_dir);
+}
+
 /**
  * @brief Mount an OverlayFS filesystem over a system directory.
  * @param sandbox_root   Path to the sandbox root directory.
@@ -432,8 +476,23 @@ static int mount_overlay_depth(const char *sandbox_root, const char *real_dir, b
     if (is_userns && need_prepopulate && prepop_depth > 0 && ufd >= 0) {
         umount2(real_dir, MNT_DETACH);
         int dir_budget = 8192;
-        int64_t deadline = monotonic_ms() + 2500LL;
-        pre_populate_upper_dirs_fd(rfd, ufd, prepop_depth, &dir_budget, deadline);
+        int64_t budget_ms = 2500LL;
+        int eff_depth = prepop_depth;
+        if (strcmp(real_dir, "/usr") == 0) {
+            dir_budget = 32768;
+            budget_ms = 6000LL;
+            if (eff_depth > 6) {
+                eff_depth = 6;
+            }
+        } else if (strncmp(real_dir, "/usr/", 5) == 0) {
+            dir_budget = 16384;
+            budget_ms = 4000LL;
+            if (eff_depth > 6) {
+                eff_depth = 6;
+            }
+        }
+        int64_t deadline = monotonic_ms() + budget_ms;
+        pre_populate_upper_dirs_fd(rfd, ufd, eff_depth, &dir_budget, deadline);
         rfd = -1;
         ufd = -1;
         char work2[8192];
@@ -609,6 +668,11 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             umount2(saved, MNT_DETACH);
             return false;
         }
+    } else {
+        /* Keep the staged top-level lowerdir synchronized with live host
+         * additions, modifications, and deletions on every command so two
+         * sandbox sessions never diverge after an external host unlink/edit. */
+        lfd = open(lower, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     }
 
     char **subdirs = nullptr;
@@ -640,7 +704,7 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            if (need_stage) {
+            if (lfd >= 0) {
                 mkdirat(lfd, ent->d_name, (st.st_mode & 07777) | 0755);
             }
             if (n_subdirs >= cap_subdirs) {
@@ -658,31 +722,54 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
                 }
             }
         } else if (S_ISLNK(st.st_mode)) {
-            if (need_stage) {
+            if (lfd >= 0) {
                 char target[4096];
                 ssize_t rl = readlinkat(sfd, ent->d_name, target, sizeof(target) - 1);
                 if (rl > 0) {
                     target[rl] = '\0';
-                    if (symlinkat(target, lfd, ent->d_name) != 0) {
+                    bool need_link = need_stage;
+                    if (!need_link) {
+                        char cur_tgt[4096];
+                        ssize_t cl = readlinkat(lfd, ent->d_name, cur_tgt, sizeof(cur_tgt) - 1);
+                        if (cl != rl || memcmp(cur_tgt, target, (size_t)rl) != 0) {
+                            unlinkat(lfd, ent->d_name, 0);
+                            need_link = true;
+                        }
+                    }
+                    if (need_link && symlinkat(target, lfd, ent->d_name) != 0) {
                         /* non-fatal */
                     }
                 }
             }
         } else if (S_ISREG(st.st_mode)) {
             bool staged = false;
-            if (need_stage) {
-                staged = copy_reg_file_at(sfd, ent->d_name, lfd, &st);
-                if (!staged) {
-                    int stub = openat(lfd, ent->d_name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-                    if (stub >= 0) {
-                        close(stub);
+            if (lfd >= 0) {
+                bool need_copy = need_stage;
+                if (!need_copy) {
+                    struct stat cur_st;
+                    if (fstatat(lfd, ent->d_name, &cur_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                        !S_ISREG(cur_st.st_mode) ||
+                        cur_st.st_size != st.st_size ||
+                        cur_st.st_mtim.tv_sec != st.st_mtim.tv_sec ||
+                        cur_st.st_mtim.tv_nsec != st.st_mtim.tv_nsec) {
+                        unlinkat(lfd, ent->d_name, 0);
+                        need_copy = true;
+                    } else {
+                        int test_r = openat(sfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                        if (test_r >= 0) {
+                            close(test_r);
+                            staged = st.st_size <= (4LL * 1024LL * 1024LL);
+                        }
                     }
                 }
-            } else {
-                int test_r = openat(sfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                if (test_r >= 0) {
-                    close(test_r);
-                    staged = st.st_size <= (4LL * 1024LL * 1024LL);
+                if (need_copy) {
+                    staged = copy_reg_file_at(sfd, ent->d_name, lfd, &st);
+                    if (!staged) {
+                        int stub = openat(lfd, ent->d_name, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+                        if (stub >= 0) {
+                            close(stub);
+                        }
+                    }
                 }
             }
             if (!staged) {
@@ -703,6 +790,37 @@ static bool mount_overlay_staged_top(const char *sandbox_root, const char *dir,
             }
         }
     }
+
+    if (!need_stage && lfd >= 0) {
+        /* Prune entries from staged lowerdir that were deleted on the real host. */
+        int ldup = dup(lfd);
+        if (ldup >= 0) {
+            DIR *ldp = fdopendir(ldup);
+            if (ldp) {
+                struct dirent *lent;
+                while ((lent = readdir(ldp)) != nullptr) {
+                    if (lent->d_name[0] == '.' &&
+                        (lent->d_name[1] == '\0' ||
+                         (lent->d_name[1] == '.' && lent->d_name[2] == '\0'))) {
+                        continue;
+                    }
+                    struct stat host_st;
+                    if (fstatat(sfd, lent->d_name, &host_st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT) {
+                        struct stat lst;
+                        if (fstatat(lfd, lent->d_name, &lst, AT_SYMLINK_NOFOLLOW) == 0) {
+                            unlinkat(lfd, lent->d_name, S_ISDIR(lst.st_mode) ? AT_REMOVEDIR : 0);
+                        }
+                    }
+                }
+                closedir(ldp);
+            } else {
+                close(ldup);
+            }
+        }
+        close(lfd);
+        lfd = -1;
+    }
+
     closedir(dp);
 
     if (need_stage) {
@@ -2235,6 +2353,21 @@ void Container_add_allow_write(Container *c, const char *path) {
     }
 }
 
+void Container_add_snapshot_root(Container *c, const char *path) {
+    if (!c || !path || path[0] != '/' || c->snapshot_root_count >= 32) {
+        return;
+    }
+    for (int i = 0; i < c->snapshot_root_count; ++i) {
+        if (strcmp(c->snapshot_roots[i], path) == 0) {
+            return;
+        }
+    }
+    char *dup = strdup(path);
+    if (dup) {
+        c->snapshot_roots[c->snapshot_root_count++] = dup;
+    }
+}
+
 int Container_enter(Container *c) {
     if (!c) {
         return 0;
@@ -2315,7 +2448,15 @@ int Container_enter(Container *c) {
         size_t rlen = strlen(c->sandbox_root);
         if (rlen > 0 && strncmp(raw_cwd, c->sandbox_root, rlen) == 0) {
             const char *after = raw_cwd + rlen;
-            if (strncmp(after, "/upper/", 7) == 0) {
+            if (strncmp(after, "/upper_snap/", 12) == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 11);
+            } else if (strcmp(after, "/upper_snap") == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "/");
+            } else if (strncmp(after, "/lower_snap/", 12) == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 11);
+            } else if (strcmp(after, "/lower_snap") == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "/");
+            } else if (strncmp(after, "/upper/", 7) == 0) {
                 snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 6);
             } else if (strcmp(after, "/upper") == 0) {
                 snprintf(virt_cwd, sizeof(virt_cwd), "/");
@@ -2452,6 +2593,35 @@ int Container_enter(Container *c) {
         if (!strict) {
             mount_volatile_run_overlays(c->sandbox_root);
         }
+
+        /* Mount Snapshot Isolation overlays (lowerdir=<sandbox_root>/lower_snap<dir>)
+         * in ascending path-length order so nested snapshot roots stack cleanly
+         * above parent overlays (/home, /tmp, etc.) while remaining below any
+         * --allow-write re-binds applied later. */
+        if (c->snapshot_root_count > 0) {
+            int order[32];
+            for (int i = 0; i < c->snapshot_root_count; ++i) {
+                order[i] = i;
+            }
+            for (int i = 1; i < c->snapshot_root_count; ++i) {
+                int key = order[i];
+                size_t klen = strlen(c->snapshot_roots[key]);
+                int j = i - 1;
+                while (j >= 0 && strlen(c->snapshot_roots[order[j]]) > klen) {
+                    order[j + 1] = order[j];
+                    --j;
+                }
+                order[j + 1] = key;
+            }
+            for (int k = 0; k < c->snapshot_root_count; ++k) {
+                int idx = order[k];
+                const char *sdir = c->snapshot_roots[idx];
+                if (mount_overlay_snapshot(c->sandbox_root, sdir, idx) == 0) {
+                    record_mounted_root(mounted_roots, &n_mounted, sdir);
+                }
+            }
+        }
+
         // Mount OverlayFS over CWD if not already covered by an existing mount
         if (virt_cwd[0] != '\0') {
             bool cwd_covered = is_path_under(virt_cwd, c->sandbox_root) ||
@@ -2580,6 +2750,10 @@ int Container_enter(Container *c) {
                 }
                 _exit(EXIT_FAILURE);
             }
+            /* Ensure PID 1 inside the strict PID namespace dies immediately if
+             * the outer supervisor receives SIGINT/SIGKILL (^C / ^Z). Note that
+             * getppid() is always 0 for PID 1 across PID namespace boundaries. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
             if (c->can_newns && mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) == 0) {
                 /* Remount /proc/sys read-only so kernel tunables cannot be modified */
                 if (mount("/proc/sys", "/proc/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
@@ -2655,6 +2829,7 @@ int Container_enter(Container *c) {
     }
 
     setenv("SANDBOXSHELL_ACTIVE", "1", 1);
+    setenv("SANDBOXSHELL_ISOLATION", c->snapshot_root_count > 0 ? "snapshot" : "read-committed", 1);
     return 0;
 }
 
@@ -2664,6 +2839,9 @@ void Container_destroy(Container *c) {
     }
     for (int i = 0; i < c->allowed_write_count; ++i) {
         free(c->allowed_writes[i]);
+    }
+    for (int i = 0; i < c->snapshot_root_count; ++i) {
+        free(c->snapshot_roots[i]);
     }
     free(c);
 }

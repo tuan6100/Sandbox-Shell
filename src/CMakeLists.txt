@@ -38,5 +38,12 @@ elseif(CMAKE_BUILD_TYPE MATCHES "Debug")
     target_compile_options(sandboxshell PRIVATE -Werror)
 endif()
 
+if(SANDBOX_ENABLE_COVERAGE AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(_t IN ITEMS parser_lib sandbox_lib cli_lib completion_lib sandboxshell)
+        target_compile_options(${_t} PRIVATE -O0 -g --coverage)
+        target_link_options(${_t} PUBLIC --coverage)
+    endforeach()
+endif()
+
 include(GNUInstallDirs)
 install(TARGETS sandboxshell RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

@@ -14,6 +14,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <utime.h>
 
@@ -68,7 +69,7 @@ static bool fd_is_virtual_fs(int fd, bool overlay_only) {
         }
     }
     unsigned long ft = (unsigned long)sfs.f_type;
-    return overlay_only ? (ft == SANDBOX_OVERLAYFS_MAGIC) : is_sandbox_virtual_fs(ft);
+    return overlay_only ? ft == SANDBOX_OVERLAYFS_MAGIC : is_sandbox_virtual_fs(ft);
 }
 
 static bool copy_up_reg_fd(int src_fd, const struct stat *st) {
@@ -156,33 +157,35 @@ static bool copy_up_reg_fd(int src_fd, const struct stat *st) {
     }
 
     if (ok) {
-        (void)syscall(SYS_fchmod, dst_fd, (unsigned int)(st->st_mode & 07777));
+        syscall(SYS_fchmod, dst_fd, (unsigned int)(st->st_mode & 07777));
         struct timespec ts[2] = {st->st_atim, st->st_mtim};
-        (void)syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
+        syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
     }
     if (close(dst_fd) != 0) {
         ok = false;
     }
     if (ok) {
         if (syscall(SYS_renameat, pfd, tmp_name, pfd, leaf) != 0) {
-            (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+            syscall(SYS_unlinkat, pfd, tmp_name, 0);
             ok = false;
         }
     } else {
-        (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+        syscall(SYS_unlinkat, pfd, tmp_name, 0);
     }
     close(pfd);
     return ok;
 }
 
 /**
- * @brief Copy-up a 0-byte regular file owned by overflow_uid when O_RDONLY fails with
- * EACCES (e.g. mode 0640 root:root lock files like /var/lib/dpkg/lock-frontend).
- * Strictly limited to 0-byte files on OverlayFS so unreadable non-empty files
- * (e.g. /etc/shadow) are never touched.
+ * @brief Synthesize a writable upper copy on OverlayFS when O_RDONLY fails with
+ * EACCES on an overflow_uid file. Strictly limited to:
+ *   1) 0-byte regular files (e.g. mode 0640 lock files like /var/lib/dpkg/lock-frontend)
+ *   2) Regular log files under /var/log/ (e.g. Ubuntu's 0640 root:adm /var/log/apt/term.log),
+ *      tagged with user.sandbox.append_only so commit appends instead of truncating.
+ * Unreadable non-empty sensitive files (e.g. /etc/shadow) are never touched.
  */
-static bool copy_up_empty_reg_path_fd(int path_fd, const struct stat *st) {
-    if (!st || !S_ISREG(st->st_mode) || st->st_size != 0) {
+static bool copy_up_unreadable_reg_path_fd(int path_fd, const struct stat *st) {
+    if (!st || !S_ISREG(st->st_mode)) {
         return false;
     }
     if (!fd_is_virtual_fs(path_fd, true)) {
@@ -197,6 +200,10 @@ static bool copy_up_empty_reg_path_fd(int path_fd, const struct stat *st) {
     }
     real_path[rl] = '\0';
     if (real_path[0] != '/') {
+        return false;
+    }
+    bool is_var_log = strncmp(real_path, "/var/log/", 9) == 0;
+    if (st->st_size != 0 && !is_var_log) {
         return false;
     }
     constexpr size_t deleted_len = 10; // " (deleted)"
@@ -237,17 +244,20 @@ static bool copy_up_empty_reg_path_fd(int path_fd, const struct stat *st) {
         return false;
     }
 
-    (void)syscall(SYS_fchmod, dst_fd, (unsigned int)((st->st_mode & 07777) | 0600));
+    syscall(SYS_fchmod, dst_fd, (unsigned int)((st->st_mode & 07777) | 0600));
+    if (st->st_size > 0 && is_var_log) {
+        fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
+    }
     struct timespec ts[2] = {st->st_atim, st->st_mtim};
-    (void)syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
+    syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
     bool ok = close(dst_fd) == 0;
     if (ok) {
         if (syscall(SYS_renameat, pfd, tmp_name, pfd, leaf) != 0) {
-            (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+            syscall(SYS_unlinkat, pfd, tmp_name, 0);
             ok = false;
         }
     } else {
-        (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+        syscall(SYS_unlinkat, pfd, tmp_name, 0);
     }
     close(pfd);
     return ok;
@@ -292,14 +302,13 @@ static void maybe_copy_up_at(int dirfd, const char *path, bool follow_links,
             copy_up_reg_fd(src_fd, &st2);
         }
         close(src_fd);
-    } else if (errno == EACCES && st.st_size == 0) {
+    } else if (errno == EACCES) {
         int path_fd = (int)syscall(SYS_openat, dirfd, path,
                                    O_PATH | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW), 0);
         if (path_fd >= 0) {
             struct stat st2;
-            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) &&
-                st2.st_uid == ovf && st2.st_size == 0) {
-                copy_up_empty_reg_path_fd(path_fd, &st2);
+            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) && st2.st_uid == ovf) {
+                copy_up_unreadable_reg_path_fd(path_fd, &st2);
             }
             close(path_fd);
         }
@@ -780,13 +789,13 @@ static bool is_single_uid_userns() {
 
 static void record_virt_uids(uid_t ruid, uid_t euid, uid_t suid) {
     if (ruid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_ruid, (unsigned int)ruid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_ruid, ruid, __ATOMIC_RELAXED);
     }
     if (euid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_euid, (unsigned int)euid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_euid, euid, __ATOMIC_RELAXED);
     }
     if (suid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_suid, (unsigned int)suid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_suid, suid, __ATOMIC_RELAXED);
     }
     bool non_zero = __atomic_load_n(&g_virt_ruid, __ATOMIC_RELAXED) != 0U ||
                     __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED) != 0U ||
@@ -796,13 +805,13 @@ static void record_virt_uids(uid_t ruid, uid_t euid, uid_t suid) {
 
 static void record_virt_gids(gid_t rgid, gid_t egid, gid_t sgid) {
     if (rgid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_rgid, (unsigned int)rgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_rgid, rgid, __ATOMIC_RELAXED);
     }
     if (egid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_egid, (unsigned int)egid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_egid, egid, __ATOMIC_RELAXED);
     }
     if (sgid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_sgid, (unsigned int)sgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_sgid, sgid, __ATOMIC_RELAXED);
     }
     bool non_zero = __atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED) != 0U ||
                     __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED) != 0U ||
@@ -857,13 +866,13 @@ int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
 int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {
     if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
         if (rgid) {
-            *rgid = (gid_t)__atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
+            *rgid = __atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
         }
         if (egid) {
-            *egid = (gid_t)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+            *egid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
         }
         if (sgid) {
-            *sgid = (gid_t)__atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
+            *sgid = __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
         }
         return 0;
     }

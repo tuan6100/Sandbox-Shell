@@ -1,8 +1,17 @@
 #ifndef SANDBOX_CONFIG_H_
 #define SANDBOX_CONFIG_H_
 
+/**
+ * Build-time Project Metadata Configuration Template
+ * Processed by CMake configure_file() into generated/config.h so CLI usage
+ * and --version output stay synchronized with CMakeLists.txt.
+ */
+
+/** Project display name from CMake project(). */
 #define SANDBOX_PROJECT_NAME "@SANDBOX_PROJECT_NAME_ESCAPED@"
+/** Semantic version from CMake project(VERSION). */
 #define SANDBOX_PROJECT_VERSION "@SANDBOX_PROJECT_VERSION_ESCAPED@"
+/** Short description from CMake project(DESCRIPTION). */
 #define SANDBOX_PROJECT_DESCRIPTION "@SANDBOX_PROJECT_DESCRIPTION_ESCAPED@"
 
 #endif /* SANDBOX_CONFIG_H_ */

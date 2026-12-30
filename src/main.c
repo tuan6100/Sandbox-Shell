@@ -32,6 +32,7 @@
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 
@@ -50,7 +51,7 @@ static char g_auto_commit_password[256] = {0};
 /** Flag indicating whether --auto-commit (-ac) mode is active */
 static bool g_auto_commit_enabled = false;
 
-/** Flag indicating whether --strict / --untrusted (-s) hardened mode is active */
+/** Flag indicating whether --strict (-st) hardened mode is active */
 static bool g_strict_mode = false;
 
 /* Copy src into dst[0..dst_sz-1], always NUL-terminated without truncation warnings. */
@@ -127,6 +128,9 @@ static void populate_sandbox_mirror();
  * solely within the sandbox mirror (e.g. following git clone in sandbox).
  */
 static bool g_in_sandbox_dir = false;
+static size_t g_snapshot_max_bytes = (size_t)CLI_DEFAULT_SNAPSHOT_MAX_MB * 1024U * 1024U;
+static int g_session_lock_fd = -1;
+static bool g_exclusive_session = false;
 
 /* Persistent Shell Command History */
 static constexpr int HISTORY_SIZE = 500;
@@ -526,6 +530,13 @@ static void populate_sandbox_mirror() {
         return;
     }
 
+    /* Directories covered by Snapshot Isolation are overlaid directly from
+     * <sandbox_root>/lower_snap (a native OverlayFS-compatible filesystem),
+     * and must never pull live host edits into the mirror mid-session. */
+    if (Sandbox_path_in_snapshot(g_sandbox, real_cwd, nullptr, 0)) {
+        return;
+    }
+
     /* For native Linux filesystems (ext4, btrfs, xfs, tmpfs, ...), overlayfs
      * provides isolation natively — the child sees the real files through the
      * overlayfs lowerdir and writes land in the upper layer. No file copying
@@ -608,8 +619,9 @@ static void populate_sandbox_mirror() {
             ssize_t n = readlinkat(real_fd, ent->d_name, target, sizeof(target) - 1);
             if (n > 0) {
                 target[n] = '\0';
-                if (symlinkat(target, mirror_fd, ent->d_name) != 0) {
-                    // Best-effort mirror symlink creation (EEXIST is no-clobber)
+                if (symlinkat(target, mirror_fd, ent->d_name) == 0) {
+                    sb_write_sidecar_crc(Sandbox_get_root(g_sandbox), src,
+                                         Sandbox_calc_crc(dst));
                 }
             }
 
@@ -657,7 +669,7 @@ static void populate_sandbox_mirror() {
             snprintf(dst_path, sizeof(dst_path), "%s/%s", mirror, ment->d_name);
             struct stat src_st, dst_st;
             if (lstat(src_path, &src_st) != 0 && errno == ENOENT) {
-                if (lstat(dst_path, &dst_st) == 0 && S_ISREG(dst_st.st_mode)) {
+                if (lstat(dst_path, &dst_st) == 0 && (S_ISREG(dst_st.st_mode) || S_ISLNK(dst_st.st_mode))) {
                     if (Sandbox_has_sidecar(g_sandbox, src_path)) {
                         uint32_t mirror_crc = Sandbox_read_sidecar_crc(g_sandbox, src_path);
                         uint32_t sb_crc = Sandbox_calc_crc(dst_path);
@@ -666,6 +678,9 @@ static void populate_sandbox_mirror() {
                             Sandbox_remove_sidecar(g_sandbox, src_path);
                         }
                     }
+                } else if (lstat(dst_path, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+                    /* Remove unmodified empty mirror directory stub if deleted on host */
+                    rmdir(dst_path);
                 }
             }
         }
@@ -685,6 +700,18 @@ static const char *sandbox_virtual_path(const char *cwd) {
     size_t rlen = strlen(root);
     if (rlen > 0 && strncmp(cwd, root, rlen) == 0) {
         const char *after = cwd + rlen;
+        if (strncmp(after, "/upper_snap/", 12) == 0) {
+            return after + 11;
+        }
+        if (strcmp(after, "/upper_snap") == 0) {
+            return "/";
+        }
+        if (strncmp(after, "/lower_snap/", 12) == 0) {
+            return after + 11;
+        }
+        if (strcmp(after, "/lower_snap") == 0) {
+            return "/";
+        }
         if (strncmp(after, "/upper/", 7) == 0) {
             return after + 6;
         }
@@ -744,14 +771,20 @@ static char *get_prompt() {
 }
 
 static volatile sig_atomic_t g_terminate_sig = 0;
+static volatile sig_atomic_t g_fg_pgid = 0;
 
 static void handle_term_signal(int sig) {
     g_terminate_sig = sig;
 }
 
 static void handle_sigint([[maybe_unused]] int sig) {
-    static constexpr char msg[] = "\nUse 'exit' or Ctrl+D to quit the shell.\n";
-    [[maybe_unused]] ssize_t ignored = write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+    pid_t pgid = (pid_t)g_fg_pgid;
+    if (pgid > 0) {
+        kill(-pgid, SIGINT);
+    } else {
+        static constexpr char nl = '\n';
+        [[maybe_unused]] ssize_t ignored = write(STDOUT_FILENO, &nl, 1);
+    }
 }
 
 /* Interactive line editor supporting cursor navigation, history, and completion */
@@ -1406,6 +1439,12 @@ static char *readline_with_completion(const char *prompt) {
             last_edit = EDIT_NONE;
             printf("%s", prompt);
             fflush(stdout);
+            continue;
+        }
+
+        // Ctrl+Z: ignore at idle prompt (like bash/zsh/fish) instead of inserting raw 0x1A
+        if (c == 26) {
+            tab_cnt = 0;
             continue;
         }
 
@@ -2933,6 +2972,12 @@ static void print_pending_changes_view(PendingList *pl, const int *view_idx, int
     print_pending_table_view(pl, view_idx, view_n, nullptr, vs);
 }
 
+static void print_interactive_status_help() {
+    printf("  \033[2mInspect    : 1-N / <path> = diff\033[0m\n");
+    printf("  \033[2mFilter/Sort: fp <path> | fn <name> | fg <glob|/regex/|!pat> | fs <status> | fc = clear | s <key> [asc|desc]\033[0m\n");
+    printf("  \033[2mActions    : 0 = list | q / <Enter> = quit\033[0m\n");
+}
+
 static void builtin_list_changes(const char *arg, int allow_interactive) {
     if (!g_sandbox) {
         fprintf(stderr, "status: sandbox not active\n");
@@ -2975,17 +3020,17 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
     print_pending_changes_view(pl, view_idx, view_n, &vs);
 
     if (allow_interactive && isatty(STDIN_FILENO)) {
+        print_interactive_status_help();
+
         char inspect_hist[32][256];
         int inspect_hist_cnt = 0;
         char line[512];
-        while(true) {
-            char prompt_buf[192];
-            if (view_n > 0) {
-                snprintf(prompt_buf, sizeof(prompt_buf),
-                         "  Inspect [1-%d|path, 0=list, fp/fn/fg/fs/fc=filter, s <key>=sort, q=quit]: ", view_n);
+        while (true) {
+            char prompt_buf[96];
+            if (view_n < n) {
+                snprintf(prompt_buf, sizeof(prompt_buf), "  [%d/%d shown] > ", view_n, n);
             } else {
-                snprintf(prompt_buf, sizeof(prompt_buf),
-                         "  Inspect [0 shown — fp/fn/fg/fs/fc=filter, s <key>=sort, 0=list, q=quit]: ");
+                snprintf(prompt_buf, sizeof(prompt_buf), "  [%d file%s] > ", n, n == 1 ? "" : "s");
             }
             if (!read_interactive_line(prompt_buf, line, sizeof(line), inspect_hist, inspect_hist_cnt)) {
                 break;
@@ -3012,25 +3057,31 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
             }
 
             int fs_rc = cli_handle_interactive_filter_sort(p, &vs);
-            if (fs_rc != 0) {
+            if (fs_rc != CLI_FS_NONE) {
                 if (fs_rc > 0) {
                     cli_view_state_to_opts(&vs, &opts);
                     view_n = PendingList_build_view(pl, &opts, view_idx);
                     print_pending_changes_view(pl, view_idx, view_n, &vs);
+                    print_interactive_status_help();
                 }
                 continue;
             }
 
             if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
                 print_pending_changes_view(pl, view_idx, view_n, &vs);
+                print_interactive_status_help();
+                continue;
+            }
+            if (view_n == 0) {
+                printf("  ! No files match current filter (use 'fc' to clear filters or 'q' to quit)\n");
                 continue;
             }
             if (!show_pending_diff_paged_view(pl, view_idx, view_n, p)) {
-                printf("  ! Invalid selection '%s' (enter 1-%d, file name, fp/fn/fg/fs/fc, s path|name|size|status, 0 = list, or q)\n", p, view_n);
+                printf("  ! Invalid selection '%s' (enter 1-%d, file name, fp/fn/fg/fs/fc, s <key>, 0 = list, or q)\n", p, view_n);
             }
         }
     } else {
-        printf("Tip: run 'sb status --path <expr> --name <expr> --pattern <glob|/re/> --sort <path|name|size|status>' or 'sb status <1-%d|file>'.\n\n", view_n);
+        printf("Tip: run 'sbx status --path <expr> --name <expr> --pattern <glob|/re/> --sort <path|name|size|status>' or 'sbx status <1-%d|file>'.\n\n", view_n);
     }
 
     free(view_idx);
@@ -3071,9 +3122,404 @@ static char *read_preview(const char *path, size_t max_len) {
     return buf;
 }
 
-static void print_interactive_select_help(const char *action_verb) {
-    printf("  \033[2mSelect (%s): 1 3 / 2-4 = pick | +N/-N = toggle | * = select all | n/n! = clear shown/all | v <#> = diff\033[0m\n",
-           action_verb);
+static bool editor_command_exists(const char *cmd) {
+    if (!cmd || cmd[0] == '\0') {
+        return false;
+    }
+    if (strchr(cmd, '/') != nullptr) {
+        return access(cmd, X_OK) == 0;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env) {
+        path_env = "/usr/local/bin:/usr/bin:/bin";
+    }
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[4096];
+        if (dir_len == 0) {
+            snprintf(cand, sizeof(cand), "./%s", cmd);
+        } else if (dir_len + 1 + strlen(cmd) + 1 <= sizeof(cand)) {
+            memcpy(cand, p, dir_len);
+            cand[dir_len] = '/';
+            strcpy(cand + dir_len + 1, cmd);
+            if (access(cand, X_OK) == 0) {
+                return true;
+            }
+        }
+        if (!colon) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
+static bool resolve_preferred_editor(const char *override_spec, char *out, size_t out_sz) {
+    if (!out || out_sz < 2) {
+        return false;
+    }
+    const char *candidates[6];
+    int n_cand = 0;
+    if (override_spec && override_spec[0] != '\0') {
+        candidates[n_cand++] = override_spec;
+    } else {
+        const char *vis = getenv("VISUAL");
+        const char *ed = getenv("EDITOR");
+        if (vis && vis[0] != '\0') {
+            candidates[n_cand++] = vis;
+        }
+        if (ed && ed[0] != '\0') {
+            candidates[n_cand++] = ed;
+        }
+        // Git-style fallback order: vim -> nano -> vi
+        candidates[n_cand++] = "vim";
+        candidates[n_cand++] = "nano";
+        candidates[n_cand++] = "vi";
+    }
+
+    for (int i = 0; i < n_cand; ++i) {
+        const char *cur = candidates[i];
+        char bin[256];
+        if (!parser_next_token(&cur, bin, sizeof(bin))) {
+            continue;
+        }
+        if (editor_command_exists(bin)) {
+            copy_str_trunc(out, out_sz, candidates[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int launch_editor_on_file(const char *editor_spec, const char *filepath) {
+    if (!editor_spec || !filepath || editor_spec[0] == '\0' || filepath[0] == '\0') {
+        return -1;
+    }
+
+    char arg_bufs[16][256];
+    char *argv[18];
+    int argc = 0;
+    const char *cur = editor_spec;
+    while (argc < 16 && parser_next_token(&cur, arg_bufs[argc], sizeof(arg_bufs[argc]))) {
+        argv[argc] = arg_bufs[argc];
+        ++argc;
+    }
+    if (argc == 0) {
+        return -1;
+    }
+    argv[argc++] = (char *)filepath;
+    argv[argc] = nullptr;
+
+    struct termios saved_t;
+    bool has_t = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_t) == 0;
+    if (has_t) {
+        struct termios cooked = saved_t;
+        cooked.c_lflag |= ICANON | ECHO | ISIG;
+        tcsetattr(STDIN_FILENO, TCSANOW, &cooked);
+    }
+    fflush(stdout);
+    fflush(stderr);
+
+    void (*old_sigint)(int) = signal(SIGINT, SIG_IGN);
+    void (*old_sigtstp)(int) = signal(SIGTSTP, SIG_IGN);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        signal(SIGINT, old_sigint);
+        signal(SIGTSTP, old_sigtstp);
+        if (has_t) {
+            tcsetattr(STDIN_FILENO, TCSANOW, &saved_t);
+        }
+        return -1;
+    }
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTSTP, SIG_DFL);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        // retry
+    }
+
+    signal(SIGINT, old_sigint);
+    signal(SIGTSTP, old_sigtstp);
+    if (has_t) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved_t);
+    }
+
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
+}
+
+static bool file_has_conflict_markers(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        return false;
+    }
+    char line[1024];
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "<<<<<<< REAL (HOST)", 19) == 0 ||
+            strncmp(line, ">>>>>>> SANDBOX", 15) == 0 ||
+            strcmp(line, "=======\n") == 0 ||
+            strcmp(line, "=======\r\n") == 0) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static bool copy_file_overwrite_sandbox(const char *src_path, const char *dst_path) {
+    struct stat dst_st;
+    mode_t mode = 0644;
+    if (lstat(dst_path, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode)) {
+            return false;
+        }
+        mode = dst_st.st_mode & 07777;
+    }
+
+    int in_fd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in_fd < 0) {
+        return false;
+    }
+
+    char stage_path[4096 + 64];
+    int sn = snprintf(stage_path, sizeof(stage_path), "%s.sb_ed_%d.tmp", dst_path, (int)getpid());
+    if (sn <= 0 || (size_t)sn >= sizeof(stage_path)) {
+        close(in_fd);
+        return false;
+    }
+
+    int out_fd = open(stage_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (out_fd < 0) {
+        close(in_fd);
+        return false;
+    }
+
+    char buf[8192];
+    bool ok = true;
+    while (ok) {
+        ssize_t r = read(in_fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (r == 0) {
+            break;
+        }
+        size_t written = 0;
+        while (written < (size_t)r) {
+            ssize_t w = write(out_fd, buf + written, (size_t)r - written);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            written += (size_t)w;
+        }
+    }
+
+    if (ok && fchmod(out_fd, mode) != 0) {
+        // Non-fatal on filesystems without chmod support
+    }
+    close(in_fd);
+    if (close(out_fd) != 0) {
+        ok = false;
+    }
+    if (!ok || rename(stage_path, dst_path) != 0) {
+        unlink(stage_path);
+        return false;
+    }
+    return true;
+}
+
+static bool prompt_cooked_line(const char *prompt, char *buf, size_t buf_sz) {
+    struct termios saved;
+    bool has_tc = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved) == 0;
+    if (has_tc) {
+        struct termios cooked = saved;
+        cooked.c_lflag |= ICANON | ECHO;
+        tcsetattr(STDIN_FILENO, TCSANOW, &cooked);
+    }
+    printf("%s", prompt);
+    fflush(stdout);
+    bool ok = fgets(buf, (int)buf_sz, stdin) != nullptr;
+    if (has_tc) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &saved);
+    }
+    if (ok) {
+        buf[strcspn(buf, "\r\n")] = '\0';
+    }
+    return ok;
+}
+
+/**
+ * @brief Edit a staged sandbox file (or conflict-merged copy) in an external editor.
+ * Writes strictly inside the sandbox staging tree — never modifies the real host file.
+ */
+static bool edit_pending_entry_in_editor(PendingEntry *e, const char *override_editor) {
+    if (!e || !g_sandbox) {
+        return false;
+    }
+    if (g_strict_mode) {
+        printf("  ! Editing in host editor is disabled in --strict mode (untrusted content).\n");
+        return false;
+    }
+    if (e->is_symlink || e->is_delete_conflict || e->kind == SB_PENDING_DELETE || e->src_path[0] == '\0') {
+        printf("  ! Cannot open editor for deletion or symlink entry: %s\n", e->real_path);
+        return false;
+    }
+    if (!isatty(STDIN_FILENO)) {
+        printf("  ! Interactive terminal (TTY) required to launch an editor.\n");
+        return false;
+    }
+
+    char editor[256] = {0};
+    if (!resolve_preferred_editor(override_editor, editor, sizeof(editor))) {
+        if (override_editor && override_editor[0] != '\0') {
+            printf("  ! Editor '%s' not found in PATH.\n", override_editor);
+        } else {
+            printf("  ! No editor found ($VISUAL, $EDITOR, vim, nano, vi unavailable).\n");
+        }
+        return false;
+    }
+
+    if (e->kind != SB_PENDING_CONFLICT) {
+        if (launch_editor_on_file(editor, e->src_path) != 0) {
+            printf("  ! Editor exited with non-zero status; staged file left unchanged or partially saved.\n");
+            return false;
+        }
+        struct stat st;
+        if (stat(e->src_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            e->new_size = st.st_size;
+            e->size_delta = e->new_size - e->old_size;
+        }
+        printf("  ✓ Updated staged file in sandbox: %s\n", e->real_path);
+        return true;
+    }
+
+    char work_dir[4096 + 16];
+    snprintf(work_dir, sizeof(work_dir), "%s/.work", g_sandbox->sandbox_root);
+    sb_mkdir_p_local(work_dir);
+
+    static int s_edit_seq = 0;
+    char tmp_path[4096 + 64];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.work/merge_%d_%d.tmp",
+             g_sandbox->sandbox_root, (int)getpid(), ++s_edit_seq);
+
+    if (Sandbox_write_conflict_markers_file(e->src_path, e->real_path, tmp_path) != 0) {
+        printf("  ! Failed to prepare conflict merge file for editing.\n");
+        return false;
+    }
+
+    bool accepted = false;
+    while (true) {
+        int rc = launch_editor_on_file(editor, tmp_path);
+        if (rc != 0) {
+            char ans[32] = {0};
+            if (!prompt_cooked_line("  ! Editor exited with an error. [r] Re-open / [c] Cancel (default: c): ",
+                                    ans, sizeof(ans))) {
+                break;
+            }
+            if (ans[0] == 'r' || ans[0] == 'R') {
+                continue;
+            }
+            break;
+        }
+
+        if (file_has_conflict_markers(tmp_path)) {
+            char ans[32] = {0};
+            if (!prompt_cooked_line("  ! Conflict markers (<<<<<<< / ======= / >>>>>>>) still remain.\n"
+                                    "    [r] Re-open editor / [a] Accept anyway / [c] Cancel (default: r): ",
+                                    ans, sizeof(ans))) {
+                break;
+            }
+            if (ans[0] == '\0' || ans[0] == 'r' || ans[0] == 'R') {
+                continue;
+            }
+            if (ans[0] == 'a' || ans[0] == 'A') {
+                accepted = true;
+                break;
+            }
+            break;
+        }
+
+        accepted = true;
+        break;
+    }
+
+    bool updated = false;
+    if (accepted) {
+        if (copy_file_overwrite_sandbox(tmp_path, e->src_path)) {
+            struct stat st;
+            if (stat(e->src_path, &st) == 0 && S_ISREG(st.st_mode)) {
+                e->new_size = st.st_size;
+                e->size_delta = e->new_size - e->old_size;
+            }
+            printf("  ✓ Resolved conflict in sandbox staging: %s\n", e->real_path);
+            updated = true;
+        } else {
+            printf("  ! Failed to save merged result back into sandbox staging.\n");
+        }
+    }
+
+    unlink(tmp_path);
+    return updated;
+}
+
+static int find_single_pending_view_index(const PendingList *pl, const int *view_idx, int view_n, const char *query) {
+    if (!pl || !query || view_n <= 0) {
+        return -1;
+    }
+    while (*query == ' ' || *query == '\t') {
+        ++query;
+    }
+    if (*query == '\0') {
+        return -1;
+    }
+    int a = 0;
+    char tail = '\0';
+    if (sscanf(query, "%d %c", &a, &tail) == 1) {
+        if (a >= 1 && a <= view_n) {
+            return view_idx ? view_idx[a - 1] : (a - 1);
+        }
+        return -1;
+    }
+    for (int k = 0; k < view_n; ++k) {
+        int idx = view_idx ? view_idx[k] : k;
+        const PendingEntry *e = PendingList_get(pl, idx);
+        if (!e) {
+            continue;
+        }
+        const char *base = strrchr(e->real_path, '/');
+        base = base ? base + 1 : e->real_path;
+        if (strcmp(e->real_path, query) == 0 || strcmp(base, query) == 0) {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+static void print_interactive_select_help(const char *action_verb, bool allow_edit) {
+    if (allow_edit) {
+        printf("  \033[2mSelect (%s): 1 3 / 2-4 = pick | +N/-N = toggle | * = all | n/n! = clear | v <#> = diff | e <#> [ed] = edit\033[0m\n",
+               action_verb);
+    } else {
+        printf("  \033[2mSelect (%s): 1 3 / 2-4 = pick | +N/-N = toggle | * = select all | n/n! = clear shown/all | v <#> = diff\033[0m\n",
+               action_verb);
+    }
     printf("  \033[2mFilter/Sort: fp <path> | fn <name> | fg <glob|/regex/|!pat> | fs <status> | fc = clear | s <key> [asc|desc]\033[0m\n");
     printf("  \033[2mActions    : 0 = list | d / <Enter> = proceed | q = cancel\033[0m\n");
 }
@@ -3086,18 +3532,20 @@ static void print_interactive_select_help(const char *action_verb) {
 static bool interactive_select_pending(PendingList *pl, int *sel,
                                        const char *action_verb,
                                        bool select_all_empty_enter,
-                                       PendingViewState *vs) {
+                                       PendingViewState *vs,
+                                       int *manually_resolved) {
     int n = PendingList_count(pl);
     int *view_idx = malloc((size_t)n * sizeof(int));
     if (!view_idx) {
         return false;
     }
 
+    bool allow_edit = manually_resolved != nullptr;
     PendingFilterSort opts;
     cli_view_state_to_opts(vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
 
-    print_interactive_select_help(action_verb);
+    print_interactive_select_help(action_verb, allow_edit);
 
     char hist[32][256];
     int hist_cnt = 0;
@@ -3138,7 +3586,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                     sel[view_idx[k]] = 1;
                 }
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
-                print_interactive_select_help(action_verb);
+                print_interactive_select_help(action_verb, allow_edit);
             } else {
                 printf("  ! No files selected (enter 1-%d, a-b, '*' for all, or 'q' to cancel)\n", view_n);
             }
@@ -3174,14 +3622,14 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                     }
                 }
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
-                print_interactive_select_help(action_verb);
+                print_interactive_select_help(action_verb, allow_edit);
             }
             continue;
         }
 
         if (strcmp(p, "0") == 0 || strcmp(p, "l") == 0 || strcmp(p, "list") == 0) {
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
-            print_interactive_select_help(action_verb);
+            print_interactive_select_help(action_verb, allow_edit);
             continue;
         }
         if ((strncmp(p, "v ", 2) == 0) || (strncmp(p, "view ", 5) == 0) ||
@@ -3192,19 +3640,43 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             }
             continue;
         }
+        if (allow_edit && (strncmp(p, "e ", 2) == 0 || strncmp(p, "edit ", 5) == 0)) {
+            const char *cur = strchr(p, ' ') + 1;
+            char target_tok[256] = {0};
+            char editor_tok[128] = {0};
+            if (!parser_next_token(&cur, target_tok, sizeof(target_tok))) {
+                printf("  ! Usage: e <1-%d|file> [vim|nano]\n", view_n);
+                continue;
+            }
+            (void)parser_next_token(&cur, editor_tok, sizeof(editor_tok));
+            int idx = find_single_pending_view_index(pl, view_idx, view_n, target_tok);
+            if (idx < 0) {
+                printf("  ! invalid file '%s' (use e 1-%d or exact file name)\n", target_tok, view_n);
+                continue;
+            }
+            if (edit_pending_entry_in_editor(&pl->items[idx], editor_tok)) {
+                if (pl->items[idx].kind == SB_PENDING_CONFLICT) {
+                    PendingList_set_resolution(pl, idx, SB_CONFLICT_REPLACE);
+                    manually_resolved[idx] = 1;
+                }
+                print_pending_table_view(pl, view_idx, view_n, sel, vs);
+                print_interactive_select_help(action_verb, allow_edit);
+            }
+            continue;
+        }
         if (strcmp(p, "*") == 0 || strcmp(p, "a") == 0) {
             /* Select all staged files directly without clearing the active filter. */
             for (int i = 0; i < n; ++i) {
                 sel[i] = 1;
             }
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
-            print_interactive_select_help(action_verb);
+            print_interactive_select_help(action_verb, allow_edit);
             continue;
         }
         if (strcmp(p, "n!") == 0) {
             memset(sel, 0, (size_t)n * sizeof(int));
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
-            print_interactive_select_help(action_verb);
+            print_interactive_select_help(action_verb, allow_edit);
             continue;
         }
         if (strcmp(p, "n") == 0) {
@@ -3219,7 +3691,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             if (hidden_sel > 0) {
                 printf("  Note: %d file(s) remain selected outside current filter (use 'n!' to clear all or 'fc' to show all).\n", hidden_sel);
             }
-            print_interactive_select_help(action_verb);
+            print_interactive_select_help(action_verb, allow_edit);
             continue;
         }
 
@@ -3280,7 +3752,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
             }
             memcpy(sel, tmp_sel, (size_t)n * sizeof(int));
             print_pending_table_view(pl, view_idx, view_n, sel, vs);
-            print_interactive_select_help(action_verb);
+            print_interactive_select_help(action_verb, allow_edit);
         }
         free(tmp_view_sel);
         free(tmp_sel);
@@ -3326,9 +3798,11 @@ static void builtin_commit(const char *arg) {
 
     int *view_idx = malloc((size_t)n * sizeof(int));
     int *sel = calloc((size_t)n, sizeof(int));
-    if (!view_idx || !sel) {
+    int *manually_resolved = calloc((size_t)n, sizeof(int));
+    if (!view_idx || !sel || !manually_resolved) {
         free(view_idx);
         free(sel);
+        free(manually_resolved);
         PendingList_destroy(pl);
         return;
     }
@@ -3375,9 +3849,10 @@ static void builtin_commit(const char *arg) {
     }
 
     if (!g_auto_commit_enabled && n > 1) {
-        if (!interactive_select_pending(pl, sel, "commit", true, &vs)) {
+        if (!interactive_select_pending(pl, sel, "commit", true, &vs, manually_resolved)) {
             printf("Commit cancelled.\n");
             free(sel);
+            free(manually_resolved);
             PendingList_destroy(pl);
             return;
         }
@@ -3410,7 +3885,7 @@ static void builtin_commit(const char *arg) {
 
     int selected_conflicts = 0;
     for (int i = 0; i < n; ++i) {
-        if (sel[i]) {
+        if (sel[i] && !manually_resolved[i]) {
             const PendingEntry *e = PendingList_get(pl, i);
             if (e && e->kind == SB_PENDING_CONFLICT) {
                 ++selected_conflicts;
@@ -3419,19 +3894,24 @@ static void builtin_commit(const char *arg) {
     }
 
     if (global_res != -1) {
-        PendingList_set_all_resolution(pl, (SbConflictResolution)global_res);
+        for (int i = 0; i < n; ++i) {
+            if (!manually_resolved[i]) {
+                PendingList_set_resolution(pl, i, (SbConflictResolution)global_res);
+            }
+        }
     } else if (g_auto_commit_enabled && selected_conflicts > 0) {
         fprintf(stderr,
                 "commit: %d conflict(s) detected while auto-commit is enabled.\n"
-                "        Re-run with --replace/--markers/--top/--end/--words, or run 'sb auto-commit off' to resolve interactively.\n",
+                "        Re-run with --replace/--markers/--top/--end/--words, or run 'sbx auto-commit off' to resolve interactively.\n",
                 selected_conflicts);
         free(sel);
+        free(manually_resolved);
         PendingList_destroy(pl);
         return;
     } else if (selected_conflicts > 0) {
         int apply_all_res = -1;
         for (int i = 0; i < n; ++i) {
-            if (!sel[i]) {
+            if (!sel[i] || manually_resolved[i]) {
                 continue;
             }
             const PendingEntry *e = PendingList_get(pl, i);
@@ -3459,8 +3939,9 @@ static void builtin_commit(const char *arg) {
                 printf("    [3] Replace distinguish words (merge differing words)\n");
                 printf("    [4] Replace entire file (overwrite)\n");
                 printf("    [5] Distinguish with conflict markers (<<<<<<< / >>>>>>>)\n");
-                printf("    [6] Skip this file\n");
-                printf("  Selection [1-5, add '!' for all remaining] (default: 4): ");
+                printf("    [6] Edit manually in editor ($VISUAL / $EDITOR / vim / nano)\n");
+                printf("    [7] Skip this file\n");
+                printf("  Selection [1-7, add '!' for all remaining] (default: 4): ");
                 fflush(stdout);
 
                 struct termios saved_c;
@@ -3488,6 +3969,32 @@ static void builtin_commit(const char *arg) {
                     ++p;
                 }
 
+                // Manual edit option: "6", "edit", "edit vim", "edit nano", "vim", "nano", "vi"
+                bool want_edit = false;
+                char ed_override[128] = {0};
+                if (strcmp(p, "6") == 0 || strncmp(p, "6 ", 2) == 0) {
+                    want_edit = true;
+                    const char *cur = p + 1;
+                    (void)parser_next_token(&cur, ed_override, sizeof(ed_override));
+                } else if (strcmp(p, "edit") == 0 || strncmp(p, "edit ", 5) == 0) {
+                    want_edit = true;
+                    const char *cur = p + 4;
+                    (void)parser_next_token(&cur, ed_override, sizeof(ed_override));
+                } else if (strcmp(p, "vim") == 0 || strcmp(p, "nano") == 0 || strcmp(p, "vi") == 0) {
+                    want_edit = true;
+                    copy_str_trunc(ed_override, sizeof(ed_override), p);
+                }
+
+                if (want_edit) {
+                    if (edit_pending_entry_in_editor(&pl->items[i], ed_override)) {
+                        PendingList_set_resolution(pl, i, SB_CONFLICT_REPLACE);
+                        manually_resolved[i] = 1;
+                    } else {
+                        --i; // Re-prompt this file if cancelled or editor unavailable
+                    }
+                    continue;
+                }
+
                 int apply_all = strchr(p, '!') != nullptr || strstr(p, "all") != nullptr;
                 SbConflictResolution chosen = SB_CONFLICT_REPLACE;
 
@@ -3501,7 +4008,7 @@ static void builtin_commit(const char *arg) {
                     chosen = SB_CONFLICT_REPLACE;
                 } else if (*p == '5' || strncmp(p, "marker", 6) == 0 || *p == 'm') {
                     chosen = SB_CONFLICT_MARKERS;
-                } else if (*p == '6' || strncmp(p, "skip", 4) == 0) {
+                } else if (*p == '7' || strncmp(p, "skip", 4) == 0) {
                     sel[i] = 0;
                     continue;
                 } else {
@@ -3515,6 +4022,8 @@ static void builtin_commit(const char *arg) {
             }
         }
     }
+
+    free(manually_resolved);
 
     int final_sel = 0;
     for (int i = 0; i < n; ++i) {
@@ -3536,8 +4045,7 @@ static void builtin_commit(const char *arg) {
         pwd = g_auto_commit_password;
     } else {
         /* Confirmation and authentication
-         * Restore canonical mode for the y/N prompt
-         */
+         * Restore canonical mode for the y/N prompt */
         struct termios saved2;
         int has_tc2 = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved2) == 0;
         if (has_tc2) {
@@ -3554,8 +4062,8 @@ static void builtin_commit(const char *arg) {
             tcsetattr(STDIN_FILENO, TCSANOW, &saved2);
         }
 
-        if (!ok || (confirm[strcspn(confirm, "\n")] = '\0',
-                    strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
+        confirm[strcspn(confirm, "\n")] = '\0';
+        if (!ok || (strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
             printf("Commit cancelled.\n");
             free(sel);
             PendingList_destroy(pl);
@@ -3639,9 +4147,11 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
 
     int *view_idx = malloc((size_t)n * sizeof(int));
     int *sel = calloc((size_t)n, sizeof(int));
-    if (!view_idx || !sel) {
+    int *manually_resolved = calloc((size_t)n, sizeof(int));
+    if (!view_idx || !sel || !manually_resolved) {
         free(view_idx);
         free(sel);
+        free(manually_resolved);
         PendingList_destroy(pl);
         return;
     }
@@ -3732,7 +4242,7 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
 
     if (!file_query_mode) {
         if (n > 1) {
-            if (!interactive_select_pending(pl, sel, "rollback", false, &vs)) {
+            if (!interactive_select_pending(pl, sel, "rollback", false, &vs, nullptr)) {
                 printf("Rollback cancelled.\n");
                 free(sel);
                 PendingList_destroy(pl);
@@ -3919,12 +4429,12 @@ static void builtin_rollback(const char *arg) {
         populate_sandbox_mirror();
         printf("Rolled back sandbox changes to savepoint %s.\n", sp_name);
     } else {
-        fprintf(stderr, "rollback: savepoint '%s' not found (use 'sb rollback -i' to pick files)\n", sp_name);
+        fprintf(stderr, "rollback: savepoint '%s' not found (use 'sbx rollback -i' to pick files)\n", sp_name);
     }
 }
 
 /**
- * @brief Built-in: sb savepoint [name] — create a rollback marker
+ * @brief Built-in: sbx savepoint [name] — create a rollback marker
  */
 static void builtin_savepoint(const char *arg) {
     if (!g_sandbox) {
@@ -3942,11 +4452,86 @@ static void builtin_savepoint(const char *arg) {
         return;
     }
 
-    printf("Savepoint %s created. Use 'sb rollback %s' to return to this point.\n", id_buf, id_buf);
+    printf("Savepoint %s created. Use 'sbx rollback %s' to return to this point.\n", id_buf, id_buf);
 }
 
 /**
- * @brief Built-in: sb auto-commit [on|off|status] — toggle prompt-free `sb commit` mode.
+ * @brief Built-in: sbx snapshot [status|refresh] — inspect or refresh Snapshot Isolation roots.
+ */
+static void builtin_snapshot(const char *arg) {
+    if (!g_sandbox) {
+        fprintf(stderr, "snapshot: sandbox not active\n");
+        return;
+    }
+    char tok[32] = {0};
+    if (arg && *arg != '\0') {
+        const char *cur = arg;
+        parser_next_token(&cur, tok, sizeof(tok));
+    }
+
+    if (tok[0] == '\0' || strcasecmp(tok, "status") == 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        SbIsolationLevel lvl = Sandbox_get_isolation_level(g_sandbox);
+        if (lvl == SB_ISOLATION_READ_COMMITTED || !iso || iso->snapshot_root_count <= 0) {
+            printf("Isolation: Read Committed%s (start with '-i repeatable-read' or '-i serializable' to freeze a workspace snapshot)\n",
+                   g_exclusive_session ? " [exclusive single-session]" : "");
+            return;
+        }
+        char time_buf[64] = "unknown";
+        if (iso->snapshot_epoch_sec > 0) {
+            time_t t = (time_t)iso->snapshot_epoch_sec;
+            struct tm tm_val;
+            if (localtime_r(&t, &tm_val) != nullptr) {
+                strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_val);
+            }
+        }
+        printf("Isolation : %s\n",
+               lvl == SB_ISOLATION_SERIALIZABLE
+                   ? "Serializable (Repeatable Read + exclusive single-session)"
+                   : "Repeatable Read");
+        printf("Budget    : %zu MiB%s (%s)\n",
+               g_snapshot_max_bytes / (1024U * 1024U),
+               g_snapshot_max_bytes == 0 ? " / unlimited" : "",
+               iso->snapshot_used_reflink ? "instant copy-on-write" : "copied");
+        printf("Captured  : %s\n", time_buf);
+        printf("Folders (%d):\n", iso->snapshot_root_count);
+        for (int i = 0; i < iso->snapshot_root_count; ++i) {
+            printf("  - %s\n", iso->snapshot_roots[i]);
+        }
+        return;
+    }
+
+    if (strcasecmp(tok, "refresh") == 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        if (Sandbox_get_isolation_level(g_sandbox) == SB_ISOLATION_READ_COMMITTED ||
+            !iso || iso->snapshot_root_count <= 0) {
+            fprintf(stderr, "snapshot: session is in Read Committed mode (start with '-i repeatable-read' to use snapshots)\n");
+            return;
+        }
+        PendingList *pl = Sandbox_collect_pending(g_sandbox);
+        int pending = PendingList_count(pl);
+        PendingList_destroy(pl);
+        if (pending > 0) {
+            fprintf(stderr,
+                    "snapshot: refusing to refresh while %d staged change(s) exist.\n"
+                    "          Run 'sbx commit' or 'sbx rollback' first, then 'sbx snapshot refresh'.\n",
+                    pending);
+            return;
+        }
+        if (Sandbox_refresh_snapshots(g_sandbox, g_snapshot_max_bytes) != 0) {
+            fprintf(stderr, "snapshot: failed to refresh snapshots (check permissions or --snapshot-budget)\n");
+            return;
+        }
+        printf("snapshot: refreshed %d snapshot folder(s) from current host state.\n",
+               g_sandbox->tx_isolation->snapshot_root_count);
+        return;
+    }
+
+    fprintf(stderr, "snapshot: unknown subcommand '%s' (use 'sbx snapshot status' or 'sbx snapshot refresh')\n", tok);
+}
+
+/**
+ * @brief Built-in: sbx auto-commit [on|off|status] — toggle prompt-free `sbx commit` mode.
  */
 static void builtin_auto_commit(const char *arg) {
     char tok[32] = {0};
@@ -3957,9 +4542,9 @@ static void builtin_auto_commit(const char *arg) {
 
     if (tok[0] == '\0' || strcasecmp(tok, "status") == 0) {
         if (g_auto_commit_enabled) {
-            printf("auto-commit: enabled ('sb commit' applies without prompts; run 'sb auto-commit off' to disable)\n");
+            printf("auto-commit: enabled ('sbx commit' applies without prompts; run 'sbx auto-commit off' to disable)\n");
         } else {
-            printf("auto-commit: disabled (run 'sb auto-commit on' to enable prompt-free 'sb commit')\n");
+            printf("auto-commit: disabled (run 'sbx auto-commit on' to enable prompt-free 'sbx commit')\n");
         }
         return;
     }
@@ -4002,11 +4587,11 @@ static void builtin_auto_commit(const char *arg) {
         memcpy(g_auto_commit_password, pwd_buf, sizeof(g_auto_commit_password));
         secure_zero(pwd_buf, sizeof(pwd_buf));
         g_auto_commit_enabled = true;
-        printf("auto-commit: enabled ('sb commit' will apply without prompts; run 'sb auto-commit off' to disable).\n");
+        printf("auto-commit: enabled ('sbx commit' will apply without prompts; run 'sbx auto-commit off' to disable).\n");
         return;
     }
 
-    fprintf(stderr, "Usage: sb auto-commit [on | off | status]\n");
+    fprintf(stderr, "Usage: sbx auto-commit [on | off | status]\n");
 }
 
 /**
@@ -4126,6 +4711,12 @@ static void execute_pipeline(Command *first) {
         return;
     }
 
+    /* Save shell terminal settings & PGID so foreground commands receive ^C/^Z
+     * cleanly and terminal state is restored even if a command is cancelled. */
+    struct termios saved_term;
+    bool saved_tty = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved_term) == 0;
+    pid_t shell_pgid = getpgrp();
+
     /* Fork a single container supervisor process that enters the container
      * namespaces (user, mount/OverlayFS, UTS) ONCE for the entire pipeline.
      * This ensures all stages of a pipeline (e.g. `curl ... | bash`) share
@@ -4138,20 +4729,69 @@ static void execute_pipeline(Command *first) {
     }
 
     if (container_pid > 0) {
-        /* Parent shell: wait for the container supervisor to finish so all
-         * OverlayFS mounts referencing .work/<pid> are released before exit. */
+        /* Place the sandboxed pipeline in its own foreground process group so
+         * Ctrl+C (SIGINT) and Ctrl+Z (SIGTSTP) target the running command(s)
+         * without stopping or killing the parent sandboxshell. */
+        if (setpgid(container_pid, container_pid) != 0 && errno != EACCES && errno != ESRCH) {
+            /* Non-fatal: best-effort PGID assignment */
+        }
+        bool gave_tty = false;
+        if (isatty(STDIN_FILENO) && tcsetpgrp(STDIN_FILENO, container_pid) == 0) {
+            gave_tty = true;
+        }
+        g_fg_pgid = (sig_atomic_t)container_pid;
+
+        int wstatus = 0;
         int forwarded_term = 0;
-        while (waitpid(container_pid, nullptr, 0) < 0 && errno == EINTR) {
-            if (g_terminate_sig != 0 && !forwarded_term) {
-                kill(container_pid, SIGTERM);
-                forwarded_term = 1;
+        for (;;) {
+            pid_t wr = waitpid(container_pid, &wstatus, WUNTRACED);
+            if (wr < 0) {
+                if (errno == EINTR) {
+                    if (g_terminate_sig != 0 && !forwarded_term) {
+                        kill(-container_pid, SIGTERM);
+                        forwarded_term = 1;
+                    }
+                    continue;
+                }
+                break;
             }
+            if (WIFSTOPPED(wstatus)) {
+                /* Ctrl+Z: cleanly terminate the stopped sandbox process group so
+                 * OverlayFS mounts and .work/<pid> are released immediately. */
+                kill(-container_pid, SIGCONT);
+                kill(-container_pid, SIGTERM);
+                struct timespec ts = {.tv_sec = 0, .tv_nsec = 100L * 1000L * 1000L};
+                nanosleep(&ts, nullptr);
+                if (waitpid(container_pid, &wstatus, WNOHANG) == 0) {
+                    kill(-container_pid, SIGKILL);
+                    while (waitpid(container_pid, &wstatus, 0) < 0 && errno == EINTR) {
+                        // retry
+                    }
+                }
+                write_stdout_best_effort("\n^Z (cancelled)\n", 16);
+                break;
+            }
+            break;
+        }
+
+        g_fg_pgid = 0;
+        if (gave_tty) {
+            tcsetpgrp(STDIN_FILENO, shell_pgid);
+        }
+        if (saved_tty) {
+            tcsetattr(STDIN_FILENO, TCSADRAIN, &saved_term);
         }
         return;
     }
 
-    /* Inside container supervisor child: restore default termination signals,
-     * wipe sensitive parent credentials, and enter namespaces once. */
+    /* Inside container supervisor child: create our own process group, restore
+     * default signal dispositions (^C / ^Z / SIGTERM / SIGQUIT), wipe sensitive
+     * parent credentials, and enter namespaces once. */
+    setpgid(0, 0);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTSTP, SIG_DFL);
+    signal(SIGTTIN, SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
     signal(SIGQUIT, SIG_DFL);
@@ -4565,6 +5205,9 @@ int main(int argc, char **argv) {
     }
 
     CliArgs args = cli_args_parse(argc, argv);
+    if (args.has_error) {
+        return EXIT_FAILURE;
+    }
     if (args.show_help) {
         cli_args_print_usage(argv[0]);
         return 0;
@@ -4577,16 +5220,16 @@ int main(int argc, char **argv) {
     if (args.strict_mode) {
         if (geteuid() == 0) {
             fprintf(stderr,
-                    "sandboxshell: refusing to run --strict/--untrusted as root (UID 0).\n"
+                    "sandboxshell: refusing to run --strict as root (UID 0).\n"
                     "Run as a regular unprivileged user instead (without sudo).\n");
             return EXIT_FAILURE;
         }
         if (args.auto_commit) {
-            fprintf(stderr, "sandboxshell: --strict/--untrusted cannot be combined with --auto-commit\n");
+            fprintf(stderr, "sandboxshell: --strict cannot be combined with --auto-commit\n");
             return EXIT_FAILURE;
         }
         if (args.allowed_write_count > 0) {
-            fprintf(stderr, "sandboxshell: --strict/--untrusted cannot be combined with --allow-write\n");
+            fprintf(stderr, "sandboxshell: --strict cannot be combined with --allow-write\n");
             return EXIT_FAILURE;
         }
         g_strict_mode = true;
@@ -4607,6 +5250,84 @@ int main(int argc, char **argv) {
     if (!g_sandbox) {
         fprintf(stderr, "sandboxshell: failed to create sandbox\n");
         return EXIT_FAILURE;
+    }
+
+    // Enforce single-sandbox concurrency when --exclusive (-ex) or -i serializable is active
+    g_exclusive_session = args.exclusive_session != 0;
+    pid_t lock_holder_pid = 0;
+    g_session_lock_fd = Sandbox_acquire_session_lock(g_sandbox, g_exclusive_session, &lock_holder_pid);
+    if (g_session_lock_fd < 0 && errno == EBUSY) {
+        if (g_exclusive_session) {
+            if (lock_holder_pid > 0) {
+                fprintf(stderr,
+                        "sandboxshell: cannot start exclusive/serializable session — another sandbox (PID %d) is already active.\n",
+                        (int)lock_holder_pid);
+            } else {
+                fprintf(stderr,
+                        "sandboxshell: cannot start exclusive/serializable session — another sandbox session is already active.\n");
+            }
+        } else {
+            if (lock_holder_pid > 0) {
+                fprintf(stderr,
+                        "sandboxshell: another sandbox session (PID %d) is running in exclusive (--exclusive / serializable) mode.\n",
+                        (int)lock_holder_pid);
+            } else {
+                fprintf(stderr,
+                        "sandboxshell: another sandbox session is running in exclusive (--exclusive / serializable) mode.\n");
+            }
+        }
+        Sandbox_destroy(g_sandbox);
+        return EXIT_FAILURE;
+    }
+
+    g_snapshot_max_bytes = (size_t)args.snapshot_max_mb * 1024U * 1024U;
+    if (args.isolation == SB_ISOLATION_REPEATABLE_READ || args.isolation == SB_ISOLATION_SERIALIZABLE) {
+        char start_cwd[4096] = {0};
+        if (getcwd(start_cwd, sizeof(start_cwd)) == nullptr) {
+            fprintf(stderr, "sandboxshell: warning — failed to determine workspace directory; falling back to Read Committed mode.\n");
+        } else {
+            bool fell_back = false;
+            SandboxError snap_err = Sandbox_create_snapshot(g_sandbox, start_cwd, g_snapshot_max_bytes);
+            if (snap_err == SANDBOX_ERROR_SNAPSHOT_LIMIT) {
+                fprintf(stderr,
+                        "\033[33msandboxshell: warning — snapshot of '%s' exceeded --snapshot-budget (%d MiB); "
+                        "falling back to Read Committed mode.\033[0m\n"
+                        "  (Use '--snapshot-budget <MiB>' or '-sb 0' to raise/disable the limit.)\n",
+                        start_cwd, args.snapshot_max_mb);
+                Sandbox_clear_snapshots(g_sandbox);
+                fell_back = true;
+            } else if (snap_err != SANDBOX_SUCCESS) {
+                fprintf(stderr,
+                        "\033[33msandboxshell: warning — snapshot failed for '%s' (%s); "
+                        "falling back to Read Committed mode.\033[0m\n",
+                        start_cwd, Sandbox_strerror(snap_err));
+                Sandbox_clear_snapshots(g_sandbox);
+                fell_back = true;
+            }
+
+            for (int i = 0; !fell_back && i < args.snapshot_path_count; ++i) {
+                snap_err = Sandbox_create_snapshot(g_sandbox, args.snapshot_paths[i], g_snapshot_max_bytes);
+                if (snap_err == SANDBOX_ERROR_SNAPSHOT_LIMIT) {
+                    fprintf(stderr,
+                            "\033[33msandboxshell: warning — --snapshot-path '%s' exceeded --snapshot-budget (%d MiB); "
+                            "falling back to Read Committed mode.\033[0m\n"
+                            "  (Use '--snapshot-budget <MiB>' or '-sb 0' to raise/disable the limit.)\n",
+                            args.snapshot_paths[i], args.snapshot_max_mb);
+                    Sandbox_clear_snapshots(g_sandbox);
+                    fell_back = true;
+                } else if (snap_err != SANDBOX_SUCCESS) {
+                    fprintf(stderr,
+                            "\033[33msandboxshell: warning — --snapshot-path '%s' failed (%s); "
+                            "falling back to Read Committed mode.\033[0m\n",
+                            args.snapshot_paths[i], Sandbox_strerror(snap_err));
+                    Sandbox_clear_snapshots(g_sandbox);
+                    fell_back = true;
+                }
+            }
+            if (!fell_back && args.isolation == SB_ISOLATION_SERIALIZABLE) {
+                Sandbox_set_isolation_level(g_sandbox, SB_ISOLATION_SERIALIZABLE);
+            }
+        }
     }
 
     for (int i = 0; i < args.allowed_write_count; ++i) {
@@ -4649,6 +5370,8 @@ int main(int argc, char **argv) {
                         fflush(stdout);
                         Container_destroy(g_container);
                         Sandbox_destroy(g_sandbox);
+                        Sandbox_release_session_lock(g_session_lock_fd);
+                        g_session_lock_fd = -1;
                         execv(self_exe, argv);
                         perror("execv");
                         return EXIT_FAILURE;
@@ -4671,11 +5394,28 @@ int main(int argc, char **argv) {
         }
         Container_destroy(g_container);
         Sandbox_destroy(g_sandbox);
+        Sandbox_release_session_lock(g_session_lock_fd);
+        g_session_lock_fd = -1;
         return EXIT_FAILURE;
     }
+    if (g_container && g_sandbox->tx_isolation && g_sandbox->tx_isolation->snapshot_root_count > 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        for (int i = 0; i < iso->snapshot_root_count; ++i) {
+            Container_add_snapshot_root(g_container, iso->snapshot_roots[i]);
+        }
+        printf("sandboxshell: %s enabled (%d folder%s)\n",
+               iso->level == SB_ISOLATION_SERIALIZABLE
+                   ? "Serializable (Repeatable Read + single-session)"
+                   : "Repeatable Read",
+               iso->snapshot_root_count,
+               iso->snapshot_root_count == 1 ? "" : "s");
+    } else if (g_exclusive_session) {
+        printf("sandboxshell: exclusive single-session lock enabled (no concurrent sandboxes allowed)\n");
+    }
+
     if (g_strict_mode) {
         Container_set_strict(g_container, 1);
-        printf("sandboxshell: strict/untrusted mode enabled (no-net, PID/IPC/mount isolation, seccomp, sensitive paths masked)\n");
+        printf("sandboxshell: strict mode enabled (network blocked, host processes and sensitive credentials hidden)\n");
     } else if (g_container) {
         for (int i = 0; i < g_sandbox->allowed_write_count; ++i) {
             Container_add_allow_write(g_container, g_sandbox->allowed_writes[i]);
@@ -4688,6 +5428,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sandboxshell: auto-commit: cannot determine current user\n");
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
+            Sandbox_release_session_lock(g_session_lock_fd);
+            g_session_lock_fd = -1;
             return EXIT_FAILURE;
         }
 
@@ -4710,13 +5452,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sandboxshell: auto-commit: authentication failed\n");
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
+            Sandbox_release_session_lock(g_session_lock_fd);
+            g_session_lock_fd = -1;
             return EXIT_FAILURE;
         }
 
         memcpy(g_auto_commit_password, pwd_buf, sizeof(g_auto_commit_password));
         secure_zero(pwd_buf, sizeof(pwd_buf));
         g_auto_commit_enabled = true;
-        printf("sandboxshell: auto-commit enabled ('sb commit' will apply without prompts; run 'sb auto-commit off' to disable)\n");
+        printf("sandboxshell: auto-commit enabled ('sbx commit' will apply without prompts; run 'sbx auto-commit off' to disable)\n");
     } else {
         // Scrub SANDBOX_PASSWORD from environment even when --auto-commit is not used
         unsetenv("SANDBOX_PASSWORD");
@@ -4731,36 +5475,36 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "unset");
         Autocomplete_add(g_autocomplete, "exit");
         Autocomplete_add(g_autocomplete, "help");
-        Autocomplete_add(g_autocomplete, "sb");
-        Autocomplete_add(g_autocomplete, "sb help");
-        Autocomplete_add(g_autocomplete, "sb status");
-        Autocomplete_add(g_autocomplete, "sb status --path");
-        Autocomplete_add(g_autocomplete, "sb status --name");
-        Autocomplete_add(g_autocomplete, "sb status --pattern");
-        Autocomplete_add(g_autocomplete, "sb status --status");
-        Autocomplete_add(g_autocomplete, "sb status --sort");
-        Autocomplete_add(g_autocomplete, "sb commit");
-        Autocomplete_add(g_autocomplete, "sb commit --top");
-        Autocomplete_add(g_autocomplete, "sb commit --end");
-        Autocomplete_add(g_autocomplete, "sb commit --words");
-        Autocomplete_add(g_autocomplete, "sb commit --replace");
-        Autocomplete_add(g_autocomplete, "sb commit --markers");
-        Autocomplete_add(g_autocomplete, "sb commit --path");
-        Autocomplete_add(g_autocomplete, "sb commit --name");
-        Autocomplete_add(g_autocomplete, "sb commit --pattern");
-        Autocomplete_add(g_autocomplete, "sb commit --sort");
-        Autocomplete_add(g_autocomplete, "sb rollback");
-        Autocomplete_add(g_autocomplete, "sb rollback -i");
-        Autocomplete_add(g_autocomplete, "sb rollback -f");
-        Autocomplete_add(g_autocomplete, "sb rollback --path");
-        Autocomplete_add(g_autocomplete, "sb rollback --name");
-        Autocomplete_add(g_autocomplete, "sb rollback --pattern");
-        Autocomplete_add(g_autocomplete, "sb rollback --sort");
-        Autocomplete_add(g_autocomplete, "sb savepoint");
-        Autocomplete_add(g_autocomplete, "sb auto-commit");
-        Autocomplete_add(g_autocomplete, "sb auto-commit on");
-        Autocomplete_add(g_autocomplete, "sb auto-commit off");
-        Autocomplete_add(g_autocomplete, "sb auto-commit status");
+        Autocomplete_add(g_autocomplete, "sbx");
+        Autocomplete_add(g_autocomplete, "sbx help");
+        Autocomplete_add(g_autocomplete, "sbx status");
+        Autocomplete_add(g_autocomplete, "sbx status --path");
+        Autocomplete_add(g_autocomplete, "sbx status --name");
+        Autocomplete_add(g_autocomplete, "sbx status --pattern");
+        Autocomplete_add(g_autocomplete, "sbx status --status");
+        Autocomplete_add(g_autocomplete, "sbx status --sort");
+        Autocomplete_add(g_autocomplete, "sbx commit");
+        Autocomplete_add(g_autocomplete, "sbx commit --top");
+        Autocomplete_add(g_autocomplete, "sbx commit --end");
+        Autocomplete_add(g_autocomplete, "sbx commit --words");
+        Autocomplete_add(g_autocomplete, "sbx commit --replace");
+        Autocomplete_add(g_autocomplete, "sbx commit --markers");
+        Autocomplete_add(g_autocomplete, "sbx commit --path");
+        Autocomplete_add(g_autocomplete, "sbx commit --name");
+        Autocomplete_add(g_autocomplete, "sbx commit --pattern");
+        Autocomplete_add(g_autocomplete, "sbx commit --sort");
+        Autocomplete_add(g_autocomplete, "sbx rollback");
+        Autocomplete_add(g_autocomplete, "sbx rollback -i");
+        Autocomplete_add(g_autocomplete, "sbx rollback -f");
+        Autocomplete_add(g_autocomplete, "sbx rollback --path");
+        Autocomplete_add(g_autocomplete, "sbx rollback --name");
+        Autocomplete_add(g_autocomplete, "sbx rollback --pattern");
+        Autocomplete_add(g_autocomplete, "sbx rollback --sort");
+        Autocomplete_add(g_autocomplete, "sbx savepoint");
+        Autocomplete_add(g_autocomplete, "sbx auto-commit");
+        Autocomplete_add(g_autocomplete, "sbx auto-commit on");
+        Autocomplete_add(g_autocomplete, "sbx auto-commit off");
+        Autocomplete_add(g_autocomplete, "sbx auto-commit status");
         // Seed trie from system shell histories (bash/zsh/fish)
         history_load_system(g_autocomplete);
     }
@@ -4768,7 +5512,13 @@ int main(int argc, char **argv) {
     // Persistent history
     history_load();
 
-    // Signal handling (sigaction without SA_RESTART so read() returns EINTR)
+    // Signal handling: ignore job-control stop signals in the shell itself so
+    // tcsetpgrp() and ^Z never suspend sandboxshell; restore SIG_DFL in children.
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGTTIN, SIG_IGN);
+    signal(SIGTTOU, SIG_IGN);
+
+    // sigaction without SA_RESTART so read()/waitpid() return EINTR cleanly
     struct sigaction sa = {0};
     sa.sa_handler = handle_sigint;
     sigemptyset(&sa.sa_mask);
@@ -4882,6 +5632,13 @@ int main(int argc, char **argv) {
                     builtin_savepoint(sb.args);
                 }
                 break;
+            case SB_CMD_SNAPSHOT:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("snapshot");
+                } else {
+                    builtin_snapshot(sb.args);
+                }
+                break;
             case SB_CMD_AUTOCOMMIT:
                 if (cli_args_want_help(sb.args)) {
                     cli_print_sb_help("auto-commit");
@@ -4890,7 +5647,7 @@ int main(int argc, char **argv) {
                 }
                 break;
             case SB_CMD_UNKNOWN:
-                fprintf(stderr, "sb: unknown command '%s'. Run 'sb help' for available commands.\n", sb.subcmd);
+                fprintf(stderr, "sbx: unknown command '%s'. Run 'sbx help' for available commands.\n", sb.subcmd);
                 break;
             case SB_CMD_NONE:
             default:
@@ -4961,15 +5718,20 @@ int main(int argc, char **argv) {
                                 fallback = true;
                             }
 
-                            // 2. Check OverlayFS upper directory: <sandbox_root>/upper<virt_target>
+                            // 2. Check OverlayFS upper directories: upper_snap, upper, lower_snap
                             if (!fallback) {
-                                char upper_target[12288];
-                                snprintf(upper_target, sizeof(upper_target), "%s/upper%s", Sandbox_get_root(g_sandbox), virt_target);
-                                if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
-                                    chdir(upper_target) == 0) {
-                                    g_in_sandbox_dir = true;
-                                    populate_sandbox_mirror();
-                                    fallback = true;
+                                static const char *const sub_roots[] = {"/upper_snap", "/upper", "/lower_snap"};
+                                for (size_t si = 0; si < sizeof(sub_roots) / sizeof(sub_roots[0]); ++si) {
+                                    char upper_target[12288];
+                                    snprintf(upper_target, sizeof(upper_target), "%s%s%s",
+                                             Sandbox_get_root(g_sandbox), sub_roots[si], virt_target);
+                                    if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+                                        chdir(upper_target) == 0) {
+                                        g_in_sandbox_dir = true;
+                                        populate_sandbox_mirror();
+                                        fallback = true;
+                                        break;
+                                    }
                                 }
                             }
 
@@ -5108,6 +5870,8 @@ int main(int argc, char **argv) {
         }
         Sandbox_destroy(g_sandbox);
     }
+    Sandbox_release_session_lock(g_session_lock_fd);
+    g_session_lock_fd = -1;
 
     return g_terminate_sig != 0 ? 128 + (int)g_terminate_sig : 0;
 }

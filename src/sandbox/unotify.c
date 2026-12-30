@@ -24,6 +24,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #ifndef OVERLAYFS_SUPER_MAGIC
@@ -367,12 +368,12 @@ static bool copy_up_overlay_reg_fd(int src_fd, const struct stat *st) {
     return ok;
 }
 
-/* Copy-up a 0-byte regular file owned by overflow_uid when O_RDONLY fails with
- * EACCES (e.g. mode 0640 root:root lock files like /var/lib/dpkg/lock-frontend).
- * Strictly limited to 0-byte files on OverlayFS so unreadable non-empty files
- * (e.g. /etc/shadow) are never touched. */
-static bool copy_up_empty_overlay_path_fd(int path_fd, const struct stat *st) {
-    if (!st || !S_ISREG(st->st_mode) || st->st_size != 0) {
+/* Synthesize a writable upper copy on OverlayFS when O_RDONLY fails with
+ * EACCES on an overflow_uid file. Strictly limited to 0-byte lock files
+ * (e.g. /var/lib/dpkg/lock-frontend) and root-only log files under /var/log/
+ * (e.g. Ubuntu's 0640 /var/log/apt/term.log, tagged append_only for commit). */
+static bool copy_up_unreadable_overlay_path_fd(int path_fd, const struct stat *st) {
+    if (!st || !S_ISREG(st->st_mode)) {
         return false;
     }
     if (!fd_is_virtual_fs(path_fd, true)) {
@@ -387,6 +388,10 @@ static bool copy_up_empty_overlay_path_fd(int path_fd, const struct stat *st) {
     }
     real_path[rl] = '\0';
     if (real_path[0] != '/') {
+        return false;
+    }
+    bool is_var_log = strncmp(real_path, "/var/log/", 9) == 0;
+    if (st->st_size != 0 && !is_var_log) {
         return false;
     }
     constexpr size_t deleted_len = 10; /* " (deleted)" */
@@ -427,6 +432,9 @@ static bool copy_up_empty_overlay_path_fd(int path_fd, const struct stat *st) {
     }
 
     fchmod(dst_fd, (st->st_mode & 07777) | 0600);
+    if (st->st_size > 0 && is_var_log) {
+        fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
+    }
     struct timespec ts[2] = {st->st_atim, st->st_mtim};
     futimens(dst_fd, ts);
     bool ok = close(dst_fd) == 0;
@@ -475,13 +483,12 @@ static void maybe_copy_up_path(int base_fd, const char *rel_path, bool follow_li
             copy_up_overlay_reg_fd(src_fd, &st2);
         }
         close(src_fd);
-    } else if (errno == EACCES && st.st_size == 0) {
+    } else if (errno == EACCES) {
         int path_fd = openat(base_fd, rel_path, O_PATH | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW));
         if (path_fd >= 0) {
             struct stat st2;
-            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) &&
-                st2.st_uid == g_overflow_uid && st2.st_size == 0) {
-                copy_up_empty_overlay_path_fd(path_fd, &st2);
+            if (fstat(path_fd, &st2) == 0 && S_ISREG(st2.st_mode) && st2.st_uid == g_overflow_uid) {
+                copy_up_unreadable_overlay_path_fd(path_fd, &st2);
             }
             close(path_fd);
         }
