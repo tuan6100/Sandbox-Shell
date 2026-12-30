@@ -71,7 +71,7 @@ Tokenizer Tokenizer_new(const char *input);
 /**
  * @brief Extract and return the next lexical token from the input stream.
  * @param tokenizer Pointer to active Tokenizer state.
- * @return Extracted Token.
+ * @return Extracted Token (caller owns `value` and must free() it if non-NULL).
  */
 Token Tokenizer_next(Tokenizer *tokenizer);
 

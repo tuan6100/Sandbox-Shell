@@ -34,6 +34,7 @@ typedef struct {
     int strict_mode; // 1 if --strict/--untrusted/-s was passed, 0 otherwise
     int show_help; // 1 if --help/-h was passed, 0 otherwise
     int show_version; // 1 if --version/-v/-V was passed, 0 otherwise
+    int has_error; // 1 if an unknown option or missing option value was encountered, 0 otherwise
 } CliArgs;
 
 /**
@@ -88,8 +89,11 @@ typedef enum {
 
 /**
  * @brief Parse startup command-line arguments passed to main().
- * Unknown flags and missing option values are ignored safely without aborting.
- * @return Populated CliArgs structure with parsed flags and paths.
+ *        Unknown options or missing option values print an error with a `--help`
+ *        hint to stderr and set `has_error = 1`.
+ * @param argc Argument count from main().
+ * @param argv Argument vector from main() (borrowed pointers stored in returned CliArgs).
+ * @return Populated CliArgs structure with parsed flags, paths, and error state.
  */
 CliArgs cli_args_parse(int argc, char **argv);
 

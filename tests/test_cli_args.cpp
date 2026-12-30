@@ -32,24 +32,33 @@ namespace cli_args_parse_test {
         EXPECT_EQ(parsed.args.strict_mode, 0);
         EXPECT_EQ(parsed.args.show_help, 0);
         EXPECT_EQ(parsed.args.show_version, 0);
+        EXPECT_EQ(parsed.args.has_error, 0);
     }
 
     TEST(cli_args_parse, ParsesAllowWriteSingleMultipleAndMissingArg) {
         ParsedCli long_p({"sandboxshell", "--allow-write", "/tmp"});
+        EXPECT_EQ(long_p.args.has_error, 0);
         ASSERT_EQ(long_p.args.allowed_write_count, 1);
         EXPECT_STREQ(long_p.args.allowed_write_paths[0], "/tmp");
 
         ParsedCli multi_p({"sandboxshell", "-aw", "/tmp", "--allow-write", "/var/log"});
+        EXPECT_EQ(multi_p.args.has_error, 0);
         ASSERT_EQ(multi_p.args.allowed_write_count, 2);
         EXPECT_STREQ(multi_p.args.allowed_write_paths[0], "/tmp");
         EXPECT_STREQ(multi_p.args.allowed_write_paths[1], "/var/log");
 
+        testing::internal::CaptureStderr();
         ParsedCli missing_p({"sandboxshell", "--allow-write"});
+        std::string err = testing::internal::GetCapturedStderr();
         EXPECT_EQ(missing_p.args.allowed_write_count, 0);
+        EXPECT_EQ(missing_p.args.has_error, 1);
+        EXPECT_NE(err.find("requires a path argument"), std::string::npos);
+        EXPECT_NE(err.find("--help"), std::string::npos);
     }
 
     TEST(cli_args_parse, ParsesWorkspaceAutoCommitStrictHelpAndVersionFlags) {
         ParsedCli combined({"sandboxshell", "-ws", "/tmp/ws", "-aw", "/var/log", "-ac", "--strict", "-h", "-V"});
+        EXPECT_EQ(combined.args.has_error, 0);
         ASSERT_NE(combined.args.workspace_path, nullptr);
         EXPECT_STREQ(combined.args.workspace_path, "/tmp/ws");
         ASSERT_EQ(combined.args.allowed_write_count, 1);
@@ -63,15 +72,34 @@ namespace cli_args_parse_test {
         EXPECT_EQ(ParsedCli({"sandboxshell", "--version"}).args.show_version, 1);
         EXPECT_EQ(ParsedCli({"sandboxshell", "-v"}).args.show_version, 1);
         EXPECT_EQ(ParsedCli({"sandboxshell", "--help"}).args.show_help, 1);
-        EXPECT_EQ(ParsedCli({"sandboxshell", "--workspace"}).args.workspace_path, nullptr);
+
+        testing::internal::CaptureStderr();
+        ParsedCli missing_ws({"sandboxshell", "--workspace"});
+        std::string err = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(missing_ws.args.workspace_path, nullptr);
+        EXPECT_EQ(missing_ws.args.has_error, 1);
+        EXPECT_NE(err.find("requires a directory argument"), std::string::npos);
+        EXPECT_NE(err.find("--help"), std::string::npos);
     }
 
-    TEST(cli_args_parse, IgnoresUnknownFlagsSafely) {
-        ParsedCli parsed({"sandboxshell", "--unknown-option", "--also-unknown", "value"});
+    TEST(cli_args_parse, ReportsUnknownFlagsWithHelpHintAndSetsError) {
+        testing::internal::CaptureStderr();
+        ParsedCli parsed({"sandboxshell", "--unknown-option", "--also-unknown"});
+        std::string err = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(parsed.args.has_error, 1);
         EXPECT_EQ(parsed.args.allowed_write_count, 0);
         EXPECT_EQ(parsed.args.auto_commit, 0);
         EXPECT_EQ(parsed.args.show_help, 0);
         EXPECT_EQ(parsed.args.show_version, 0);
+        EXPECT_NE(err.find("Unknown option '--unknown-option'"), std::string::npos);
+        EXPECT_NE(err.find("Try 'sandboxshell --help'"), std::string::npos);
+
+        testing::internal::CaptureStderr();
+        ParsedCli bad_short({"sandboxshell", "-z"});
+        std::string err_short = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(bad_short.args.has_error, 1);
+        EXPECT_NE(err_short.find("Unknown option '-z'"), std::string::npos);
+        EXPECT_NE(err_short.find("--help"), std::string::npos);
     }
 
 } // namespace cli_args_parse_test

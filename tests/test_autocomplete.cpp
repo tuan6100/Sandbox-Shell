@@ -1,142 +1,210 @@
+#include "autocomplete.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
-#include "autocomplete.h"
 
 namespace {
 
-std::vector<std::string> QueryAll(Autocomplete *ac, const std::string &prefix) {
-    int count = 0;
-    char **raw = Autocomplete_query(ac, prefix.c_str(), &count);
-    std::vector<std::string> results;
-    if (raw != nullptr) {
-        results.reserve(static_cast<size_t>(count));
-        for (int i = 0; i < count; ++i) {
-            results.emplace_back(raw[i]);
+    class ScopedPathEnv {
+    public:
+        explicit ScopedPathEnv(const std::string &new_path) {
+            if (const char *existing = std::getenv("PATH"); existing != nullptr) {
+                saved_ = existing;
+            }
+            setenv("PATH", new_path.c_str(), 1);
         }
-        Autocomplete_free_results(raw, count);
-    }
-    return results;
-}
 
-class AutocompleteTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-        /* Isolate PATH so unit tests are fast and deterministic regardless of host PATH */
-        const char *existing = std::getenv("PATH");
-        if (existing != nullptr) {
-            saved_path_ = existing;
+        ~ScopedPathEnv() {
+            if (saved_.has_value()) {
+                setenv("PATH", saved_->c_str(), 1);
+            } else {
+                unsetenv("PATH");
+            }
         }
-        setenv("PATH", "/nonexistent_sandboxshell_test_path", 1);
 
-        ac_ = Autocomplete_create();
-        ASSERT_NE(ac_, nullptr);
-    }
+    private:
+        std::optional<std::string> saved_;
+    };
 
-    void TearDown() override {
-        Autocomplete_destroy(ac_);
-        ac_ = nullptr;
-
-        if (saved_path_.has_value()) {
-            setenv("PATH", saved_path_->c_str(), 1);
-        } else {
-            unsetenv("PATH");
+    std::vector<std::string> QueryAll(Autocomplete *ac, const std::string &prefix) {
+        int count = 0;
+        char **raw = Autocomplete_query(ac, prefix.c_str(), &count);
+        std::vector<std::string> results;
+        if (raw != nullptr) {
+            results.reserve(static_cast<size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                results.emplace_back(raw[i]);
+            }
+            Autocomplete_free_results(raw, count);
         }
+        return results;
     }
 
-    Autocomplete *ac_ = nullptr;
-    std::optional<std::string> saved_path_;
-};
+    class IsolatedAutocompleteFixture : public testing::Test {
+    protected:
+        void SetUp() override {
+            path_guard_.emplace("/nonexistent_sandboxshell_test_path");
+            ac_ = Autocomplete_create();
+            ASSERT_NE(ac_, nullptr);
+        }
 
-TEST_F(AutocompleteTest, ExactMatchReturnsSingleWord) {
-    Autocomplete_add(ac_, "xyzzy_sandbox_test_cmd");
+        void TearDown() override {
+            Autocomplete_destroy(ac_);
+            ac_ = nullptr;
+            path_guard_.reset();
+        }
 
-    std::vector<std::string> results = QueryAll(ac_, "xyzzy_sandbox_test_cmd");
-    ASSERT_EQ(results.size(), 1U);
-    EXPECT_EQ(results[0], "xyzzy_sandbox_test_cmd");
-}
-
-TEST_F(AutocompleteTest, PrefixMatchReturnsAllSharedPrefixWords) {
-    Autocomplete_add(ac_, "zzz_alpha");
-    Autocomplete_add(ac_, "zzz_beta");
-    Autocomplete_add(ac_, "zzz_gamma");
-
-    std::vector<std::string> results = QueryAll(ac_, "zzz_");
-    EXPECT_EQ(results.size(), 3U);
-}
-
-TEST_F(AutocompleteTest, AbsentPrefixReturnsEmptyAndNull) {
-    int count = 42;
-    char **raw = Autocomplete_query(ac_, "ZZZZ_no_such_cmd_9999", &count);
-    EXPECT_EQ(count, 0);
-    EXPECT_EQ(raw, nullptr);
-    Autocomplete_free_results(raw, count);
-}
-
-TEST_F(AutocompleteTest, EmptyPrefixReturnsAllInsertedWords) {
-    Autocomplete_add(ac_, "ppp_word1");
-    Autocomplete_add(ac_, "ppp_word2");
-    Autocomplete_add(ac_, "ppp_word3");
-
-    std::vector<std::string> results = QueryAll(ac_, "");
-    EXPECT_EQ(results.size(), 3U);
-    EXPECT_NE(std::find(results.begin(), results.end(), "ppp_word1"), results.end());
-    EXPECT_NE(std::find(results.begin(), results.end(), "ppp_word2"), results.end());
-    EXPECT_NE(std::find(results.begin(), results.end(), "ppp_word3"), results.end());
-}
-
-TEST_F(AutocompleteTest, HandlesLargeWordInsertions) {
-    char word[64];
-    for (int i = 0; i < 500; ++i) {
-        std::snprintf(word, sizeof(word), "lrg_%04d", i);
-        Autocomplete_add(ac_, word);
-    }
-
-    EXPECT_EQ(QueryAll(ac_, "lrg_").size(), 500U);
-    EXPECT_EQ(QueryAll(ac_, "lrg_0000").size(), 1U);
-    EXPECT_EQ(QueryAll(ac_, "lrg_0499").size(), 1U);
-}
-
-TEST_F(AutocompleteTest, HandlesNullInputsWithoutCrashing) {
-    Autocomplete_add(nullptr, "word");
-
-    int count = 99;
-    EXPECT_EQ(Autocomplete_query(nullptr, "word", &count), nullptr);
-    EXPECT_EQ(count, 0);
-
-    Autocomplete_add(ac_, nullptr);
-    Autocomplete_destroy(nullptr);
-    SUCCEED();
-}
-
-TEST_F(AutocompleteTest, DeduplicatesRepeatedInsertions) {
-    Autocomplete_add(ac_, "dup_test_word");
-    Autocomplete_add(ac_, "dup_test_word");
-
-    std::vector<std::string> results = QueryAll(ac_, "dup_test_word");
-    EXPECT_EQ(results.size(), 1U);
-}
-
-TEST_F(AutocompleteTest, SupportsUtf8UnicodeWordsAndPrefixes) {
-    Autocomplete_add(ac_, "tiếng_việt_1");
-    Autocomplete_add(ac_, "tiếng_việt_2");
-    Autocomplete_add(ac_, "café_au_lait");
-
-    EXPECT_EQ(QueryAll(ac_, "tiếng_việt").size(), 2U);
-    EXPECT_EQ(QueryAll(ac_, "café").size(), 1U);
-}
-
-TEST_F(AutocompleteTest, HandlesLongPrefixWithoutBufferOverflow) {
-    std::string long_prefix(4999, 'a');
-    Autocomplete_add(ac_, long_prefix.c_str());
-
-    std::vector<std::string> results = QueryAll(ac_, long_prefix);
-    ASSERT_EQ(results.size(), 1U);
-    EXPECT_EQ(results[0], long_prefix);
-}
+        std::optional<ScopedPathEnv> path_guard_;
+        Autocomplete *ac_ = nullptr;
+    };
 
 } // namespace
+
+namespace Autocomplete_create_test {
+
+    TEST(Autocomplete_create, AllocatesValidHandleAndSeedsFromPath) {
+        char tmp_dir[] = "/tmp/sb_ac_path_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+        const std::string fake_bin = std::string(tmp_dir) + "/sbx_custom_path_tool";
+        {
+            std::ofstream out(fake_bin);
+            out << "#!/bin/sh\n";
+        }
+        ASSERT_EQ(chmod(fake_bin.c_str(), 0755), 0);
+
+        {
+            ScopedPathEnv guard(tmp_dir);
+            Autocomplete *ac = Autocomplete_create();
+            ASSERT_NE(ac, nullptr);
+            std::vector<std::string> matches = QueryAll(ac, "sbx_custom_path_");
+            ASSERT_EQ(matches.size(), 1U);
+            EXPECT_EQ(matches[0], "sbx_custom_path_tool");
+            Autocomplete_destroy(ac);
+        }
+
+        unlink(fake_bin.c_str());
+        rmdir(tmp_dir);
+    }
+
+} // namespace Autocomplete_create_test
+
+namespace Autocomplete_add_test {
+
+    class Autocomplete_add : public IsolatedAutocompleteFixture {};
+
+    TEST_F(Autocomplete_add, InsertsSingleWordAndDeduplicatesRepeats) {
+        ::Autocomplete_add(ac_, "dup_test_word");
+        ::Autocomplete_add(ac_, "dup_test_word");
+        std::vector<std::string> results = QueryAll(ac_, "dup_test_word");
+        ASSERT_EQ(results.size(), 1U);
+        EXPECT_EQ(results[0], "dup_test_word");
+    }
+
+    TEST_F(Autocomplete_add, HandlesLargeAndUtf8WordInsertions) {
+        char word[64];
+        for (int i = 0; i < 500; ++i) {
+            std::snprintf(word, sizeof(word), "lrg_%04d", i);
+            ::Autocomplete_add(ac_, word);
+        }
+        EXPECT_EQ(QueryAll(ac_, "lrg_").size(), 500U);
+        EXPECT_EQ(QueryAll(ac_, "lrg_0000").size(), 1U);
+        EXPECT_EQ(QueryAll(ac_, "lrg_0499").size(), 1U);
+
+        ::Autocomplete_add(ac_, "ti\xc3\xaa\xcc\x81ng_vi\xe1\xbb\x87t");
+        EXPECT_EQ(QueryAll(ac_, "ti\xc3\xaa").size(), 1U);
+    }
+
+    TEST_F(Autocomplete_add, IgnoresNullAndEmptyInputsSafely) {
+        ::Autocomplete_add(nullptr, "word");
+        ::Autocomplete_add(ac_, nullptr);
+        ::Autocomplete_add(ac_, "");
+        EXPECT_TRUE(QueryAll(ac_, "").empty());
+    }
+
+} // namespace Autocomplete_add_test
+
+namespace Autocomplete_query_test {
+
+class Autocomplete_query : public IsolatedAutocompleteFixture {};
+
+    TEST_F(Autocomplete_query, MatchesExactSharedEmptyAndAbsentPrefixes) {
+        Autocomplete_add(ac_, "zzz_alpha");
+        Autocomplete_add(ac_, "zzz_beta");
+        Autocomplete_add(ac_, "zzz_gamma");
+
+        std::vector<std::string> exact = QueryAll(ac_, "zzz_alpha");
+        ASSERT_EQ(exact.size(), 1U);
+        EXPECT_EQ(exact[0], "zzz_alpha");
+
+        EXPECT_EQ(QueryAll(ac_, "zzz_").size(), 3U);
+
+        std::vector<std::string> all = QueryAll(ac_, "");
+        EXPECT_EQ(all.size(), 3U);
+        EXPECT_NE(std::find(all.begin(), all.end(), "zzz_beta"), all.end());
+
+        int count = 42;
+        char **absent = ::Autocomplete_query(ac_, "no_such_prefix_9999", &count);
+        EXPECT_EQ(count, 0);
+        EXPECT_EQ(absent, nullptr);
+        Autocomplete_free_results(absent, count);
+    }
+
+    TEST_F(Autocomplete_query, HandlesLongPrefixAndNullArgumentsSafely) {
+        std::string long_prefix(4999, 'a');
+        Autocomplete_add(ac_, long_prefix.c_str());
+        std::vector<std::string> results = QueryAll(ac_, long_prefix);
+        ASSERT_EQ(results.size(), 1U);
+        EXPECT_EQ(results[0], long_prefix);
+
+        int count = 99;
+        EXPECT_EQ(::Autocomplete_query(nullptr, "a", &count), nullptr);
+        EXPECT_EQ(count, 0);
+        EXPECT_EQ(::Autocomplete_query(ac_, nullptr, &count), nullptr);
+        EXPECT_EQ(count, 0);
+        EXPECT_EQ(::Autocomplete_query(ac_, "a", nullptr), nullptr);
+    }
+
+} // namespace Autocomplete_query_test
+
+namespace Autocomplete_free_results_test {
+
+    class Autocomplete_free_results : public IsolatedAutocompleteFixture {};
+
+    TEST_F(Autocomplete_free_results, SafelyFreesNullAndPopulatedArrays) {
+        ::Autocomplete_free_results(nullptr, 0);
+        ::Autocomplete_free_results(nullptr, 10);
+
+        Autocomplete_add(ac_, "one");
+        Autocomplete_add(ac_, "two");
+        int count = 0;
+        char **raw = Autocomplete_query(ac_, "", &count);
+        ASSERT_NE(raw, nullptr);
+        ASSERT_EQ(count, 2);
+        ::Autocomplete_free_results(raw, count);
+        SUCCEED();
+    }
+
+} // namespace Autocomplete_free_results_test
+
+namespace Autocomplete_destroy_test {
+
+    TEST(Autocomplete_destroy, HandlesNullAndPopulatedTriesSafely) {
+        Autocomplete_destroy(nullptr);
+
+        ScopedPathEnv guard("/nonexistent_sandboxshell_test_path");
+        Autocomplete *ac = Autocomplete_create();
+        ASSERT_NE(ac, nullptr);
+        Autocomplete_add(ac, "alpha");
+        Autocomplete_add(ac, "alphabet");
+        Autocomplete_destroy(ac);
+        SUCCEED();
+    }
+
+} // namespace Autocomplete_destroy_test

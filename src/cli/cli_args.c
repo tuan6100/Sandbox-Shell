@@ -32,13 +32,22 @@ CliArgs cli_args_parse(int argc, char **argv) {
     args.strict_mode = 0;
     args.show_help = 0;
     args.show_version = 0;
+    args.has_error = 0;
+
+    const char *prog = (argc > 0 && argv && argv[0] && argv[0][0] != '\0') ? argv[0] : "sandboxshell";
 
     for (int i = 1; i < argc; ++i) {
+        if (!argv || !argv[i]) {
+            continue;
+        }
         if (strcmp(argv[i], "--allow-write") == 0 || strcmp(argv[i], "-aw") == 0) {
             if (i + 1 < argc && args.allowed_write_count < CLI_MAX_ALLOW_WRITE) {
                 args.allowed_write_paths[args.allowed_write_count++] = argv[++i];
             } else {
-                fprintf(stderr, "sandbox: %s requires a path argument\n", argv[i]);
+                fprintf(stderr, "%s: %s requires a path argument\n", prog, argv[i]);
+                fprintf(stderr, "Try '%s --help' for more information.\n", prog);
+                args.has_error = 1;
+                break;
             }
         } else if (strcmp(argv[i], "--auto-commit") == 0 || strcmp(argv[i], "-ac") == 0) {
             args.auto_commit = 1;
@@ -46,7 +55,10 @@ CliArgs cli_args_parse(int argc, char **argv) {
             if (i + 1 < argc) {
                 args.workspace_path = argv[++i];
             } else {
-                fprintf(stderr, "sandbox: %s requires a directory argument\n", argv[i]);
+                fprintf(stderr, "%s: %s requires a directory argument\n", prog, argv[i]);
+                fprintf(stderr, "Try '%s --help' for more information.\n", prog);
+                args.has_error = 1;
+                break;
             }
         } else if (strcmp(argv[i], "--strict") == 0 || strcmp(argv[i], "--untrusted") == 0 || strcmp(argv[i], "-s") == 0) {
             args.strict_mode = 1;
@@ -54,6 +66,11 @@ CliArgs cli_args_parse(int argc, char **argv) {
             args.show_version = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             args.show_help = 1;
+        } else {
+            fprintf(stderr, "%s: Unknown option '%s'\n", prog, argv[i]);
+            fprintf(stderr, "Try '%s --help' for more information.\n", prog);
+            args.has_error = 1;
+            break;
         }
     }
     return args;
