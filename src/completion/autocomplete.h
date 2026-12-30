@@ -3,7 +3,8 @@
 
 
 /**
- * Trie-Based Autocomplete Engine
+ * @file autocomplete.h
+ * @brief Trie-Based Autocomplete Engine
  *
  * This module implements a Radix / Prefix Tree (Trie) tailored for fast
  * interactive Tab-completion in SandboxShell.

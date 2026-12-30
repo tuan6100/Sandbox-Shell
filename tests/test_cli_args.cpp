@@ -67,8 +67,7 @@ namespace cli_args_parse_test {
         EXPECT_EQ(combined.args.show_help, 1);
         EXPECT_EQ(combined.args.show_version, 1);
 
-        EXPECT_EQ(ParsedCli({"sandboxshell", "--untrusted"}).args.strict_mode, 1);
-        EXPECT_EQ(ParsedCli({"sandboxshell", "-s"}).args.strict_mode, 1);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-st"}).args.strict_mode, 1);
         EXPECT_EQ(ParsedCli({"sandboxshell", "--version"}).args.show_version, 1);
         EXPECT_EQ(ParsedCli({"sandboxshell", "-v"}).args.show_version, 1);
         EXPECT_EQ(ParsedCli({"sandboxshell", "--help"}).args.show_help, 1);
@@ -100,6 +99,62 @@ namespace cli_args_parse_test {
         EXPECT_EQ(bad_short.args.has_error, 1);
         EXPECT_NE(err_short.find("Unknown option '-z'"), std::string::npos);
         EXPECT_NE(err_short.find("--help"), std::string::npos);
+    }
+
+    TEST(cli_args_parse, ParsesSnapshotIsolationFlagsAndValidatesErrors) {
+        ParsedCli defaults({"sandboxshell"});
+        EXPECT_EQ(defaults.args.isolation, SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(defaults.args.exclusive_session, 0);
+        EXPECT_EQ(defaults.args.snapshot_path_count, 0);
+        EXPECT_EQ(defaults.args.snapshot_max_mb, CLI_DEFAULT_SNAPSHOT_MAX_MB);
+
+        ParsedCli rr({"sandboxshell", "-i", "repeatable-read", "--snapshot-path", "/tmp/a", "-sp", "/tmp/b", "--snapshot-budget", "128"});
+        EXPECT_EQ(rr.args.has_error, 0);
+        EXPECT_EQ(rr.args.isolation, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(rr.args.exclusive_session, 0);
+        ASSERT_EQ(rr.args.snapshot_path_count, 2);
+        EXPECT_STREQ(rr.args.snapshot_paths[0], "/tmp/a");
+        EXPECT_STREQ(rr.args.snapshot_paths[1], "/tmp/b");
+        EXPECT_EQ(rr.args.snapshot_max_mb, 128);
+
+        EXPECT_EQ(ParsedCli({"sandboxshell", "--isolation", "repeatable-read"}).args.isolation, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-i", "rr"}).args.isolation, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "--isolation=repeatable-read"}).args.isolation, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-sp", "/tmp/a"}).args.isolation, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "--isolation=read-committed"}).args.isolation, SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-i", "rc"}).args.isolation, SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-sb", "0"}).args.snapshot_max_mb, 0);
+        EXPECT_EQ(ParsedCli({"sandboxshell", "--snapshot-budget=256"}).args.snapshot_max_mb, 256);
+
+        ParsedCli ser({"sandboxshell", "-i", "serializable"});
+        EXPECT_EQ(ser.args.has_error, 0);
+        EXPECT_EQ(ser.args.isolation, SB_ISOLATION_SERIALIZABLE);
+        EXPECT_EQ(ser.args.exclusive_session, 1);
+
+        ParsedCli excl({"sandboxshell", "--exclusive"});
+        EXPECT_EQ(excl.args.has_error, 0);
+        EXPECT_EQ(excl.args.exclusive_session, 1);
+        EXPECT_EQ(excl.args.isolation, SB_ISOLATION_READ_COMMITTED);
+
+        EXPECT_EQ(ParsedCli({"sandboxshell", "-ex"}).args.exclusive_session, 1);
+
+        testing::internal::CaptureStderr();
+        ParsedCli bad_iso({"sandboxshell", "--isolation", "snapshot"});
+        std::string err1 = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(bad_iso.args.has_error, 1);
+        EXPECT_NE(err1.find("--help"), std::string::npos);
+
+        testing::internal::CaptureStderr();
+        ParsedCli bad_mb({"sandboxshell", "--snapshot-budget", "-5"});
+        std::string err2 = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(bad_mb.args.has_error, 1);
+        EXPECT_NE(err2.find("--help"), std::string::npos);
+
+        testing::internal::CaptureStderr();
+        ParsedCli missing_sp({"sandboxshell", "--snapshot-path"});
+        std::string err3 = testing::internal::GetCapturedStderr();
+        EXPECT_EQ(missing_sp.args.has_error, 1);
+        EXPECT_NE(err3.find("--help"), std::string::npos);
     }
 
 } // namespace cli_args_parse_test
@@ -166,6 +221,11 @@ namespace cli_parse_sb_command_test {
         EXPECT_EQ(sp_cmd.kind, SB_CMD_SAVEPOINT);
         EXPECT_STREQ(sp_cmd.args, "v1");
 
+        SbCommand snap_cmd = cli_parse_sb_command("sbx snapshot refresh");
+        EXPECT_EQ(snap_cmd.kind, SB_CMD_SNAPSHOT);
+        EXPECT_STREQ(snap_cmd.args, "refresh");
+        EXPECT_EQ(cli_parse_sb_command("sbx snap status").kind, SB_CMD_SNAPSHOT);
+
         EXPECT_EQ(cli_parse_sb_command("sbx auto-commit off").kind, SB_CMD_AUTOCOMMIT);
         EXPECT_EQ(cli_parse_sb_command("sbx autocommit status").kind, SB_CMD_AUTOCOMMIT);
         EXPECT_EQ(cli_parse_sb_command("sbx -ac on").kind, SB_CMD_AUTOCOMMIT);
@@ -211,9 +271,10 @@ namespace cli_print_sb_help_test {
         EXPECT_NE(overview.find("sbx commit"), std::string::npos);
         EXPECT_NE(overview.find("sbx rollback"), std::string::npos);
         EXPECT_NE(overview.find("sbx savepoint"), std::string::npos);
+        EXPECT_NE(overview.find("sbx snapshot"), std::string::npos);
         EXPECT_NE(overview.find("sbx auto-commit"), std::string::npos);
 
-        for (const char *topic : {"status", "commit", "rollback", "savepoint", "auto-commit"}) {
+        for (const char *topic : {"status", "commit", "rollback", "savepoint", "snapshot", "auto-commit"}) {
             testing::internal::CaptureStdout();
             cli_print_sb_help(topic);
             std::string out = testing::internal::GetCapturedStdout();

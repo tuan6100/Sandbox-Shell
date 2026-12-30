@@ -1,5 +1,5 @@
 /*
- * Originally based on kerang (https://github.com/secona/kerang),
+ * Originally based on kerang (https:///<github.com/secona/kerang),
  * licensed under the Apache License, Version 2.0.
  * Modified by Tuan Anh Ho (2026) for SandboxShell.
  */
@@ -8,7 +8,9 @@
 #define SANDBOX_PARSER_PARSER_H_
 
 /**
- * Command Grammar Parser for SandboxShell
+ * @file parser.h
+ * @brief Command Grammar Parser for SandboxShell
+ *
  * This header defines the Command Abstract Syntax Tree (AST) representation
  * and grammar parsing interface for pipeline and redirection execution.
  */
@@ -25,13 +27,13 @@ extern "C" {
  * @brief Represents an individual pipeline command node with redirections.
  */
 typedef struct command {
-    const char *args[256]; // NULL-terminated argument list
-    int argc; // Number of non-NULL arguments in args
-    char *redir_in; // stdin source file path, or NULL
-    char *redir_out; // stdout overwrite destination file path, or NULL
-    char *redir_append; // stdout append destination file path, or NULL
-    bool pipe_to_next; // true if connected to next via '|', false if sequential (';' / '\n')
-    struct command *next; // Next command node in pipeline/chain, or NULL
+    const char *args[256]; ///< NULL-terminated argument list
+    int argc; ///< Number of non-NULL arguments in args
+    char *redir_in; ///< stdin source file path, or NULL
+    char *redir_out; ///< stdout overwrite destination file path, or NULL
+    char *redir_append; ///< stdout append destination file path, or NULL
+    bool pipe_to_next; ///< true if connected to next via '|', false if sequential (';' / '\n')
+    struct command *next; ///< Next command node in pipeline/chain, or NULL
 } Command;
 
 /**
