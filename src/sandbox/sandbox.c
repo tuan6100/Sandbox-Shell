@@ -133,7 +133,7 @@ int sb_rm_rf_safe(const char *path) {
             return 0;
         }
         if (errno == ENOTDIR || errno == ELOOP) {
-            return (unlink(path) == 0 || errno == ENOENT) ? 0 : -1;
+            return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
         }
         if (errno == EACCES) {
             struct stat st;
@@ -312,7 +312,7 @@ static int canonicalize_path_safe(const char *path, char *out, size_t out_sz) {
     return 0;
 }
 
-[[maybe_unused]] static bool consttime_streq(const char *a, const char *b) {
+static bool consttime_streq(const char *a, const char *b) {
     if (!a || !b) {
         return false;
     }
@@ -480,6 +480,7 @@ Sandbox *Sandbox_create() {
     }
 
     sandbox->allowed_write_count = 0;
+    sandbox->tx_isolation = nullptr;
     sandbox->is_active = 1;
     sandbox->sandbox_pid = -1;
     sandbox->savepoint_counter = 0;
@@ -524,10 +525,13 @@ const char *Sandbox_get_root(Sandbox *sandbox) {
     return sandbox ? sandbox->sandbox_root : nullptr;
 }
 
+extern void Sandbox_clear_snapshots(Sandbox *sandbox);
+
 SandboxError Sandbox_destroy(Sandbox *sandbox) {
     if (!sandbox) {
         return SANDBOX_SUCCESS;
     }
+    Sandbox_clear_snapshots(sandbox);
     int rm_rc = sb_rm_rf_safe(sandbox->sandbox_root);
     for (int i = 0; i < sandbox->allowed_write_count; ++i) {
         free(sandbox->allowed_writes[i]);
@@ -552,6 +556,8 @@ const char *Sandbox_strerror(SandboxError error) {
         return "Failed to cleanup sandbox";
     case SANDBOX_ERROR_INVALID_PATH:
         return "Invalid path specified";
+    case SANDBOX_ERROR_SNAPSHOT_LIMIT:
+        return "Snapshot exceeded configured maximum copy size";
     default:
         return "Unknown error";
     }
@@ -610,11 +616,7 @@ static int verify_via_chkpwd(const char *username, const char *password) {
         execl(chkpwd, chkpwd, username, "nullok", (char *)nullptr);
         _exit(EXIT_FAILURE);
     }
-
     close(pfd[0]);
-    size_t len = strlen(password);
-    ssize_t wr = write(pfd[1], password, len + 1);
-    (void)wr;
     close(pfd[1]);
 
     int status = 0;
@@ -738,7 +740,6 @@ int Sandbox_user_has_no_password(const char *username) {
     if (!username || username[0] == '\0') {
         return 0;
     }
-
     struct passwd *pw = getpwnam(username);
     if (!pw) {
         return 0;
@@ -746,19 +747,14 @@ int Sandbox_user_has_no_password(const char *username) {
     if (pw->pw_passwd && pw->pw_passwd[0] == '\0') {
         return 1;
     }
-
-#if defined(__linux__)
     struct spwd *sp = getspnam(username);
     if (sp) {
         return is_shadow_no_password(sp->sp_pwdp) ? 1 : 0;
     }
-#endif
-
     // Unprivileged fallback 1: unix_chkpwd with nullok succeeds iff sp_pwdp is ""
     if (verify_via_chkpwd(username, "") == 1) {
         return 1;
     }
-
     // Unprivileged fallback 2: probe `passwd -S` for the caller's own account (detects NP / L / LK)
     if (pw->pw_uid == getuid()) {
         int ps = probe_passwd_status_no_password(username);
@@ -766,7 +762,6 @@ int Sandbox_user_has_no_password(const char *username) {
             return ps;
         }
     }
-
     return 0;
 }
 
@@ -784,11 +779,9 @@ int Sandbox_verify_password(const char *username, const char *password) {
     if (!username || !password) {
         return 0;
     }
-
     if (password[0] == '\0') {
         return Sandbox_user_has_no_password(username) ? 1 : 0;
     }
-
     if (Sandbox_user_has_no_password(username)) {
         fprintf(stderr, "commit: incorrect password\n");
         return 0;

@@ -168,6 +168,7 @@ namespace Sandbox_strerror_test {
         EXPECT_STRNE(Sandbox_strerror(SANDBOX_ERROR_EXECUTE), "");
         EXPECT_STRNE(Sandbox_strerror(SANDBOX_ERROR_CLEANUP), "");
         EXPECT_STRNE(Sandbox_strerror(SANDBOX_ERROR_INVALID_PATH), "");
+        EXPECT_STRNE(Sandbox_strerror(SANDBOX_ERROR_SNAPSHOT_LIMIT), "");
         EXPECT_STRNE(Sandbox_strerror(static_cast<SandboxError>(999)), "");
     }
 

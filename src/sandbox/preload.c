@@ -69,7 +69,7 @@ static bool fd_is_virtual_fs(int fd, bool overlay_only) {
         }
     }
     unsigned long ft = (unsigned long)sfs.f_type;
-    return overlay_only ? (ft == SANDBOX_OVERLAYFS_MAGIC) : is_sandbox_virtual_fs(ft);
+    return overlay_only ? ft == SANDBOX_OVERLAYFS_MAGIC : is_sandbox_virtual_fs(ft);
 }
 
 static bool copy_up_reg_fd(int src_fd, const struct stat *st) {
@@ -157,20 +157,20 @@ static bool copy_up_reg_fd(int src_fd, const struct stat *st) {
     }
 
     if (ok) {
-        (void)syscall(SYS_fchmod, dst_fd, (unsigned int)(st->st_mode & 07777));
+        syscall(SYS_fchmod, dst_fd, (unsigned int)(st->st_mode & 07777));
         struct timespec ts[2] = {st->st_atim, st->st_mtim};
-        (void)syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
+        syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
     }
     if (close(dst_fd) != 0) {
         ok = false;
     }
     if (ok) {
         if (syscall(SYS_renameat, pfd, tmp_name, pfd, leaf) != 0) {
-            (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+            syscall(SYS_unlinkat, pfd, tmp_name, 0);
             ok = false;
         }
     } else {
-        (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+        syscall(SYS_unlinkat, pfd, tmp_name, 0);
     }
     close(pfd);
     return ok;
@@ -244,20 +244,20 @@ static bool copy_up_unreadable_reg_path_fd(int path_fd, const struct stat *st) {
         return false;
     }
 
-    (void)syscall(SYS_fchmod, dst_fd, (unsigned int)((st->st_mode & 07777) | 0600));
+    syscall(SYS_fchmod, dst_fd, (unsigned int)((st->st_mode & 07777) | 0600));
     if (st->st_size > 0 && is_var_log) {
-        (void)fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
+        fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
     }
     struct timespec ts[2] = {st->st_atim, st->st_mtim};
-    (void)syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
+    syscall(SYS_utimensat, dst_fd, nullptr, ts, 0);
     bool ok = close(dst_fd) == 0;
     if (ok) {
         if (syscall(SYS_renameat, pfd, tmp_name, pfd, leaf) != 0) {
-            (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+            syscall(SYS_unlinkat, pfd, tmp_name, 0);
             ok = false;
         }
     } else {
-        (void)syscall(SYS_unlinkat, pfd, tmp_name, 0);
+        syscall(SYS_unlinkat, pfd, tmp_name, 0);
     }
     close(pfd);
     return ok;
@@ -789,13 +789,13 @@ static bool is_single_uid_userns() {
 
 static void record_virt_uids(uid_t ruid, uid_t euid, uid_t suid) {
     if (ruid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_ruid, (unsigned int)ruid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_ruid, ruid, __ATOMIC_RELAXED);
     }
     if (euid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_euid, (unsigned int)euid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_euid, euid, __ATOMIC_RELAXED);
     }
     if (suid != (uid_t)-1) {
-        __atomic_store_n(&g_virt_suid, (unsigned int)suid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_suid, suid, __ATOMIC_RELAXED);
     }
     bool non_zero = __atomic_load_n(&g_virt_ruid, __ATOMIC_RELAXED) != 0U ||
                     __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED) != 0U ||
@@ -805,13 +805,13 @@ static void record_virt_uids(uid_t ruid, uid_t euid, uid_t suid) {
 
 static void record_virt_gids(gid_t rgid, gid_t egid, gid_t sgid) {
     if (rgid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_rgid, (unsigned int)rgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_rgid, rgid, __ATOMIC_RELAXED);
     }
     if (egid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_egid, (unsigned int)egid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_egid, egid, __ATOMIC_RELAXED);
     }
     if (sgid != (gid_t)-1) {
-        __atomic_store_n(&g_virt_sgid, (unsigned int)sgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_virt_sgid, sgid, __ATOMIC_RELAXED);
     }
     bool non_zero = __atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED) != 0U ||
                     __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED) != 0U ||
@@ -866,13 +866,13 @@ int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {
 int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {
     if (__atomic_load_n(&g_virt_gid_active, __ATOMIC_ACQUIRE)) {
         if (rgid) {
-            *rgid = (gid_t)__atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
+            *rgid = __atomic_load_n(&g_virt_rgid, __ATOMIC_RELAXED);
         }
         if (egid) {
-            *egid = (gid_t)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+            *egid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
         }
         if (sgid) {
-            *sgid = (gid_t)__atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
+            *sgid = __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
         }
         return 0;
     }

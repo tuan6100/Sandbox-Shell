@@ -111,6 +111,294 @@ namespace {
 
 } // namespace
 
+namespace Sandbox_get_isolation_level_test {
+
+    class Sandbox_get_isolation_level : public TransactionFixture {};
+
+    TEST_F(Sandbox_get_isolation_level, DefaultsToReadCommittedAndHandlesNull) {
+        EXPECT_EQ(::Sandbox_get_isolation_level(nullptr), SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(::Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_READ_COMMITTED);
+    }
+
+} // namespace Sandbox_get_isolation_level_test
+
+namespace Sandbox_set_isolation_level_test {
+
+    class Sandbox_set_isolation_level : public TransactionFixture {};
+
+    TEST_F(Sandbox_set_isolation_level, UpdatesEnumLevelAndHandlesNullSafely) {
+        ::Sandbox_set_isolation_level(nullptr, SB_ISOLATION_SERIALIZABLE);
+
+        ::Sandbox_set_isolation_level(sandbox_, SB_ISOLATION_REPEATABLE_READ);
+        EXPECT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_REPEATABLE_READ);
+
+        ::Sandbox_set_isolation_level(sandbox_, SB_ISOLATION_SERIALIZABLE);
+        EXPECT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_SERIALIZABLE);
+
+        ::Sandbox_set_isolation_level(sandbox_, SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_READ_COMMITTED);
+    }
+
+} // namespace Sandbox_set_isolation_level_test
+
+namespace Sandbox_create_snapshot_test {
+
+    class Sandbox_create_snapshot : public TransactionFixture {};
+
+    TEST_F(Sandbox_create_snapshot, CapturesTreePreservesSymlinksAndEnforcesLimitAndGuards) {
+        EXPECT_EQ(::Sandbox_create_snapshot(nullptr, "/tmp", 0), SANDBOX_ERROR_INVALID_PATH);
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, nullptr, 0), SANDBOX_ERROR_INVALID_PATH);
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, "", 0), SANDBOX_ERROR_INVALID_PATH);
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, "/", 0), SANDBOX_ERROR_INVALID_PATH);
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, Sandbox_get_root(sandbox_), 0), SANDBOX_ERROR_INVALID_PATH);
+
+        char tmp_dir[] = "/tmp/sb_snap_create_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+        const std::string sub = std::string(tmp_dir) + "/sub";
+        ASSERT_EQ(mkdir(sub.c_str(), 0755), 0);
+        writeFile(std::string(tmp_dir) + "/a.txt", "hello_snapshot\n");
+        writeFile(sub + "/b.txt", "nested_content\n");
+        ASSERT_EQ(symlink("a.txt", (std::string(tmp_dir) + "/link_a").c_str()), 0);
+
+        // Non-directory path must be rejected
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, (std::string(tmp_dir) + "/a.txt").c_str(), 0),
+                  SANDBOX_ERROR_INVALID_PATH);
+
+        // Byte limit enforcement (when filesystem does not reflink; on reflink FS 0 physical bytes are copied)
+        Sandbox *limited_sb = Sandbox_create();
+        ASSERT_NE(limited_sb, nullptr);
+        SandboxError lim_rc = ::Sandbox_create_snapshot(limited_sb, tmp_dir, 4);
+        EXPECT_TRUE(lim_rc == SANDBOX_ERROR_SNAPSHOT_LIMIT ||
+                    (lim_rc == SANDBOX_SUCCESS && limited_sb->tx_isolation != nullptr &&
+                     limited_sb->tx_isolation->snapshot_used_reflink == 1));
+        Sandbox_destroy(limited_sb);
+
+        // Normal full snapshot capture
+        ASSERT_EQ(::Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        EXPECT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_REPEATABLE_READ);
+        ASSERT_NE(sandbox_->tx_isolation, nullptr);
+        EXPECT_EQ(sandbox_->tx_isolation->snapshot_root_count, 1);
+        EXPECT_GT(sandbox_->tx_isolation->snapshot_epoch_sec, 0);
+
+        // Idempotent when called again on same dir or subdir
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        EXPECT_EQ(::Sandbox_create_snapshot(sandbox_, sub.c_str(), 0), SANDBOX_SUCCESS);
+        EXPECT_EQ(sandbox_->tx_isolation->snapshot_root_count, 1);
+
+        const std::string snap_root = std::string(Sandbox_get_root(sandbox_)) + "/lower_snap" + tmp_dir;
+        EXPECT_EQ(readFile(snap_root + "/a.txt"), "hello_snapshot\n");
+        EXPECT_EQ(readFile(snap_root + "/sub/b.txt"), "nested_content\n");
+
+        char lbuf[64] = {};
+        ssize_t rl = readlink((snap_root + "/link_a").c_str(), lbuf, sizeof(lbuf) - 1);
+        ASSERT_GT(rl, 0);
+        lbuf[rl] = '\0';
+        EXPECT_STREQ(lbuf, "a.txt");
+
+        sb_rm_rf_safe(tmp_dir);
+    }
+
+} // namespace Sandbox_create_snapshot_test
+
+namespace Sandbox_path_in_snapshot_test {
+
+    class Sandbox_path_in_snapshot : public TransactionFixture {};
+
+    TEST_F(Sandbox_path_in_snapshot, MatchesDirectoryBoundariesAndFormatsBasePath) {
+        char base[4096] = {};
+        EXPECT_FALSE(::Sandbox_path_in_snapshot(nullptr, "/tmp/x", base, sizeof(base)));
+        EXPECT_FALSE(::Sandbox_path_in_snapshot(sandbox_, nullptr, base, sizeof(base)));
+        EXPECT_FALSE(::Sandbox_path_in_snapshot(sandbox_, "/tmp/x", base, sizeof(base)));
+
+        char tmp_dir[] = "/tmp/sb_snap_match_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+
+        const std::string inside = std::string(tmp_dir) + "/dir/file.txt";
+        const std::string sibling = std::string(tmp_dir) + "2/file.txt";
+
+        EXPECT_TRUE(::Sandbox_path_in_snapshot(sandbox_, tmp_dir, base, sizeof(base)));
+        EXPECT_STREQ(base, (std::string(Sandbox_get_root(sandbox_)) + "/lower_snap" + tmp_dir).c_str());
+
+        EXPECT_TRUE(::Sandbox_path_in_snapshot(sandbox_, inside.c_str(), base, sizeof(base)));
+        EXPECT_STREQ(base, (std::string(Sandbox_get_root(sandbox_)) + "/lower_snap" + inside).c_str());
+
+        // Sibling prefix sharing name characters must NOT match
+        EXPECT_FALSE(::Sandbox_path_in_snapshot(sandbox_, sibling.c_str(), base, sizeof(base)));
+
+        sb_rm_rf_safe(tmp_dir);
+    }
+
+} // namespace Sandbox_path_in_snapshot_test
+
+namespace Sandbox_refresh_snapshots_test {
+
+    class Sandbox_refresh_snapshots : public TransactionFixture {};
+
+    TEST_F(Sandbox_refresh_snapshots, RefreshesSnapshotAtomicallyAndPreservesPreviousOnLimitFailure) {
+        EXPECT_EQ(::Sandbox_refresh_snapshots(nullptr, 0), -1);
+        EXPECT_EQ(::Sandbox_refresh_snapshots(sandbox_, 0), 0); // no snapshot roots registered yet
+
+        char tmp_dir[] = "/tmp/sb_snap_ref_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+        const std::string f = std::string(tmp_dir) + "/data.txt";
+        writeFile(f, "version_1\n");
+
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        const std::string snap_f = std::string(Sandbox_get_root(sandbox_)) + "/lower_snap" + f;
+        ASSERT_EQ(readFile(snap_f), "version_1\n");
+
+        // Mutate host file and add a new file
+        writeFile(f, "version_2_updated_content\n");
+        writeFile(std::string(tmp_dir) + "/added.txt", "new_host_file\n");
+
+        // Snapshot still holds version_1 before refresh
+        EXPECT_EQ(readFile(snap_f), "version_1\n");
+
+        // If refresh fails due to byte limit (non-reflink FS), old snapshot stays intact
+        ASSERT_NE(sandbox_->tx_isolation, nullptr);
+        if (!sandbox_->tx_isolation->snapshot_used_reflink) {
+            EXPECT_EQ(::Sandbox_refresh_snapshots(sandbox_, 4), -1);
+            EXPECT_EQ(readFile(snap_f), "version_1\n");
+        }
+
+        // Full refresh atomically brings in version_2 and added.txt
+        ASSERT_EQ(::Sandbox_refresh_snapshots(sandbox_, 0), 0);
+        EXPECT_EQ(readFile(snap_f), "version_2_updated_content\n");
+        EXPECT_EQ(readFile(std::string(Sandbox_get_root(sandbox_)) + "/lower_snap" + tmp_dir + "/added.txt"),
+                  "new_host_file\n");
+
+        sb_rm_rf_safe(tmp_dir);
+    }
+
+} // namespace Sandbox_refresh_snapshots_test
+
+namespace Sandbox_clear_snapshots_test {
+
+    class Sandbox_clear_snapshots : public TransactionFixture {};
+
+    TEST_F(Sandbox_clear_snapshots, RemovesLowerSnapAndRevertsToReadCommitted) {
+        ::Sandbox_clear_snapshots(nullptr);
+
+        char tmp_dir[] = "/tmp/sb_snap_clr_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+        writeFile(std::string(tmp_dir) + "/f.txt", "hello\n");
+
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        ASSERT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_REPEATABLE_READ);
+        ASSERT_NE(sandbox_->tx_isolation, nullptr);
+        const std::string lower_snap = std::string(Sandbox_get_root(sandbox_)) + "/lower_snap";
+        ASSERT_TRUE(pathExists(lower_snap));
+
+        ::Sandbox_clear_snapshots(sandbox_);
+        EXPECT_EQ(Sandbox_get_isolation_level(sandbox_), SB_ISOLATION_READ_COMMITTED);
+        EXPECT_EQ(sandbox_->tx_isolation, nullptr);
+        EXPECT_FALSE(pathExists(lower_snap));
+
+        sb_rm_rf_safe(tmp_dir);
+    }
+
+} // namespace Sandbox_clear_snapshots_test
+
+namespace Sandbox_acquire_session_lock_test {
+
+    class Sandbox_acquire_session_lock : public TransactionFixture {};
+
+    TEST_F(Sandbox_acquire_session_lock, EnforcesSharedAndExclusiveSessionConcurrencyAcrossProcesses) {
+        EXPECT_EQ(::Sandbox_acquire_session_lock(nullptr, false, nullptr), -1);
+
+        // Compute expected session lock path next to sandbox_root
+        std::string root = Sandbox_get_root(sandbox_);
+        size_t sl = root.find_last_of('/');
+        std::string lock_parent = (sl != std::string::npos && sl > 0) ? root.substr(0, sl) : "/tmp";
+        std::string session_lock_path =
+            lock_parent + "/sandboxshell_session_" + std::to_string(getuid()) + ".lock";
+
+        // 1. Shared + Shared must succeed concurrently; releasing one must keep lock file while other runs
+        int sh_fd = ::Sandbox_acquire_session_lock(sandbox_, false, nullptr);
+        ASSERT_GE(sh_fd, 0);
+        EXPECT_EQ(access(session_lock_path.c_str(), F_OK), 0);
+
+        pid_t p_sh = fork();
+        ASSERT_GE(p_sh, 0);
+        if (p_sh == 0) {
+            int fd2 = ::Sandbox_acquire_session_lock(sandbox_, false, nullptr);
+            if (fd2 < 0) {
+                _exit(2);
+            }
+            Sandbox_release_session_lock(fd2);
+            _exit(0);
+        }
+        int st = 0;
+        ASSERT_EQ(waitpid(p_sh, &st, 0), p_sh);
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 0);
+        EXPECT_EQ(access(session_lock_path.c_str(), F_OK), 0)
+            << "Lock file must remain while another shared session is still active";
+
+        // 2. Shared active -> Exclusive must be rejected with EBUSY
+        pid_t p_ex_blocked = fork();
+        ASSERT_GE(p_ex_blocked, 0);
+        if (p_ex_blocked == 0) {
+            int fd2 = ::Sandbox_acquire_session_lock(sandbox_, true, nullptr);
+            if (fd2 >= 0) {
+                Sandbox_release_session_lock(fd2);
+                _exit(2);
+            }
+            _exit(errno == EBUSY ? 0 : 3);
+        }
+        ASSERT_EQ(waitpid(p_ex_blocked, &st, 0), p_ex_blocked);
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 0);
+
+        Sandbox_release_session_lock(sh_fd);
+        EXPECT_NE(access(session_lock_path.c_str(), F_OK), 0)
+            << "Lock file should be removed automatically when last shared session exits";
+
+        // 3. Exclusive active -> Shared must be rejected with EBUSY + holder PID
+        int ex_fd = ::Sandbox_acquire_session_lock(sandbox_, true, nullptr);
+        ASSERT_GE(ex_fd, 0);
+        EXPECT_EQ(access(session_lock_path.c_str(), F_OK), 0);
+        pid_t expected_holder = getpid();
+
+        pid_t p_sh_blocked = fork();
+        ASSERT_GE(p_sh_blocked, 0);
+        if (p_sh_blocked == 0) {
+            pid_t holder = 0;
+            int fd2 = ::Sandbox_acquire_session_lock(sandbox_, false, &holder);
+            if (fd2 >= 0) {
+                Sandbox_release_session_lock(fd2);
+                _exit(2);
+            }
+            if (errno != EBUSY) {
+                _exit(3);
+            }
+            if (holder != expected_holder) {
+                _exit(4);
+            }
+            _exit(0);
+        }
+        ASSERT_EQ(waitpid(p_sh_blocked, &st, 0), p_sh_blocked);
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 0);
+
+        Sandbox_release_session_lock(ex_fd);
+        EXPECT_NE(access(session_lock_path.c_str(), F_OK), 0)
+            << "Lock file should be removed automatically when exclusive session exits";
+    }
+
+} // namespace Sandbox_acquire_session_lock_test
+
+namespace Sandbox_release_session_lock_test {
+
+    TEST(Sandbox_release_session_lock, IgnoresNegativeDescriptorSafely) {
+        Sandbox_release_session_lock(-1);
+        Sandbox_release_session_lock(-99);
+        SUCCEED();
+    }
+
+} // namespace Sandbox_release_session_lock_test
+
 namespace Sandbox_collect_pending_test {
 
     class Sandbox_collect_pending : public TransactionFixture {};
@@ -213,6 +501,97 @@ namespace Sandbox_collect_pending_test {
         }
         EXPECT_TRUE(found);
         PendingList_destroy(pl);
+    }
+
+    TEST_F(Sandbox_collect_pending, DetectsSnapshotBaseConflictsIgnoringMtimeAndModifyDeleteAndAddAdd) {
+        char tmp_dir[] = "/tmp/sb_tx_snap_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+        const std::string f_mtime = std::string(tmp_dir) + "/same_mtime.txt";
+        const std::string f_clean = std::string(tmp_dir) + "/clean_mod.txt";
+        const std::string f_moddel = std::string(tmp_dir) + "/mod_del.txt";
+        const std::string f_addadd = std::string(tmp_dir) + "/add_add.txt";
+        const std::string f_delmod = std::string(tmp_dir) + "/del_mod.txt";
+
+        writeFile(f_mtime, "base_v0\n");
+        writeFile(f_clean, "clean_v0\n");
+        writeFile(f_moddel, "moddel_v0\n");
+        writeFile(f_delmod, "delmod_v0\n");
+
+        timespec past[2] = {{time(nullptr) - 60, 0}, {time(nullptr) - 60, 0}};
+        utimensat(AT_FDCWD, f_mtime.c_str(), past, 0);
+        utimensat(AT_FDCWD, f_clean.c_str(), past, 0);
+        utimensat(AT_FDCWD, f_moddel.c_str(), past, 0);
+        utimensat(AT_FDCWD, f_delmod.c_str(), past, 0);
+
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        const std::string root = Sandbox_get_root(sandbox_);
+
+        // Clean snapshot must report 0 pending entries (lower_snap must never appear as mirror files)
+        PendingList *clean_pl = ::Sandbox_collect_pending(sandbox_);
+        ASSERT_NE(clean_pl, nullptr);
+        EXPECT_EQ(PendingList_count(clean_pl), 0);
+        PendingList_destroy(clean_pl);
+
+        // Stage edits in upper/
+        const std::string up_dir = root + "/upper" + tmp_dir;
+        ASSERT_EQ(sb_mkdir_p_local(up_dir.c_str()), 0);
+        writeFile(up_dir + "/same_mtime.txt", "sandbox_edit\n");
+        writeFile(up_dir + "/clean_mod.txt", "sandbox_clean_edit\n");
+        writeFile(up_dir + "/mod_del.txt", "sandbox_edited_deleted_host\n");
+        writeFile(up_dir + "/add_add.txt", "sandbox_created\n");
+        writeFile(up_dir + "/.wh.del_mod.txt", "");
+
+        // Mutate host AFTER T0:
+        // 1. Overwrite f_mtime but backdate its mtime to the original past timestamp!
+        writeFile(f_mtime, "host_changed_same_mtime\n");
+        utimensat(AT_FDCWD, f_mtime.c_str(), past, 0);
+        // 2. Touch f_clean without changing content (must still be MODIFY, not false-positive CONFLICT!)
+        timespec future[2] = {{time(nullptr) + 10, 0}, {time(nullptr) + 10, 0}};
+        utimensat(AT_FDCWD, f_clean.c_str(), future, 0);
+        // 3. Delete f_moddel on host (Modify/Delete conflict)
+        unlink(f_moddel.c_str());
+        // 4. Create f_addadd with different content on host (Add/Add conflict)
+        writeFile(f_addadd, "host_created\n");
+        // 5. Modify f_delmod on host with preserved past mtime (Delete/Modify conflict)
+        writeFile(f_delmod, "host_edited_before_delete\n");
+        utimensat(AT_FDCWD, f_delmod.c_str(), past, 0);
+
+        PendingList *pl = ::Sandbox_collect_pending(sandbox_);
+        ASSERT_NE(pl, nullptr);
+
+        int saw_mtime = 0, saw_clean = 0, saw_moddel = 0, saw_addadd = 0, saw_delmod = 0;
+        for (int i = 0; i < PendingList_count(pl); ++i) {
+            const PendingEntry *e = PendingList_get(pl, i);
+            ASSERT_NE(e, nullptr);
+            EXPECT_EQ(e->has_base, 1);
+            EXPECT_NE(e->base_path[0], '\0');
+            if (f_mtime == e->real_path) {
+                EXPECT_EQ(e->kind, SB_PENDING_CONFLICT);
+                saw_mtime = 1;
+            } else if (f_clean == e->real_path) {
+                EXPECT_EQ(e->kind, SB_PENDING_MODIFY);
+                saw_clean = 1;
+            } else if (f_moddel == e->real_path) {
+                EXPECT_EQ(e->kind, SB_PENDING_CONFLICT);
+                saw_moddel = 1;
+            } else if (f_addadd == e->real_path) {
+                EXPECT_EQ(e->kind, SB_PENDING_CONFLICT);
+                saw_addadd = 1;
+            } else if (f_delmod == e->real_path) {
+                EXPECT_EQ(e->kind, SB_PENDING_CONFLICT);
+                EXPECT_EQ(e->is_delete_conflict, 1);
+                saw_delmod = 1;
+            }
+        }
+        EXPECT_EQ(saw_mtime, 1);
+        EXPECT_EQ(saw_clean, 1);
+        EXPECT_EQ(saw_moddel, 1);
+        EXPECT_EQ(saw_addadd, 1);
+        EXPECT_EQ(saw_delmod, 1);
+
+        PendingList_destroy(pl);
+        sb_rm_rf_safe(tmp_dir);
     }
 
 } // namespace Sandbox_collect_pending_test
@@ -587,7 +966,7 @@ namespace Sandbox_commit_selected_test {
 
 namespace Sandbox_run_commit_helper_test {
 
-class Sandbox_run_commit_helper : public TransactionFixture {};
+    class Sandbox_run_commit_helper : public TransactionFixture {};
 
     TEST_F(Sandbox_run_commit_helper, RejectsInvalidOrEscapingManifestPaths) {
         const std::string root = Sandbox_get_root(sandbox_);
@@ -902,6 +1281,51 @@ class Sandbox_run_commit_helper : public TransactionFixture {};
         unlink(host_mod.c_str());
         unlink(host_new.c_str());
         rmdir(tmp_dir);
+    }
+
+    TEST_F(Sandbox_run_commit_helper, SyncsSnapshotLowerBaseAfterCommit) {
+        char tmp_dir[] = "/tmp/sb_snap_sync_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+        const std::string f_mod = std::string(tmp_dir) + "/mod.txt";
+        const std::string f_del = std::string(tmp_dir) + "/del.txt";
+        const std::string f_uncommitted = std::string(tmp_dir) + "/keep_t0.txt";
+        writeFile(f_mod, "v0\n");
+        writeFile(f_del, "delete_me\n");
+        writeFile(f_uncommitted, "t0_frozen\n");
+
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox_, tmp_dir, 0), SANDBOX_SUCCESS);
+        const std::string root = Sandbox_get_root(sandbox_);
+        const std::string up_dir = root + "/upper" + tmp_dir;
+        ASSERT_EQ(sb_mkdir_p_local(up_dir.c_str()), 0);
+
+        writeFile(up_dir + "/mod.txt", "v1_committed\n");
+        writeFile(up_dir + "/.wh.del.txt", "");
+        // Mutate uncommitted file on host to verify partial commit does NOT overwrite its T0 lower_snap
+        writeFile(f_uncommitted, "host_changed_other\n");
+
+        PendingList *pl = Sandbox_collect_pending(sandbox_);
+        ASSERT_NE(pl, nullptr);
+        std::vector<PendingEntry> batch;
+        for (int i = 0; i < PendingList_count(pl); ++i) {
+            const PendingEntry *e = PendingList_get(pl, i);
+            if (e != nullptr && (f_mod == e->real_path || f_del == e->real_path)) {
+                batch.push_back(*e);
+            }
+        }
+        ASSERT_EQ(batch.size(), 2U);
+        PendingList_destroy(pl);
+
+        EXPECT_EQ(runCommitHelperEntries(root, batch, "snap_sync"), 2);
+
+        const std::string snap_dir = root + "/lower_snap" + tmp_dir;
+        EXPECT_EQ(readFile(f_mod), "v1_committed\n");
+        EXPECT_EQ(readFile(snap_dir + "/mod.txt"), "v1_committed\n");
+        EXPECT_FALSE(pathExists(f_del));
+        EXPECT_FALSE(pathExists(snap_dir + "/del.txt"));
+        EXPECT_EQ(readFile(snap_dir + "/keep_t0.txt"), "t0_frozen\n");
+
+        sb_rm_rf_safe(tmp_dir);
     }
 
 } // namespace Sandbox_run_commit_helper_test

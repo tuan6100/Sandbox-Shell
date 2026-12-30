@@ -373,6 +373,49 @@ static int mount_overlay_explicit(const char *lower, const char *upper, const ch
     return -1;
 }
 
+static int mount_overlay_snapshot(const char *sandbox_root, const char *snap_dir, int idx) {
+    if (!sandbox_root || !snap_dir || snap_dir[0] != '/' ||
+        is_path_under(sandbox_root, snap_dir) ||
+        is_path_under(snap_dir, sandbox_root)) {
+        return -1;
+    }
+
+    char lower[8192];
+    char upper[8192];
+    char work[8192];
+    int ln = snprintf(lower, sizeof(lower), "%s/lower_snap%s", sandbox_root, snap_dir);
+    /* Use dedicated upper_snap/ tree so snapshot overlays mounted inside an
+     * already-overlaid parent (e.g. /home/<user>/ws or /tmp/ws) never nest
+     * their upperdir inside the parent overlay's upper/ tree (which causes EBUSY). */
+    int un = snprintf(upper, sizeof(upper), "%s/upper_snap%s", sandbox_root, snap_dir);
+    int wn = snprintf(work, sizeof(work), "%s/.work/%d_snap_%d", sandbox_root, (int)getpid(), idx);
+    if (ln <= 0 || (size_t)ln >= sizeof(lower) ||
+        un <= 0 || (size_t)un >= sizeof(upper) ||
+        wn <= 0 || (size_t)wn >= sizeof(work)) {
+        return -1;
+    }
+
+    struct stat lst;
+    if (lstat(lower, &lst) != 0 || !S_ISDIR(lst.st_mode)) {
+        return -1;
+    }
+    ovl_mkdir_p(upper);
+    ovl_mkdir_p(work);
+    struct stat ust, wst;
+    if (lstat(upper, &ust) != 0 || !S_ISDIR(ust.st_mode) ||
+        lstat(work, &wst) != 0 || !S_ISDIR(wst.st_mode)) {
+        return -1;
+    }
+
+    // Ensure mountpoint exists even if the host directory was deleted after snapshot capture
+    struct stat tst;
+    if (lstat(snap_dir, &tst) != 0) {
+        (void)ovl_mkdir_p(snap_dir);
+    }
+
+    return mount_overlay_explicit(lower, upper, work, snap_dir);
+}
+
 /**
  * @brief Mount an OverlayFS filesystem over a system directory.
  * @param sandbox_root   Path to the sandbox root directory.
@@ -2310,6 +2353,21 @@ void Container_add_allow_write(Container *c, const char *path) {
     }
 }
 
+void Container_add_snapshot_root(Container *c, const char *path) {
+    if (!c || !path || path[0] != '/' || c->snapshot_root_count >= 32) {
+        return;
+    }
+    for (int i = 0; i < c->snapshot_root_count; ++i) {
+        if (strcmp(c->snapshot_roots[i], path) == 0) {
+            return;
+        }
+    }
+    char *dup = strdup(path);
+    if (dup) {
+        c->snapshot_roots[c->snapshot_root_count++] = dup;
+    }
+}
+
 int Container_enter(Container *c) {
     if (!c) {
         return 0;
@@ -2390,7 +2448,15 @@ int Container_enter(Container *c) {
         size_t rlen = strlen(c->sandbox_root);
         if (rlen > 0 && strncmp(raw_cwd, c->sandbox_root, rlen) == 0) {
             const char *after = raw_cwd + rlen;
-            if (strncmp(after, "/upper/", 7) == 0) {
+            if (strncmp(after, "/upper_snap/", 12) == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 11);
+            } else if (strcmp(after, "/upper_snap") == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "/");
+            } else if (strncmp(after, "/lower_snap/", 12) == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 11);
+            } else if (strcmp(after, "/lower_snap") == 0) {
+                snprintf(virt_cwd, sizeof(virt_cwd), "/");
+            } else if (strncmp(after, "/upper/", 7) == 0) {
                 snprintf(virt_cwd, sizeof(virt_cwd), "%s", after + 6);
             } else if (strcmp(after, "/upper") == 0) {
                 snprintf(virt_cwd, sizeof(virt_cwd), "/");
@@ -2527,6 +2593,35 @@ int Container_enter(Container *c) {
         if (!strict) {
             mount_volatile_run_overlays(c->sandbox_root);
         }
+
+        /* Mount Snapshot Isolation overlays (lowerdir=<sandbox_root>/lower_snap<dir>)
+         * in ascending path-length order so nested snapshot roots stack cleanly
+         * above parent overlays (/home, /tmp, etc.) while remaining below any
+         * --allow-write re-binds applied later. */
+        if (c->snapshot_root_count > 0) {
+            int order[32];
+            for (int i = 0; i < c->snapshot_root_count; ++i) {
+                order[i] = i;
+            }
+            for (int i = 1; i < c->snapshot_root_count; ++i) {
+                int key = order[i];
+                size_t klen = strlen(c->snapshot_roots[key]);
+                int j = i - 1;
+                while (j >= 0 && strlen(c->snapshot_roots[order[j]]) > klen) {
+                    order[j + 1] = order[j];
+                    --j;
+                }
+                order[j + 1] = key;
+            }
+            for (int k = 0; k < c->snapshot_root_count; ++k) {
+                int idx = order[k];
+                const char *sdir = c->snapshot_roots[idx];
+                if (mount_overlay_snapshot(c->sandbox_root, sdir, idx) == 0) {
+                    record_mounted_root(mounted_roots, &n_mounted, sdir);
+                }
+            }
+        }
+
         // Mount OverlayFS over CWD if not already covered by an existing mount
         if (virt_cwd[0] != '\0') {
             bool cwd_covered = is_path_under(virt_cwd, c->sandbox_root) ||
@@ -2734,6 +2829,7 @@ int Container_enter(Container *c) {
     }
 
     setenv("SANDBOXSHELL_ACTIVE", "1", 1);
+    setenv("SANDBOXSHELL_ISOLATION", c->snapshot_root_count > 0 ? "snapshot" : "read-committed", 1);
     return 0;
 }
 
@@ -2743,6 +2839,9 @@ void Container_destroy(Container *c) {
     }
     for (int i = 0; i < c->allowed_write_count; ++i) {
         free(c->allowed_writes[i]);
+    }
+    for (int i = 0; i < c->snapshot_root_count; ++i) {
+        free(c->snapshot_roots[i]);
     }
     free(c);
 }

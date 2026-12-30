@@ -25,7 +25,7 @@ namespace unotify_install_supervisor_test {
         pid_t pid = fork();
         ASSERT_GE(pid, 0);
         if (pid == 0) {
-            int rc = ::unotify_install_supervisor();
+            int rc = unotify_install_supervisor();
             if (rc != 0 && rc != -1) {
                 _exit(2);
             }
@@ -61,7 +61,7 @@ namespace unotify_install_supervisor_test {
             (void)write_proc_file("/proc/self/gid_map",
                                   "0 " + std::to_string(outer_gid) + " 1\n");
 
-            int rc = ::unotify_install_supervisor();
+            int rc = unotify_install_supervisor();
             if (rc != 0 && rc != -1) {
                 _exit(10);
             }

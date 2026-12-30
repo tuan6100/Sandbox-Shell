@@ -1,5 +1,6 @@
 #include "container.h"
 #include "sandbox.h"
+#include "transaction.h"
 #include <gtest/gtest.h>
 #include <cerrno>
 #include <cstdlib>
@@ -23,47 +24,47 @@ namespace Container_create_test {
     }
 
     TEST(Container_create, StoresSandboxRoot) {
-    Container *c = Container_create("/tmp/test_root");
-    ASSERT_NE(c, nullptr);
-    EXPECT_STREQ(c->sandbox_root, "/tmp/test_root");
-    Container_destroy(c);
-}
+        Container *c = Container_create("/tmp/test_root");
+        ASSERT_NE(c, nullptr);
+        EXPECT_STREQ(c->sandbox_root, "/tmp/test_root");
+        Container_destroy(c);
+    }
 
     TEST(Container_create, HandlesNullAndEmptyRootGracefully) {
-    Container *c_null = Container_create(nullptr);
-    ASSERT_NE(c_null, nullptr);
-    EXPECT_EQ(c_null->sandbox_root[0], '\0');
-    Container_destroy(c_null);
+        Container *c_null = Container_create(nullptr);
+        ASSERT_NE(c_null, nullptr);
+        EXPECT_EQ(c_null->sandbox_root[0], '\0');
+        Container_destroy(c_null);
 
-    Container *c_empty = Container_create("");
-    ASSERT_NE(c_empty, nullptr);
-    EXPECT_EQ(c_empty->sandbox_root[0], '\0');
-    Container_destroy(c_empty);
-}
+        Container *c_empty = Container_create("");
+        ASSERT_NE(c_empty, nullptr);
+        EXPECT_EQ(c_empty->sandbox_root[0], '\0');
+        Container_destroy(c_empty);
+    }
 
     TEST(Container_create, TruncatesOverlongRootSafely) {
-    const std::string long_path(5000, 'a');
-    Container *c = Container_create(long_path.c_str());
-    ASSERT_NE(c, nullptr);
-    EXPECT_LT(std::strlen(c->sandbox_root), sizeof(c->sandbox_root));
-    EXPECT_EQ(c->sandbox_root[sizeof(c->sandbox_root) - 1], '\0');
-    Container_destroy(c);
-}
+        const std::string long_path(5000, 'a');
+        Container *c = Container_create(long_path.c_str());
+        ASSERT_NE(c, nullptr);
+        EXPECT_LT(std::strlen(c->sandbox_root), sizeof(c->sandbox_root));
+        EXPECT_EQ(c->sandbox_root[sizeof(c->sandbox_root) - 1], '\0');
+        Container_destroy(c);
+    }
 
     TEST(Container_create, InitializesCapabilityFlagsAndDefaults) {
-    Container *c = Container_create("/tmp");
-    ASSERT_NE(c, nullptr);
-    EXPECT_TRUE(c->can_newuser == 0 || c->can_newuser == 1);
-    EXPECT_TRUE(c->can_newns == 0 || c->can_newns == 1);
-    EXPECT_TRUE(c->can_newuts == 0 || c->can_newuts == 1);
-    EXPECT_TRUE(c->can_newnet == 0 || c->can_newnet == 1);
-    EXPECT_TRUE(c->can_newipc == 0 || c->can_newipc == 1);
-    EXPECT_TRUE(c->can_newpid == 0 || c->can_newpid == 1);
-    EXPECT_TRUE(c->apparmor_userns_restricted == 0 || c->apparmor_userns_restricted == 1);
-    EXPECT_EQ(c->strict_mode, 0);
-    EXPECT_EQ(c->allowed_write_count, 0);
-    Container_destroy(c);
-}
+        Container *c = Container_create("/tmp");
+        ASSERT_NE(c, nullptr);
+        EXPECT_TRUE(c->can_newuser == 0 || c->can_newuser == 1);
+        EXPECT_TRUE(c->can_newns == 0 || c->can_newns == 1);
+        EXPECT_TRUE(c->can_newuts == 0 || c->can_newuts == 1);
+        EXPECT_TRUE(c->can_newnet == 0 || c->can_newnet == 1);
+        EXPECT_TRUE(c->can_newipc == 0 || c->can_newipc == 1);
+        EXPECT_TRUE(c->can_newpid == 0 || c->can_newpid == 1);
+        EXPECT_TRUE(c->apparmor_userns_restricted == 0 || c->apparmor_userns_restricted == 1);
+        EXPECT_EQ(c->strict_mode, 0);
+        EXPECT_EQ(c->allowed_write_count, 0);
+        Container_destroy(c);
+    }
 
 } // namespace Container_create_test
 
@@ -164,6 +165,129 @@ namespace Container_add_allow_write_test {
     }
 
 } // namespace Container_add_allow_write_test
+
+namespace Container_add_snapshot_root_test {
+
+    TEST(Container_add_snapshot_root, NullAndInvalidPathsAreIgnoredAndDeduplicatedUpToCapacity) {
+        Container_add_snapshot_root(nullptr, "/tmp");
+
+        Container *c = Container_create("/tmp");
+        ASSERT_NE(c, nullptr);
+        Container_add_snapshot_root(c, nullptr);
+        Container_add_snapshot_root(c, "");
+        Container_add_snapshot_root(c, "relative/dir");
+        EXPECT_EQ(c->snapshot_root_count, 0);
+
+        Container_add_snapshot_root(c, "/tmp/snap_dup");
+        Container_add_snapshot_root(c, "/tmp/snap_dup");
+        EXPECT_EQ(c->snapshot_root_count, 1);
+
+        for (int i = 0; i < 40; ++i) {
+            std::string p = "/tmp/snap_cap_" + std::to_string(i);
+            Container_add_snapshot_root(c, p.c_str());
+        }
+        EXPECT_EQ(c->snapshot_root_count, 32);
+        Container_destroy(c);
+    }
+
+    TEST(Container_add_snapshot_root, IsolatesReadsFromHostEditsDeletesAndPhantomFiles) {
+        Sandbox *sandbox = Sandbox_create();
+        ASSERT_NE(sandbox, nullptr);
+
+        Container *container = Container_create(Sandbox_get_root(sandbox));
+        ASSERT_NE(container, nullptr);
+        if (!container->can_newns) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "Mount namespace unavailable in this environment";
+        }
+
+        char tmpl[] = "/tmp/sb_gtest_snap_XXXXXX";
+        char *ws_raw = mkdtemp(tmpl);
+        ASSERT_NE(ws_raw, nullptr);
+        const std::string ws = ws_raw;
+        const std::string keep_f = ws + "/keep.txt";
+        const std::string gone_f = ws + "/gone.txt";
+        const std::string phantom_f = ws + "/phantom.txt";
+        const std::string child_new_f = ws + "/child_new.txt";
+
+        {
+            std::ofstream f1(keep_f, std::ios::binary | std::ios::trunc);
+            f1 << "v0_snapshot\n";
+            std::ofstream f2(gone_f, std::ios::binary | std::ios::trunc);
+            f2 << "still_here_at_t0\n";
+        }
+
+        ASSERT_EQ(Sandbox_create_snapshot(sandbox, ws.c_str(), 0), SANDBOX_SUCCESS);
+        ASSERT_NE(sandbox->tx_isolation, nullptr);
+        Container_add_snapshot_root(container, sandbox->tx_isolation->snapshot_roots[0]);
+
+        // Mutate the REAL HOST after snapshot capture (simulating host ops or tx1 commit)
+        {
+            std::ofstream f1(keep_f, std::ios::binary | std::ios::trunc);
+            f1 << "host_v1_mutated\n";
+            std::ofstream f3(phantom_f, std::ios::binary | std::ios::trunc);
+            f3 << "host_phantom_file\n";
+        }
+        ASSERT_EQ(unlink(gone_f.c_str()), 0);
+
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            if (chdir(ws.c_str()) != 0) {
+                _exit(9);
+            }
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            // Verify SANDBOXSHELL_ISOLATION=snapshot
+            const char *iso = std::getenv("SANDBOXSHELL_ISOLATION");
+            if (!iso || std::strcmp(iso, "snapshot") != 0) {
+                _exit(11);
+            }
+            // 1. Repeatable read: keep.txt must still contain T0 content
+            std::ifstream in1(keep_f);
+            std::string s1((std::istreambuf_iterator<char>(in1)), std::istreambuf_iterator<char>());
+            if (s1 != "v0_snapshot\n") {
+                _exit(12);
+            }
+            // 2. Host deletion must NOT disappear inside snapshot sandbox
+            std::ifstream in2(gone_f);
+            std::string s2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+            if (s2 != "still_here_at_t0\n") {
+                _exit(13);
+            }
+            // 3. Phantom host creation must NOT appear inside snapshot sandbox
+            struct stat pst{};
+            if (stat(phantom_f.c_str(), &pst) == 0) {
+                _exit(14);
+            }
+            // 4. Writes inside snapshot overlay must work and stay isolated in upperdir
+            std::ofstream out(child_new_f, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                _exit(15);
+            }
+            out << "sandbox_written\n";
+            out.close();
+            _exit(0);
+        }
+
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+
+        // Child write must not leak to host, and host mutations remain untouched
+        struct stat st{};
+        EXPECT_NE(stat(child_new_f.c_str(), &st), 0);
+        EXPECT_EQ(stat(phantom_f.c_str(), &st), 0);
+
+        sb_rm_rf_safe(ws.c_str());
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+    }
+
+} // namespace Container_add_snapshot_root_test
 
 namespace Container_set_strict_test {
 
@@ -375,61 +499,61 @@ namespace Container_enter_test {
         Sandbox_destroy(sandbox);
     }
 
-TEST(Container_enter, DistroAgnosticCopyUpAndUnmappedChown) {
-    Sandbox *sandbox = Sandbox_create();
-    ASSERT_NE(sandbox, nullptr);
+    TEST(Container_enter, DistroAgnosticCopyUpAndUnmappedChown) {
+        Sandbox *sandbox = Sandbox_create();
+        ASSERT_NE(sandbox, nullptr);
 
-    Container *container = Container_create(Sandbox_get_root(sandbox));
-    ASSERT_NE(container, nullptr);
-    if (!container->can_newns || !container->can_newuser) {
+        Container *container = Container_create(Sandbox_get_root(sandbox));
+        ASSERT_NE(container, nullptr);
+        if (!container->can_newns || !container->can_newuser) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
+        }
+
+        const std::string root = Sandbox_get_root(sandbox);
+        char resolved_hosts[4096] = {};
+        const std::string host_real = realpath("/etc/hosts", resolved_hosts) != nullptr
+                                          ? std::string(resolved_hosts)
+                                          : std::string("/etc/hosts");
+        const std::string upper_hosts = root + "/upper" + host_real;
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            execlp("sh", "sh", "-c",
+                   "set -e; "
+                   "test -w /etc/hosts; "
+                   "printf '\\n# sandbox_copyup_marker\\n' >> /etc/hosts; "
+                   "grep -q sandbox_copyup_marker /etc/hosts; "
+                   "touch /tmp/sb_chown_test; "
+                   "chown 105:108 /tmp/sb_chown_test",
+                   static_cast<char *>(nullptr));
+            _exit(127);
+        }
+
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+
+        std::ifstream host_in("/etc/hosts");
+        ASSERT_TRUE(host_in.is_open());
+        std::string host_content((std::istreambuf_iterator(host_in)),
+                                 std::istreambuf_iterator<char>());
+        EXPECT_EQ(host_content.find("sandbox_copyup_marker"), std::string::npos);
+
+        std::ifstream upper_in(upper_hosts);
+        ASSERT_TRUE(upper_in.is_open());
+        std::string upper_content((std::istreambuf_iterator(upper_in)),
+                                  std::istreambuf_iterator<char>());
+        EXPECT_NE(upper_content.find("sandbox_copyup_marker"), std::string::npos);
+
         Container_destroy(container);
         Sandbox_destroy(sandbox);
-        GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
     }
-
-    const std::string root = Sandbox_get_root(sandbox);
-    char resolved_hosts[4096] = {};
-    const std::string host_real = realpath("/etc/hosts", resolved_hosts) != nullptr
-                                      ? std::string(resolved_hosts)
-                                      : std::string("/etc/hosts");
-    const std::string upper_hosts = root + "/upper" + host_real;
-    pid_t pid = fork();
-    ASSERT_GE(pid, 0);
-    if (pid == 0) {
-        if (Container_enter(container) != 0) {
-            _exit(10);
-        }
-        execlp("sh", "sh", "-c",
-               "set -e; "
-               "test -w /etc/hosts; "
-               "printf '\\n# sandbox_copyup_marker\\n' >> /etc/hosts; "
-               "grep -q sandbox_copyup_marker /etc/hosts; "
-               "touch /tmp/sb_chown_test; "
-               "chown 105:108 /tmp/sb_chown_test",
-               static_cast<char *>(nullptr));
-        _exit(127);
-    }
-
-    int status = 0;
-    ASSERT_EQ(waitpid(pid, &status, 0), pid);
-    ASSERT_TRUE(WIFEXITED(status));
-    EXPECT_EQ(WEXITSTATUS(status), 0);
-
-    std::ifstream host_in("/etc/hosts");
-    ASSERT_TRUE(host_in.is_open());
-    std::string host_content((std::istreambuf_iterator(host_in)),
-                             std::istreambuf_iterator<char>());
-    EXPECT_EQ(host_content.find("sandbox_copyup_marker"), std::string::npos);
-
-    std::ifstream upper_in(upper_hosts);
-    ASSERT_TRUE(upper_in.is_open());
-    std::string upper_content((std::istreambuf_iterator(upper_in)),
-                              std::istreambuf_iterator<char>());
-    EXPECT_NE(upper_content.find("sandbox_copyup_marker"), std::string::npos);
-
-    Container_destroy(container);
-    Sandbox_destroy(sandbox);
-}
 
     TEST(Container_enter, DoesNotTrapUserAsNobodyWhenMountNsUnavailable) {
         Container container{};

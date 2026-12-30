@@ -6,18 +6,48 @@ extern "C" {
 #endif
 
 /**
- * Linux Namespace-Based Process Container for SandboxShell
+ * @file container.h
+ * @brief Linux Namespace-Based Process Container for SandboxShell
+ *
  * This header defines the interface for creating, managing, and entering
  * unprivileged process containers in SandboxShell. Containerization leverages
- * Linux kernel namespaces (CLONE_NEWUSER, CLONE_NEWNS, CLONE_NEWUTS) and
- * OverlayFS / bind-mounts to provide per-process filesystem isolation without
- * requiring system-wide root privileges.
+ * Linux kernel namespaces and OverlayFS / bind-mounts to provide per-process
+ * isolation without requiring system-wide root privileges.
  *
- * Kernel Subsystems & Features:
- *   - User Namespaces (user_namespaces(7)): Maps host UID to root (UID 0) inside.
- *   - Mount Namespaces (mount_namespaces(7)): Detaches private mounts from host.
- *   - UTS Namespaces (uts_namespaces(7)): Isolates host and domain names.
- *   - OverlayFS (Documentation/filesystems/overlayfs.rst): Transparent COW layer.
+ * About STRICT MODE:
+ *      - Fail-Closed Policy: Refuses to start as real root (UID 0), rejects `--allow-write`
+ *        and `--auto-commit`, and aborts child startup if `CLONE_NEWNS` is unavailable.
+ *      - Extra Kernel Namespaces:
+ *          * `CLONE_NEWNET`: Completely detaches host network interfaces (no outbound/LAN access).
+ *          * `CLONE_NEWIPC`: Isolates System V IPC and POSIX message queues.
+ *          * `CLONE_NEWPID`: Spawns a private PID 1 init shim mounting a fresh `/proc` and
+ *            setting `PR_SET_PDEATHSIG(SIGKILL)` so every background/orphan child is
+ *            reaped immediately when the command exits.
+ *      - Filesystem & Credential Masking:
+ *          * `/tmp` mounts with an empty lowerdir (hiding `/tmp/.X11-unix` and host temp files).
+ *          * `/var/log`, `/run`, `/dev/shm`, and `/var/tmp` (or `sandbox_root` directly if
+ *            CWD lies under `/var/tmp`) are replaced with empty volatile `tmpfs` mounts.
+ *          * `/mnt/wslg` and `/sys` are masked read-only; `/etc/shadow` and `/etc/gshadow`
+ *            are bind-mounted to read-only `/dev/null`.
+ *          * Sensitive `$HOME` credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`,
+ *            `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.azure`, `~/.pki`) are masked
+ *            with empty read-only `tmpfs`, and credential files (`~/.netrc`,
+ *            `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`) with read-only `/dev/null`.
+ *      - Environment & Shim Hardening:
+ *          * Scrubs `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `XAUTHORITY`,
+ *            `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`,
+ *            `GPG_AGENT_INFO`, and `DOCKER_HOST`; sets `SANDBOXSHELL_STRICT=1`.
+ *          * Omits fake `sudo`, virtual shadow stubs, and `LD_PRELOAD` injection.
+ *      - Capability Drop & Seccomp-BPF Filter:
+ *          * Clears ambient, bounding, effective, permitted, and inheritable Linux
+ *            capabilities to zero (`CapEff = 0`, `CapBnd = 0`).
+ *          * Enables `PR_SET_NO_NEW_PRIVS` and installs an architecture-verified
+ *            `seccomp-bpf` filter returning `EPERM` on high-risk kernel/escape syscalls
+ *            (`ptrace`, `process_vm_readv/writev`, `bpf`, `io_uring_*`, `userfaultfd`,
+ *            `perf_event_open`, `kexec_*`, `init/finit/delete_module`, `mount`/`umount2`/
+ *            `fsopen`/`move_mount`/`pivot_root`/`chroot`, `unshare`/`setns`, `mknod*`,
+ *            `open_by_handle_at`, `keyctl`/`add_key`/`request_key`, `quotactl*`, `syslog`,
+ *            `reboot`, `swapon`/`swapoff`, `iopl`/`ioperm`).
  */
 
 /**
@@ -36,6 +66,8 @@ typedef struct {
     int apparmor_userns_restricted; // 1 if kernel.apparmor_restrict_unprivileged_userns blocks unprivileged userns
     char *allowed_writes[256]; // Canonical host paths bind-mounted directly through the overlay (ignored in strict mode)
     int allowed_write_count; // Number of registered paths in allowed_writes (max 256)
+    char *snapshot_roots[32]; // Canonical host paths overlaid using immutable <sandbox_root>/lower_snap<path>
+    int snapshot_root_count; // Number of registered paths in snapshot_roots (max 32)
 } Container;
 
 /**
@@ -52,6 +84,15 @@ Container *Container_create(const char *sandbox_root);
  * @param path  Canonical absolute path on the host filesystem.
  */
 void Container_add_allow_write(Container *c, const char *path);
+
+/**
+ * @brief Register a canonical host directory whose OverlayFS lowerdir should be
+ *        backed by `<sandbox_root>/lower_snap<path>` (Snapshot Isolation / Repeatable Read)
+ *        instead of the live host directory.
+ * @param c     Pointer to Container struct.
+ * @param path  Canonical absolute directory path previously captured by Sandbox_create_snapshot().
+ */
+void Container_add_snapshot_root(Container *c, const char *path);
 
 /**
  * @brief Enable or disable hardened strict/untrusted isolation mode.

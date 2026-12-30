@@ -433,7 +433,7 @@ static bool copy_up_unreadable_overlay_path_fd(int path_fd, const struct stat *s
 
     fchmod(dst_fd, (st->st_mode & 07777) | 0600);
     if (st->st_size > 0 && is_var_log) {
-        (void)fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
+        fsetxattr(dst_fd, "user.sandbox.append_only", "1", 1, 0);
     }
     struct timespec ts[2] = {st->st_atim, st->st_mtim};
     futimens(dst_fd, ts);

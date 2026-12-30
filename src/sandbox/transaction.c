@@ -9,6 +9,10 @@
 #include <ftw.h>
 #include <linux/fs.h>
 #include <regex.h>
+
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +28,591 @@
 #include <unistd.h>
 
 static int snapshot_copy_tree_fd(int src_dirfd, int prev_dirfd, int dst_dirfd, bool skip_root_infra);
+
+static bool path_is_equal_or_under(const char *path, const char *root) {
+    if (!path || !root || root[0] == '\0') {
+        return false;
+    }
+    if (strcmp(root, "/") == 0) {
+        return path[0] == '/';
+    }
+    size_t rlen = strlen(root);
+    return strncmp(path, root, rlen) == 0 && (path[rlen] == '\0' || path[rlen] == '/');
+}
+
+typedef struct {
+    const char *sandbox_root;
+    size_t max_bytes;
+    size_t copied_bytes;
+    bool used_reflink;
+    SandboxError err;
+} SnapshotCopyCtx;
+
+static int clone_or_copy_reg_fd(int src_fd, int dst_fd, size_t file_size, SnapshotCopyCtx *ctx) {
+    if (file_size == 0) {
+        return 0;
+    }
+    if (ioctl(dst_fd, FICLONE, src_fd) == 0) {
+        ctx->used_reflink = true;
+        return 0;
+    }
+    if (ctx->max_bytes > 0 &&
+        (file_size > ctx->max_bytes || ctx->copied_bytes > ctx->max_bytes - file_size)) {
+        ctx->err = SANDBOX_ERROR_SNAPSHOT_LIMIT;
+        return -1;
+    }
+
+    bool cfr_supported = true;
+    size_t remaining = file_size;
+    while (remaining > 0 && cfr_supported) {
+        ssize_t n = copy_file_range(src_fd, nullptr, dst_fd, nullptr, remaining, 0);
+        if (n > 0) {
+            remaining -= (size_t)n;
+            ctx->copied_bytes += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            cfr_supported = false;
+        }
+    }
+
+    if (!cfr_supported && remaining > 0) {
+        char buf[65536];
+        while (true) {
+            ssize_t r = read(src_fd, buf, sizeof(buf));
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ctx->err = SANDBOX_ERROR_COPY;
+                return -1;
+            }
+            if (r == 0) {
+                break;
+            }
+            if (ctx->max_bytes > 0 &&
+                ((size_t)r > ctx->max_bytes || ctx->copied_bytes > ctx->max_bytes - (size_t)r)) {
+                ctx->err = SANDBOX_ERROR_SNAPSHOT_LIMIT;
+                return -1;
+            }
+            size_t off = 0;
+            while (off < (size_t)r) {
+                ssize_t w = write(dst_fd, buf + off, (size_t)r - off);
+                if (w < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    ctx->err = SANDBOX_ERROR_COPY;
+                    return -1;
+                }
+                off += (size_t)w;
+            }
+            ctx->copied_bytes += (size_t)r;
+        }
+    }
+    return 0;
+}
+
+static int lower_snap_copy_tree_fd(int src_dfd, int dst_dfd, const char *cur_host_path,
+                                   SnapshotCopyCtx *ctx, int depth) {
+    if (depth > 64) {
+        return 0;
+    }
+    int dup_fd = dup(src_dfd);
+    if (dup_fd < 0) {
+        return 0;
+    }
+    DIR *dp = fdopendir(dup_fd);
+    if (!dp) {
+        close(dup_fd);
+        return 0;
+    }
+
+    int rc = 0;
+    struct dirent *ent;
+    while (rc == 0 && (ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+
+        char child_host[4096];
+        int cn = snprintf(child_host, sizeof(child_host), "%s/%s", cur_host_path, ent->d_name);
+        if (cn <= 0 || (size_t)cn >= sizeof(child_host)) {
+            continue;
+        }
+        // Never recursively snapshot sandbox_root itself
+        if (path_is_equal_or_under(child_host, ctx->sandbox_root)) {
+            continue;
+        }
+
+        struct stat st;
+        if (fstatat(src_dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            if (mkdirat(dst_dfd, ent->d_name, 0700) != 0 && errno != EEXIST) {
+                ctx->err = SANDBOX_ERROR_COPY;
+                rc = -1;
+                break;
+            }
+            int child_sfd = openat(src_dfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child_sfd < 0) {
+                // Skip unreadable subdirectories (e.g. root-only dir inside workspace)
+                continue;
+            }
+            int child_dfd = openat(dst_dfd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (child_dfd < 0) {
+                close(child_sfd);
+                ctx->err = SANDBOX_ERROR_COPY;
+                rc = -1;
+                break;
+            }
+            rc = lower_snap_copy_tree_fd(child_sfd, child_dfd, child_host, ctx, depth + 1);
+            mode_t dmode = (st.st_mode & 07777) | 0500;
+            (void)fchmod(child_dfd, dmode);
+            struct timespec dts[2] = {st.st_atim, st.st_mtim};
+            (void)futimens(child_dfd, dts);
+            close(child_dfd);
+            close(child_sfd);
+        } else if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            ssize_t rl = readlinkat(src_dfd, ent->d_name, target, sizeof(target) - 1);
+            if (rl > 0) {
+                target[rl] = '\0';
+                (void)unlinkat(dst_dfd, ent->d_name, 0);
+                if (symlinkat(target, dst_dfd, ent->d_name) == 0) {
+                    struct timespec lts[2] = {st.st_atim, st.st_mtim};
+                    (void)utimensat(dst_dfd, ent->d_name, lts, AT_SYMLINK_NOFOLLOW);
+                }
+            }
+        } else if (S_ISREG(st.st_mode)) {
+            int sfd = openat(src_dfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (sfd < 0) {
+                continue;
+            }
+            mode_t fmode = (st.st_mode & 07777) | 0400;
+            int dfd = openat(dst_dfd, ent->d_name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                             fmode | 0200);
+            if (dfd < 0) {
+                close(sfd);
+                ctx->err = SANDBOX_ERROR_COPY;
+                rc = -1;
+                break;
+            }
+            size_t fsz = st.st_size > 0 ? (size_t)st.st_size : 0;
+            if (clone_or_copy_reg_fd(sfd, dfd, fsz, ctx) != 0) {
+                close(dfd);
+                close(sfd);
+                (void)unlinkat(dst_dfd, ent->d_name, 0);
+                rc = -1;
+                break;
+            }
+            (void)fchmod(dfd, fmode);
+            struct timespec fts[2] = {st.st_atim, st.st_mtim};
+            (void)futimens(dfd, fts);
+            close(dfd);
+            close(sfd);
+        }
+    }
+
+    closedir(dp);
+    return rc;
+}
+
+static SandboxError capture_single_snapshot_into(const char *sandbox_root,
+                                                 const char *canonical_dir,
+                                                 const char *dest_base_root,
+                                                 SnapshotCopyCtx *ctx) {
+    struct stat st;
+    if (lstat(canonical_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+
+    char dst_dir[8192];
+    int dn = snprintf(dst_dir, sizeof(dst_dir), "%s%s", dest_base_root, canonical_dir);
+    if (dn <= 0 || (size_t)dn >= sizeof(dst_dir)) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    if (sb_mkdir_p_local(dst_dir) != 0) {
+        return SANDBOX_ERROR_COPY;
+    }
+
+    int src_dfd = open(canonical_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (src_dfd < 0) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    int dst_dfd = open(dst_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dst_dfd < 0) {
+        close(src_dfd);
+        return SANDBOX_ERROR_COPY;
+    }
+
+    ctx->sandbox_root = sandbox_root;
+    ctx->err = SANDBOX_SUCCESS;
+    int rc = lower_snap_copy_tree_fd(src_dfd, dst_dfd, canonical_dir, ctx, 0);
+    if (rc == 0) {
+        mode_t rmode = (st.st_mode & 07777) | 0500;
+        (void)fchmod(dst_dfd, rmode);
+        struct timespec rts[2] = {st.st_atim, st.st_mtim};
+        (void)futimens(dst_dfd, rts);
+    }
+    close(dst_dfd);
+    close(src_dfd);
+
+    if (rc != 0) {
+        sb_rm_rf_safe(dst_dir);
+        return ctx->err != SANDBOX_SUCCESS ? ctx->err : SANDBOX_ERROR_COPY;
+    }
+    return SANDBOX_SUCCESS;
+}
+
+static TransactionIsolation *tx_isolation_ensure(Sandbox *sandbox) {
+    if (!sandbox) {
+        return nullptr;
+    }
+    if (!sandbox->tx_isolation) {
+        sandbox->tx_isolation = calloc(1, sizeof(TransactionIsolation));
+        if (sandbox->tx_isolation) {
+            sandbox->tx_isolation->level = SB_ISOLATION_READ_COMMITTED;
+        }
+    }
+    return sandbox->tx_isolation;
+}
+
+SbIsolationLevel Sandbox_get_isolation_level(const Sandbox *sandbox) {
+    if (!sandbox || !sandbox->tx_isolation) {
+        return SB_ISOLATION_READ_COMMITTED;
+    }
+    return sandbox->tx_isolation->level;
+}
+
+void Sandbox_set_isolation_level(Sandbox *sandbox, SbIsolationLevel level) {
+    TransactionIsolation *iso = tx_isolation_ensure(sandbox);
+    if (iso) {
+        iso->level = level;
+    }
+}
+
+SandboxError Sandbox_create_snapshot(Sandbox *sandbox, const char *dir_path, size_t max_bytes) {
+    if (!sandbox || !dir_path || !dir_path[0]) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    TransactionIsolation *iso = tx_isolation_ensure(sandbox);
+    if (!iso || iso->snapshot_root_count >= SB_MAX_SNAPSHOT_ROOTS) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+
+    char norm[4096];
+    if (realpath(dir_path, norm) == nullptr) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    // Refuse snapshotting "/" or any path inside sandbox_root
+    if (strcmp(norm, "/") == 0 || path_is_equal_or_under(norm, sandbox->sandbox_root)) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+    struct stat st;
+    if (lstat(norm, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return SANDBOX_ERROR_INVALID_PATH;
+    }
+
+    // Idempotent if already covered by an existing snapshot root
+    for (int i = 0; i < iso->snapshot_root_count; ++i) {
+        if (path_is_equal_or_under(norm, iso->snapshot_roots[i])) {
+            if (iso->level == SB_ISOLATION_READ_COMMITTED) {
+                iso->level = SB_ISOLATION_REPEATABLE_READ;
+            }
+            return SANDBOX_SUCCESS;
+        }
+    }
+
+    char lower_snap_root[4096 + 32];
+    snprintf(lower_snap_root, sizeof(lower_snap_root), "%s/lower_snap", sandbox->sandbox_root);
+
+    SnapshotCopyCtx ctx = {
+        .sandbox_root = sandbox->sandbox_root,
+        .max_bytes = max_bytes,
+        .copied_bytes = 0,
+        .used_reflink = false,
+        .err = SANDBOX_SUCCESS,
+    };
+    SandboxError err = capture_single_snapshot_into(sandbox->sandbox_root, norm, lower_snap_root, &ctx);
+    if (err != SANDBOX_SUCCESS) {
+        return err;
+    }
+
+    char *dup = strdup(norm);
+    if (!dup) {
+        return SANDBOX_ERROR_COPY;
+    }
+    iso->snapshot_roots[iso->snapshot_root_count++] = dup;
+    if (iso->level == SB_ISOLATION_READ_COMMITTED) {
+        iso->level = SB_ISOLATION_REPEATABLE_READ;
+    }
+    if (ctx.used_reflink) {
+        iso->snapshot_used_reflink = 1;
+    }
+    sb_refresh_baseline(sandbox);
+    iso->snapshot_epoch_sec = sandbox->baseline_sec;
+    return SANDBOX_SUCCESS;
+}
+
+bool Sandbox_path_in_snapshot(const Sandbox *sandbox, const char *real_path,
+                              char *base_out, size_t base_out_sz) {
+    if (!sandbox || !sandbox->tx_isolation || !real_path || real_path[0] != '/' ||
+        sandbox->tx_isolation->snapshot_root_count <= 0) {
+        return false;
+    }
+    const TransactionIsolation *iso = sandbox->tx_isolation;
+    for (int i = 0; i < iso->snapshot_root_count; ++i) {
+        if (path_is_equal_or_under(real_path, iso->snapshot_roots[i])) {
+            if (base_out && base_out_sz > 0) {
+                int n = snprintf(base_out, base_out_sz, "%s/lower_snap%s",
+                                 sandbox->sandbox_root, real_path);
+                if (n <= 0 || (size_t)n >= base_out_sz) {
+                    base_out[0] = '\0';
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+int Sandbox_refresh_snapshots(Sandbox *sandbox, size_t max_bytes) {
+    if (!sandbox) {
+        return -1;
+    }
+    TransactionIsolation *iso = sandbox->tx_isolation;
+    if (!iso || iso->snapshot_root_count <= 0) {
+        return 0;
+    }
+
+    static int s_refresh_seq = 0;
+    char stage_root[4096 + 64];
+    snprintf(stage_root, sizeof(stage_root), "%s/.work/refresh_snap_%d_%d",
+             sandbox->sandbox_root, (int)getpid(), ++s_refresh_seq);
+    if (sb_mkdir_p_local(stage_root) != 0) {
+        return -1;
+    }
+
+    SnapshotCopyCtx ctx = {
+        .sandbox_root = sandbox->sandbox_root,
+        .max_bytes = max_bytes,
+        .copied_bytes = 0,
+        .used_reflink = false,
+        .err = SANDBOX_SUCCESS,
+    };
+
+    for (int i = 0; i < iso->snapshot_root_count; ++i) {
+        SandboxError err = capture_single_snapshot_into(sandbox->sandbox_root,
+                                                        iso->snapshot_roots[i],
+                                                        stage_root, &ctx);
+        if (err != SANDBOX_SUCCESS) {
+            sb_rm_rf_safe(stage_root);
+            return -1;
+        }
+    }
+
+    char lower_snap[4096 + 32];
+    char old_snap[4096 + 64];
+    snprintf(lower_snap, sizeof(lower_snap), "%s/lower_snap", sandbox->sandbox_root);
+    snprintf(old_snap, sizeof(old_snap), "%s/.work/old_snap_%d_%d",
+             sandbox->sandbox_root, (int)getpid(), s_refresh_seq);
+
+    bool had_old = false;
+    struct stat st;
+    if (lstat(lower_snap, &st) == 0) {
+        if (rename(lower_snap, old_snap) != 0) {
+            sb_rm_rf_safe(stage_root);
+            return -1;
+        }
+        had_old = true;
+    }
+
+    if (rename(stage_root, lower_snap) != 0) {
+        if (had_old) {
+            (void)rename(old_snap, lower_snap);
+        }
+        sb_rm_rf_safe(stage_root);
+        return -1;
+    }
+
+    if (had_old) {
+        sb_rm_rf_safe(old_snap);
+    }
+
+    iso->snapshot_used_reflink = ctx.used_reflink ? 1 : 0;
+    sb_refresh_baseline(sandbox);
+    iso->snapshot_epoch_sec = sandbox->baseline_sec;
+    return 0;
+}
+
+void Sandbox_clear_snapshots(Sandbox *sandbox) {
+    if (!sandbox) {
+        return;
+    }
+    char lower_snap[4096 + 32];
+    snprintf(lower_snap, sizeof(lower_snap), "%s/lower_snap", sandbox->sandbox_root);
+    sb_rm_rf_safe(lower_snap);
+
+    if (sandbox->tx_isolation) {
+        TransactionIsolation *iso = sandbox->tx_isolation;
+        for (int i = 0; i < iso->snapshot_root_count; ++i) {
+            free(iso->snapshot_roots[i]);
+            iso->snapshot_roots[i] = nullptr;
+        }
+        free(iso);
+        sandbox->tx_isolation = nullptr;
+    }
+}
+
+static void resolve_and_unlink_lock_if_idle(int lock_fd, const char *expected_prefix) {
+    if (lock_fd < 0 || !expected_prefix || expected_prefix[0] == '\0') {
+        return;
+    }
+    // Only unlink while holding LOCK_EX exclusively so zero other active
+    // sessions (LOCK_SH or LOCK_EX) can still reference this inode.
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        return;
+    }
+
+    struct stat st_fd;
+    if (fstat(lock_fd, &st_fd) != 0 || !S_ISREG(st_fd.st_mode)) {
+        return;
+    }
+
+    size_t prefix_len = strlen(expected_prefix);
+    char proc_fd[64];
+    char resolved[4096];
+    snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", lock_fd);
+    ssize_t n = readlink(proc_fd, resolved, sizeof(resolved) - 1);
+    if (n > 0) {
+        resolved[n] = '\0';
+        const char *base = strrchr(resolved, '/');
+        base = base ? base + 1 : resolved;
+        struct stat st_path;
+        if (strncmp(base, expected_prefix, prefix_len) == 0 &&
+            lstat(resolved, &st_path) == 0 &&
+            st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
+            (void)unlink(resolved);
+            return;
+        }
+    }
+
+    // Fallback when /proc is unavailable: match inode in standard lock directories
+    static const char *const parents[] = {"/var/tmp", "/tmp"};
+    for (size_t i = 0; i < sizeof(parents) / sizeof(parents[0]); ++i) {
+        char cand[4200];
+        snprintf(cand, sizeof(cand), "%s/%s%u.lock",
+                 parents[i], expected_prefix, (unsigned)getuid());
+        struct stat st_path;
+        if (lstat(cand, &st_path) == 0 &&
+            st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
+            (void)unlink(cand);
+            return;
+        }
+    }
+}
+
+int Sandbox_acquire_session_lock(const Sandbox *sandbox, bool exclusive, pid_t *holder_pid_out) {
+    if (holder_pid_out) {
+        *holder_pid_out = 0;
+    }
+    if (!sandbox || sandbox->sandbox_root[0] == '\0') {
+        errno = EINVAL;
+        return -1;
+    }
+
+    char parent[4096];
+    snprintf(parent, sizeof(parent), "%s", sandbox->sandbox_root);
+    char *sl = strrchr(parent, '/');
+    if (sl && sl > parent) {
+        *sl = '\0';
+    } else {
+        snprintf(parent, sizeof(parent), "/tmp");
+    }
+
+    char lock_path[4096 + 64];
+    int ln = snprintf(lock_path, sizeof(lock_path), "%s/sandboxshell_session_%u.lock",
+                      parent, (unsigned)getuid());
+    if (ln <= 0 || (size_t)ln >= sizeof(lock_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return -1;
+        }
+
+        struct stat st_fd;
+        if (fstat(fd, &st_fd) != 0 || !S_ISREG(st_fd.st_mode) || st_fd.st_uid != getuid()) {
+            close(fd);
+            errno = EACCES;
+            return -1;
+        }
+
+        if (flock(fd, op) != 0) {
+            int saved_err = errno;
+            if (holder_pid_out) {
+                char pbuf[32] = {0};
+                ssize_t r = pread(fd, pbuf, sizeof(pbuf) - 1, 0);
+                if (r > 0) {
+                    long pid_val = strtol(pbuf, nullptr, 10);
+                    if (pid_val > 0) {
+                        *holder_pid_out = (pid_t)pid_val;
+                    }
+                }
+            }
+            close(fd);
+            errno = (saved_err == EWOULDBLOCK || saved_err == EAGAIN) ? EBUSY : saved_err;
+            return -1;
+        }
+
+        // Verify the locked inode is still linked at lock_path (guards against
+        // unlink-on-release races when another session exits concurrently).
+        struct stat st_path;
+        if (lstat(lock_path, &st_path) == 0 &&
+            st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
+            break;
+        }
+
+        close(fd);
+        fd = -1;
+    }
+
+    if (fd < 0) {
+        errno = EBUSY;
+        return -1;
+    }
+
+    if (exclusive) {
+        if (ftruncate(fd, 0) == 0) {
+            char pbuf[32];
+            int pn = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+            if (pn > 0) {
+                (void)pwrite(fd, pbuf, (size_t)pn, 0);
+            }
+        }
+    }
+    return fd;
+}
+
+void Sandbox_release_session_lock(int lock_fd) {
+    if (lock_fd < 0) {
+        return;
+    }
+    resolve_and_unlink_lock_if_idle(lock_fd, "sandboxshell_session_");
+    (void)flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+}
 
 
 static bool mtime_is_after_baseline(const struct timespec *mt, const Sandbox *sandbox) {
@@ -64,6 +653,14 @@ static int run_argv(char *const argv[]) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
 }
 
+static struct {
+    const Sandbox *sandbox;
+    const char *sandbox_root;
+    size_t root_len;
+    size_t overlay_prefix_len;
+    PendingList *collect_list;
+} s_walk;
+
 static void pending_push_ex(PendingList *pl, SbPendingKind kind, const char *real_path,
                             const char *src_path, const char *whiteout_path,
                             int is_symlink, int is_delete_conflict) {
@@ -92,6 +689,13 @@ static void pending_push_ex(PendingList *pl, SbPendingKind kind, const char *rea
         snprintf(e->whiteout_path, sizeof(e->whiteout_path), "%s", whiteout_path);
     } else {
         e->whiteout_path[0] = '\0';
+    }
+    if (s_walk.sandbox &&
+        Sandbox_path_in_snapshot(s_walk.sandbox, real_path, e->base_path, sizeof(e->base_path))) {
+        e->has_base = 1;
+    } else {
+        e->base_path[0] = '\0';
+        e->has_base = 0;
     }
 
     int64_t old_sz = 0;
@@ -127,13 +731,27 @@ static void pending_push(PendingList *pl, SbPendingKind kind, const char *real_p
     pending_push_ex(pl, kind, real_path, src_path, nullptr, is_symlink, 0);
 }
 
-static struct {
-    const Sandbox *sandbox;
-    const char *sandbox_root;
-    size_t root_len;
-    size_t overlay_prefix_len;
-    PendingList *collect_list;
-} s_walk;
+static bool symlinks_equal(const char *path_a, const char *path_b) {
+    char a[4096], b[4096];
+    ssize_t na = readlink(path_a, a, sizeof(a) - 1);
+    ssize_t nb = readlink(path_b, b, sizeof(b) - 1);
+    return na > 0 && na == nb && memcmp(a, b, (size_t)na) == 0;
+}
+
+static bool host_diverged_from_snapshot_base(const char *real_path, const char *base_path,
+                                             const struct stat *real_st, const struct stat *base_st,
+                                             const Sandbox *sandbox) {
+    if ((real_st->st_mode & S_IFMT) != (base_st->st_mode & S_IFMT)) {
+        return true;
+    }
+    if (S_ISREG(real_st->st_mode)) {
+        return Sandbox_calc_crc(real_path) != Sandbox_calc_crc(base_path);
+    }
+    if (S_ISLNK(real_st->st_mode)) {
+        return !symlinks_equal(real_path, base_path);
+    }
+    return mtime_is_after_baseline(&real_st->st_mtim, sandbox);
+}
 
 static int overlay_walk_cb(const char *fpath, const struct stat *sb,
                            int typeflag, [[maybe_unused]] struct FTW *ftwbuf) {
@@ -168,7 +786,20 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
         if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
+        int del_conflict = 0;
+        char base_path[4096];
+        if (lrc == 0 && s_walk.sandbox &&
+            Sandbox_path_in_snapshot(s_walk.sandbox, real_target, base_path, sizeof(base_path))) {
+            struct stat base_st;
+            if (lstat(base_path, &base_st) == 0) {
+                del_conflict = host_diverged_from_snapshot_base(real_target, base_path, &del_st, &base_st,
+                                                                s_walk.sandbox) ? 1 : 0;
+            } else {
+                del_conflict = 1; // Host created this entry after T0
+            }
+        } else if (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) {
+            del_conflict = 1;
+        }
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_target, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -181,7 +812,20 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
         if (lrc != 0 && errno != EACCES) {
             return 0;
         }
-        int del_conflict = (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) ? 1 : 0;
+        int del_conflict = 0;
+        char base_path[4096];
+        if (lrc == 0 && s_walk.sandbox &&
+            Sandbox_path_in_snapshot(s_walk.sandbox, real_path, base_path, sizeof(base_path))) {
+            struct stat base_st;
+            if (lstat(base_path, &base_st) == 0) {
+                del_conflict = host_diverged_from_snapshot_base(real_path, base_path, &del_st, &base_st,
+                                                                s_walk.sandbox) ? 1 : 0;
+            } else {
+                del_conflict = 1;
+            }
+        } else if (lrc == 0 && mtime_is_after_baseline(&del_st.st_mtim, s_walk.sandbox)) {
+            del_conflict = 1;
+        }
         SbPendingKind del_kind = del_conflict ? SB_PENDING_CONFLICT : SB_PENDING_DELETE;
         pending_push_ex(s_walk.collect_list, del_kind, real_path, nullptr, fpath, 0, del_conflict);
         return 0;
@@ -193,14 +837,61 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
     }
 
     struct stat real_st;
-    int is_new = (typeflag == FTW_SL ? lstat(real_path, &real_st) : stat(real_path, &real_st)) != 0;
+    bool host_exists = (typeflag == FTW_SL ? lstat(real_path, &real_st) : stat(real_path, &real_st)) == 0;
+
+    char base_path[4096];
+    if (s_walk.sandbox &&
+        Sandbox_path_in_snapshot(s_walk.sandbox, real_path, base_path, sizeof(base_path))) {
+        struct stat base_st;
+        bool base_exists = lstat(base_path, &base_st) == 0;
+
+        if (base_exists) {
+            // Check whether sandbox actually altered content relative to BASE
+            bool sb_same_as_base = (typeflag == FTW_SL)
+                                       ? (S_ISLNK(base_st.st_mode) && symlinks_equal(fpath, base_path))
+                                       : (S_ISREG(base_st.st_mode) && Sandbox_calc_crc(fpath) == Sandbox_calc_crc(base_path));
+            if (!host_exists) {
+                if (sb_same_as_base) {
+                    return 0; // Unmodified copy-up of a file deleted on host
+                }
+                // Modify/Delete conflict: host deleted the file after T0 while sandbox edited it
+                pending_push(s_walk.collect_list, SB_PENDING_CONFLICT, real_path, fpath, typeflag == FTW_SL);
+                return 0;
+            }
+            bool sb_same_as_host = (typeflag == FTW_SL)
+                                       ? symlinks_equal(fpath, real_path)
+                                       : (Sandbox_calc_crc(fpath) == Sandbox_calc_crc(real_path));
+            if (sb_same_as_host) {
+                return 0;
+            }
+            bool host_changed = host_diverged_from_snapshot_base(real_path, base_path, &real_st, &base_st,
+                                                                 s_walk.sandbox);
+            SbPendingKind kind = host_changed ? SB_PENDING_CONFLICT : SB_PENDING_MODIFY;
+            pending_push(s_walk.collect_list, kind, real_path, fpath, typeflag == FTW_SL);
+            return 0;
+        }
+
+        // File did NOT exist at T0 (created in sandbox)
+        if (!host_exists) {
+            pending_push(s_walk.collect_list, SB_PENDING_NEW, real_path, fpath, typeflag == FTW_SL);
+            return 0;
+        }
+        bool sb_same_as_host = (typeflag == FTW_SL)
+                                   ? symlinks_equal(fpath, real_path)
+                                   : (Sandbox_calc_crc(fpath) == Sandbox_calc_crc(real_path));
+        if (sb_same_as_host) {
+            return 0;
+        }
+        // Add/Add conflict: both host and sandbox created different content at the same path after T0
+        pending_push(s_walk.collect_list, SB_PENDING_CONFLICT, real_path, fpath, typeflag == FTW_SL);
+        return 0;
+    }
+
+    int is_new = !host_exists;
     int is_conflict = 0;
 
     if (!is_new && typeflag == FTW_SL) {
-        char up_lnk[4096], rl_lnk[4096];
-        ssize_t un = readlink(fpath, up_lnk, sizeof(up_lnk) - 1);
-        ssize_t rn = readlink(real_path, rl_lnk, sizeof(rl_lnk) - 1);
-        if (un > 0 && un == rn && memcmp(up_lnk, rl_lnk, (size_t)un) == 0) {
+        if (symlinks_equal(fpath, real_path)) {
             return 0;
         }
         if (mtime_is_after_baseline(&real_st.st_mtim, s_walk.sandbox)) {
@@ -223,21 +914,27 @@ static int overlay_walk_cb(const char *fpath, const struct stat *sb,
     return 0;
 }
 
-static void collect_overlay_upper(const char *sandbox_root) {
-    char upper_root[4096 + 8];
-    snprintf(upper_root, sizeof(upper_root), "%s/upper", sandbox_root);
-
+static void collect_overlay_tree(const char *overlay_root) {
     struct stat st;
-    if (stat(upper_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (stat(overlay_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
         return;
     }
 
-    s_walk.overlay_prefix_len = strlen(upper_root);
+    s_walk.overlay_prefix_len = strlen(overlay_root);
 #ifdef FTW_ACTIONRETVAL
-    nftw(upper_root, overlay_walk_cb, 64, FTW_PHYS | FTW_ACTIONRETVAL);
+    nftw(overlay_root, overlay_walk_cb, 64, FTW_PHYS | FTW_ACTIONRETVAL);
 #else
-    nftw(upper_root, overlay_walk_cb, 64, FTW_PHYS);
+    nftw(overlay_root, overlay_walk_cb, 64, FTW_PHYS);
 #endif
+}
+
+static void collect_overlay_upper(const char *sandbox_root) {
+    char upper_root[4096 + 16];
+    snprintf(upper_root, sizeof(upper_root), "%s/upper", sandbox_root);
+    collect_overlay_tree(upper_root);
+
+    snprintf(upper_root, sizeof(upper_root), "%s/upper_snap", sandbox_root);
+    collect_overlay_tree(upper_root);
 }
 
 static int sandbox_walk_cb(const char *fpath, [[maybe_unused]] const struct stat *sb,
@@ -248,6 +945,8 @@ static int sandbox_walk_cb(const char *fpath, [[maybe_unused]] const struct stat
 
     if (strstr(fpath, "/.sandbox_meta/") ||
         strstr(fpath, "/upper/") ||
+        strstr(fpath, "/upper_snap/") ||
+        strstr(fpath, "/lower_snap/") ||
         strstr(fpath, "/.work/") ||
         strstr(fpath, "/.sandbox_bin/") ||
         strstr(fpath, "/.snapshots/")) {
@@ -1722,10 +2421,10 @@ static int copy_dir_tree_paths(const char *src_dir, const char *dst_dir, mode_t 
     bool have_stat = (fstat(sfd, &sst) == 0);
     int rc = snapshot_copy_tree_fd(sfd, -1, dfd, false);
     if (rc == 0) {
-        (void)fchmod(dfd, dir_mode & 07777);
+        fchmod(dfd, dir_mode & 07777);
         if (have_stat) {
             struct timespec ts[2] = {sst.st_atim, sst.st_mtim};
-            (void)futimens(dfd, ts);
+            futimens(dfd, ts);
         }
     }
     close(dfd);
@@ -1757,29 +2456,36 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms) {
         return -1;
     }
 
-    int fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        return -1;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
-        close(fd);
-        errno = EACCES;
-        return -1;
-    }
-
     int waited_ms = 0;
     bool notified = false;
     while (true) {
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            return fd;
+        int fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return -1;
         }
-        if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
             close(fd);
+            errno = EACCES;
+            return -1;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            struct stat st_path;
+            if (lstat(lock_path, &st_path) == 0 &&
+                st.st_dev == st_path.st_dev && st.st_ino == st_path.st_ino) {
+                return fd;
+            }
+            // Holder unlinked lock_path right before we locked the old inode — retry
+            close(fd);
+            continue;
+        }
+        int saved_err = errno;
+        close(fd);
+        if (saved_err != EWOULDBLOCK && saved_err != EAGAIN && saved_err != EINTR) {
+            errno = saved_err;
             return -1;
         }
         if (timeout_ms >= 0 && waited_ms >= timeout_ms) {
-            close(fd);
             errno = EBUSY;
             return -1;
         }
@@ -1794,10 +2500,12 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms) {
 }
 
 void Sandbox_release_commit_lock(int lock_fd) {
-    if (lock_fd >= 0) {
-        flock(lock_fd, LOCK_UN);
-        close(lock_fd);
+    if (lock_fd < 0) {
+        return;
     }
+    resolve_and_unlink_lock_if_idle(lock_fd, ".sandboxshell_commit_");
+    (void)flock(lock_fd, LOCK_UN);
+    close(lock_fd);
 }
 
 typedef struct {
@@ -2050,21 +2758,57 @@ static int sandbox_commit_entries_locked(Sandbox *sandbox, PendingList *list,
     /* Phase 3: Cleanup backup dir, clean committed OverlayFS upper/whiteout entries,
      * update mirror sidecars, and advance session baseline timestamp. */
     char upper_prefix[4096 + 16];
+    char upper_snap_prefix[4096 + 16];
     snprintf(upper_prefix, sizeof(upper_prefix), "%s/upper/", sandbox->sandbox_root);
+    snprintf(upper_snap_prefix, sizeof(upper_snap_prefix), "%s/upper_snap/", sandbox->sandbox_root);
     size_t upper_prefix_len = strlen(upper_prefix);
+    size_t upper_snap_prefix_len = strlen(upper_snap_prefix);
 
     for (int k = 0; k < n_undo; ++k) {
         const PendingEntry *e = &list->items[applied_sel[k]];
         bool is_delete = (e->kind == SB_PENDING_DELETE) || (e->is_delete_conflict != 0);
+        bool is_upper_src = e->src_path[0] != '\0' &&
+                            (strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0 ||
+                             strncmp(e->src_path, upper_snap_prefix, upper_snap_prefix_len) == 0);
         if (e->whiteout_path[0] != '\0') {
             unlink(e->whiteout_path);
-        } else if (e->src_path[0] != '\0' && strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0) {
+        } else if (is_upper_src) {
             unlink(e->src_path);
         }
         if (is_delete) {
             Sandbox_remove_sidecar(sandbox, e->real_path);
-        } else if (e->src_path[0] != '\0' && strncmp(e->src_path, upper_prefix, upper_prefix_len) != 0) {
+        } else if (e->src_path[0] != '\0' && !is_upper_src) {
             sb_write_sidecar_crc(sandbox->sandbox_root, e->real_path, Sandbox_calc_crc(e->real_path));
+        }
+
+        /* Keep lower_snap in sync for committed entries so subsequent commands
+         * in this same sandbox session read their own committed state while
+         * leaving uncommitted entries frozen at T0. */
+        if (e->has_base && e->base_path[0] != '\0') {
+            if (is_delete) {
+                sb_rm_rf_safe(e->base_path);
+            } else {
+                char bp_parent[4096];
+                snprintf(bp_parent, sizeof(bp_parent), "%s", e->base_path);
+                char *bsl = strrchr(bp_parent, '/');
+                if (bsl && bsl > bp_parent) {
+                    *bsl = '\0';
+                    sb_mkdir_p_local(bp_parent);
+                }
+                struct stat hst;
+                if (lstat(e->real_path, &hst) == 0) {
+                    if (S_ISLNK(hst.st_mode)) {
+                        char lt[4096];
+                        ssize_t ln = readlink(e->real_path, lt, sizeof(lt) - 1);
+                        if (ln > 0) {
+                            lt[ln] = '\0';
+                            (void)atomic_replace_symlink(lt, e->base_path);
+                        }
+                    } else if (S_ISREG(hst.st_mode)) {
+                        (void)copy_file_native(e->real_path, e->base_path);
+                    }
+                }
+            }
         }
     }
 
@@ -2294,9 +3038,9 @@ static int sandbox_commit_via_sudo_helper(Sandbox *sandbox, PendingList *list,
     if (password) {
         size_t plen = strlen(password);
         if (plen > 0) {
-            (void)write_all_fd(pw_pipe[1], password, plen);
+            write_all_fd(pw_pipe[1], password, plen);
         }
-        (void)write_all_fd(pw_pipe[1], "\n", 1);
+        write_all_fd(pw_pipe[1], "\n", 1);
     }
     close(pw_pipe[1]);
     signal(SIGPIPE, old_sigpipe);
@@ -2405,7 +3149,7 @@ int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_pat
     snprintf(result_path, sizeof(result_path), "%s.res", manifest_path);
     int rfd = open(result_path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
     if (rfd >= 0) {
-        (void)write_all_fd(rfd, &res, sizeof(res));
+        write_all_fd(rfd, &res, sizeof(res));
         close(rfd);
     }
     return res >= 0 ? 0 : 1;
@@ -2468,6 +3212,7 @@ static bool is_snapshot_skip_entry(const char *name) {
     return strcmp(name, ".") == 0 ||
            strcmp(name, "..") == 0 ||
            strcmp(name, ".snapshots") == 0 ||
+           strcmp(name, "lower_snap") == 0 ||
            strcmp(name, ".work") == 0 ||
            strcmp(name, ".sandbox_bin") == 0;
 }
@@ -2490,7 +3235,7 @@ static void snapshot_copy_xattrs_fd(int sfd, int dfd) {
         }
         ssize_t vlen = fgetxattr(sfd, name, val_buf, sizeof(val_buf));
         if (vlen >= 0) {
-            (void)fsetxattr(dfd, name, val_buf, (size_t)vlen, 0);
+            fsetxattr(dfd, name, val_buf, (size_t)vlen, 0);
         }
     }
 }
@@ -2569,7 +3314,7 @@ static int snapshot_copy_reg_fd(int src_dirfd, int prev_dirfd, int dst_dirfd,
         }
         snapshot_copy_xattrs_fd(sfd, dfd);
         struct timespec times[2] = {st->st_atim, st->st_mtim};
-        (void)futimens(dfd, times);
+        futimens(dfd, times);
     }
 
     close(sfd);
@@ -2624,9 +3369,9 @@ static int snapshot_copy_tree_fd(int src_dirfd, int prev_dirfd, int dst_dirfd, b
                     rc = -1;
                 }
                 snapshot_copy_xattrs_fd(sub_src, sub_dst);
-                (void)fchmod(sub_dst, st.st_mode & 07777);
+                fchmod(sub_dst, st.st_mode & 07777);
                 struct timespec times[2] = {st.st_atim, st.st_mtim};
-                (void)futimens(sub_dst, times);
+                futimens(sub_dst, times);
             }
             if (sub_prev >= 0) {
                 close(sub_prev);
@@ -2652,7 +3397,7 @@ static int snapshot_copy_tree_fd(int src_dirfd, int prev_dirfd, int dst_dirfd, b
             }
         } else if (S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode)) {
             // OverlayFS whiteouts (0:0 char devices) or FIFOs: best-effort
-            (void)mknodat(dst_dirfd, ent->d_name, st.st_mode, st.st_rdev);
+            mknodat(dst_dirfd, ent->d_name, st.st_mode, st.st_rdev);
         }
     }
 
@@ -2873,13 +3618,19 @@ int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *se
     }
 
     char upper_prefix[4096 + 16];
+    char upper_snap_prefix[4096 + 16];
     snprintf(upper_prefix, sizeof(upper_prefix), "%s/upper/", sandbox->sandbox_root);
+    snprintf(upper_snap_prefix, sizeof(upper_snap_prefix), "%s/upper_snap/", sandbox->sandbox_root);
     size_t upper_prefix_len = strlen(upper_prefix);
+    size_t upper_snap_prefix_len = strlen(upper_snap_prefix);
 
     int rolled_back = 0;
     for (int i = 0; i < n_selected; ++i) {
         const PendingEntry *e = &list->items[selected[i]];
         bool ok = false;
+        bool is_upper_src = e->src_path[0] != '\0' &&
+                            (strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0 ||
+                             strncmp(e->src_path, upper_snap_prefix, upper_snap_prefix_len) == 0);
 
         // Case 1: OverlayFS whiteout (DELETE / DELETE conflict)
         if (e->whiteout_path[0] != '\0') {
@@ -2888,7 +3639,7 @@ int Sandbox_rollback_selected(Sandbox *sandbox, PendingList *list, const int *se
             }
         }
         // Case 2: OverlayFS upperdir file or symlink (NEW / MODIFY / CONFLICT)
-        else if (e->src_path[0] != '\0' && strncmp(e->src_path, upper_prefix, upper_prefix_len) == 0) {
+        else if (is_upper_src) {
             if (unlink(e->src_path) == 0 || errno == ENOENT) {
                 ok = true;
             }

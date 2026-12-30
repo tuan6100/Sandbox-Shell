@@ -51,7 +51,7 @@ static char g_auto_commit_password[256] = {0};
 /** Flag indicating whether --auto-commit (-ac) mode is active */
 static bool g_auto_commit_enabled = false;
 
-/** Flag indicating whether --strict / --untrusted (-s) hardened mode is active */
+/** Flag indicating whether --strict (-st) hardened mode is active */
 static bool g_strict_mode = false;
 
 /* Copy src into dst[0..dst_sz-1], always NUL-terminated without truncation warnings. */
@@ -128,6 +128,9 @@ static void populate_sandbox_mirror();
  * solely within the sandbox mirror (e.g. following git clone in sandbox).
  */
 static bool g_in_sandbox_dir = false;
+static size_t g_snapshot_max_bytes = (size_t)CLI_DEFAULT_SNAPSHOT_MAX_MB * 1024U * 1024U;
+static int g_session_lock_fd = -1;
+static bool g_exclusive_session = false;
 
 /* Persistent Shell Command History */
 static constexpr int HISTORY_SIZE = 500;
@@ -527,6 +530,13 @@ static void populate_sandbox_mirror() {
         return;
     }
 
+    /* Directories covered by Snapshot Isolation are overlaid directly from
+     * <sandbox_root>/lower_snap (a native OverlayFS-compatible filesystem),
+     * and must never pull live host edits into the mirror mid-session. */
+    if (Sandbox_path_in_snapshot(g_sandbox, real_cwd, nullptr, 0)) {
+        return;
+    }
+
     /* For native Linux filesystems (ext4, btrfs, xfs, tmpfs, ...), overlayfs
      * provides isolation natively — the child sees the real files through the
      * overlayfs lowerdir and writes land in the upper layer. No file copying
@@ -690,6 +700,18 @@ static const char *sandbox_virtual_path(const char *cwd) {
     size_t rlen = strlen(root);
     if (rlen > 0 && strncmp(cwd, root, rlen) == 0) {
         const char *after = cwd + rlen;
+        if (strncmp(after, "/upper_snap/", 12) == 0) {
+            return after + 11;
+        }
+        if (strcmp(after, "/upper_snap") == 0) {
+            return "/";
+        }
+        if (strncmp(after, "/lower_snap/", 12) == 0) {
+            return after + 11;
+        }
+        if (strcmp(after, "/lower_snap") == 0) {
+            return "/";
+        }
         if (strncmp(after, "/upper/", 7) == 0) {
             return after + 6;
         }
@@ -4023,8 +4045,7 @@ static void builtin_commit(const char *arg) {
         pwd = g_auto_commit_password;
     } else {
         /* Confirmation and authentication
-         * Restore canonical mode for the y/N prompt
-         */
+         * Restore canonical mode for the y/N prompt */
         struct termios saved2;
         int has_tc2 = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &saved2) == 0;
         if (has_tc2) {
@@ -4041,8 +4062,8 @@ static void builtin_commit(const char *arg) {
             tcsetattr(STDIN_FILENO, TCSANOW, &saved2);
         }
 
-        if (!ok || (confirm[strcspn(confirm, "\n")] = '\0',
-                    strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
+        confirm[strcspn(confirm, "\n")] = '\0';
+        if (!ok || (strcmp(confirm, "y") != 0 && strcmp(confirm, "yes") != 0)) {
             printf("Commit cancelled.\n");
             free(sel);
             PendingList_destroy(pl);
@@ -4432,6 +4453,81 @@ static void builtin_savepoint(const char *arg) {
     }
 
     printf("Savepoint %s created. Use 'sbx rollback %s' to return to this point.\n", id_buf, id_buf);
+}
+
+/**
+ * @brief Built-in: sbx snapshot [status|refresh] — inspect or refresh Snapshot Isolation roots.
+ */
+static void builtin_snapshot(const char *arg) {
+    if (!g_sandbox) {
+        fprintf(stderr, "snapshot: sandbox not active\n");
+        return;
+    }
+    char tok[32] = {0};
+    if (arg && *arg != '\0') {
+        const char *cur = arg;
+        parser_next_token(&cur, tok, sizeof(tok));
+    }
+
+    if (tok[0] == '\0' || strcasecmp(tok, "status") == 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        SbIsolationLevel lvl = Sandbox_get_isolation_level(g_sandbox);
+        if (lvl == SB_ISOLATION_READ_COMMITTED || !iso || iso->snapshot_root_count <= 0) {
+            printf("Isolation: Read Committed%s (start with '-i repeatable-read' or '-i serializable' to freeze a workspace snapshot)\n",
+                   g_exclusive_session ? " [exclusive single-session]" : "");
+            return;
+        }
+        char time_buf[64] = "unknown";
+        if (iso->snapshot_epoch_sec > 0) {
+            time_t t = (time_t)iso->snapshot_epoch_sec;
+            struct tm tm_val;
+            if (localtime_r(&t, &tm_val) != nullptr) {
+                strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &tm_val);
+            }
+        }
+        printf("Isolation : %s\n",
+               lvl == SB_ISOLATION_SERIALIZABLE
+                   ? "Serializable (Repeatable Read + exclusive single-session)"
+                   : "Repeatable Read");
+        printf("Budget    : %zu MiB%s (%s)\n",
+               g_snapshot_max_bytes / (1024U * 1024U),
+               g_snapshot_max_bytes == 0 ? " / unlimited" : "",
+               iso->snapshot_used_reflink ? "instant copy-on-write" : "copied");
+        printf("Captured  : %s\n", time_buf);
+        printf("Folders (%d):\n", iso->snapshot_root_count);
+        for (int i = 0; i < iso->snapshot_root_count; ++i) {
+            printf("  - %s\n", iso->snapshot_roots[i]);
+        }
+        return;
+    }
+
+    if (strcasecmp(tok, "refresh") == 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        if (Sandbox_get_isolation_level(g_sandbox) == SB_ISOLATION_READ_COMMITTED ||
+            !iso || iso->snapshot_root_count <= 0) {
+            fprintf(stderr, "snapshot: session is in Read Committed mode (start with '-i repeatable-read' to use snapshots)\n");
+            return;
+        }
+        PendingList *pl = Sandbox_collect_pending(g_sandbox);
+        int pending = PendingList_count(pl);
+        PendingList_destroy(pl);
+        if (pending > 0) {
+            fprintf(stderr,
+                    "snapshot: refusing to refresh while %d staged change(s) exist.\n"
+                    "          Run 'sbx commit' or 'sbx rollback' first, then 'sbx snapshot refresh'.\n",
+                    pending);
+            return;
+        }
+        if (Sandbox_refresh_snapshots(g_sandbox, g_snapshot_max_bytes) != 0) {
+            fprintf(stderr, "snapshot: failed to refresh snapshots (check permissions or --snapshot-budget)\n");
+            return;
+        }
+        printf("snapshot: refreshed %d snapshot folder(s) from current host state.\n",
+               g_sandbox->tx_isolation->snapshot_root_count);
+        return;
+    }
+
+    fprintf(stderr, "snapshot: unknown subcommand '%s' (use 'sbx snapshot status' or 'sbx snapshot refresh')\n", tok);
 }
 
 /**
@@ -5109,6 +5205,9 @@ int main(int argc, char **argv) {
     }
 
     CliArgs args = cli_args_parse(argc, argv);
+    if (args.has_error) {
+        return EXIT_FAILURE;
+    }
     if (args.show_help) {
         cli_args_print_usage(argv[0]);
         return 0;
@@ -5121,16 +5220,16 @@ int main(int argc, char **argv) {
     if (args.strict_mode) {
         if (geteuid() == 0) {
             fprintf(stderr,
-                    "sandboxshell: refusing to run --strict/--untrusted as root (UID 0).\n"
+                    "sandboxshell: refusing to run --strict as root (UID 0).\n"
                     "Run as a regular unprivileged user instead (without sudo).\n");
             return EXIT_FAILURE;
         }
         if (args.auto_commit) {
-            fprintf(stderr, "sandboxshell: --strict/--untrusted cannot be combined with --auto-commit\n");
+            fprintf(stderr, "sandboxshell: --strict cannot be combined with --auto-commit\n");
             return EXIT_FAILURE;
         }
         if (args.allowed_write_count > 0) {
-            fprintf(stderr, "sandboxshell: --strict/--untrusted cannot be combined with --allow-write\n");
+            fprintf(stderr, "sandboxshell: --strict cannot be combined with --allow-write\n");
             return EXIT_FAILURE;
         }
         g_strict_mode = true;
@@ -5151,6 +5250,84 @@ int main(int argc, char **argv) {
     if (!g_sandbox) {
         fprintf(stderr, "sandboxshell: failed to create sandbox\n");
         return EXIT_FAILURE;
+    }
+
+    // Enforce single-sandbox concurrency when --exclusive (-ex) or -i serializable is active
+    g_exclusive_session = args.exclusive_session != 0;
+    pid_t lock_holder_pid = 0;
+    g_session_lock_fd = Sandbox_acquire_session_lock(g_sandbox, g_exclusive_session, &lock_holder_pid);
+    if (g_session_lock_fd < 0 && errno == EBUSY) {
+        if (g_exclusive_session) {
+            if (lock_holder_pid > 0) {
+                fprintf(stderr,
+                        "sandboxshell: cannot start exclusive/serializable session — another sandbox (PID %d) is already active.\n",
+                        (int)lock_holder_pid);
+            } else {
+                fprintf(stderr,
+                        "sandboxshell: cannot start exclusive/serializable session — another sandbox session is already active.\n");
+            }
+        } else {
+            if (lock_holder_pid > 0) {
+                fprintf(stderr,
+                        "sandboxshell: another sandbox session (PID %d) is running in exclusive (--exclusive / serializable) mode.\n",
+                        (int)lock_holder_pid);
+            } else {
+                fprintf(stderr,
+                        "sandboxshell: another sandbox session is running in exclusive (--exclusive / serializable) mode.\n");
+            }
+        }
+        Sandbox_destroy(g_sandbox);
+        return EXIT_FAILURE;
+    }
+
+    g_snapshot_max_bytes = (size_t)args.snapshot_max_mb * 1024U * 1024U;
+    if (args.isolation == SB_ISOLATION_REPEATABLE_READ || args.isolation == SB_ISOLATION_SERIALIZABLE) {
+        char start_cwd[4096] = {0};
+        if (getcwd(start_cwd, sizeof(start_cwd)) == nullptr) {
+            fprintf(stderr, "sandboxshell: warning — failed to determine workspace directory; falling back to Read Committed mode.\n");
+        } else {
+            bool fell_back = false;
+            SandboxError snap_err = Sandbox_create_snapshot(g_sandbox, start_cwd, g_snapshot_max_bytes);
+            if (snap_err == SANDBOX_ERROR_SNAPSHOT_LIMIT) {
+                fprintf(stderr,
+                        "\033[33msandboxshell: warning — snapshot of '%s' exceeded --snapshot-budget (%d MiB); "
+                        "falling back to Read Committed mode.\033[0m\n"
+                        "  (Use '--snapshot-budget <MiB>' or '-sb 0' to raise/disable the limit.)\n",
+                        start_cwd, args.snapshot_max_mb);
+                Sandbox_clear_snapshots(g_sandbox);
+                fell_back = true;
+            } else if (snap_err != SANDBOX_SUCCESS) {
+                fprintf(stderr,
+                        "\033[33msandboxshell: warning — snapshot failed for '%s' (%s); "
+                        "falling back to Read Committed mode.\033[0m\n",
+                        start_cwd, Sandbox_strerror(snap_err));
+                Sandbox_clear_snapshots(g_sandbox);
+                fell_back = true;
+            }
+
+            for (int i = 0; !fell_back && i < args.snapshot_path_count; ++i) {
+                snap_err = Sandbox_create_snapshot(g_sandbox, args.snapshot_paths[i], g_snapshot_max_bytes);
+                if (snap_err == SANDBOX_ERROR_SNAPSHOT_LIMIT) {
+                    fprintf(stderr,
+                            "\033[33msandboxshell: warning — --snapshot-path '%s' exceeded --snapshot-budget (%d MiB); "
+                            "falling back to Read Committed mode.\033[0m\n"
+                            "  (Use '--snapshot-budget <MiB>' or '-sb 0' to raise/disable the limit.)\n",
+                            args.snapshot_paths[i], args.snapshot_max_mb);
+                    Sandbox_clear_snapshots(g_sandbox);
+                    fell_back = true;
+                } else if (snap_err != SANDBOX_SUCCESS) {
+                    fprintf(stderr,
+                            "\033[33msandboxshell: warning — --snapshot-path '%s' failed (%s); "
+                            "falling back to Read Committed mode.\033[0m\n",
+                            args.snapshot_paths[i], Sandbox_strerror(snap_err));
+                    Sandbox_clear_snapshots(g_sandbox);
+                    fell_back = true;
+                }
+            }
+            if (!fell_back && args.isolation == SB_ISOLATION_SERIALIZABLE) {
+                Sandbox_set_isolation_level(g_sandbox, SB_ISOLATION_SERIALIZABLE);
+            }
+        }
     }
 
     for (int i = 0; i < args.allowed_write_count; ++i) {
@@ -5193,6 +5370,8 @@ int main(int argc, char **argv) {
                         fflush(stdout);
                         Container_destroy(g_container);
                         Sandbox_destroy(g_sandbox);
+                        Sandbox_release_session_lock(g_session_lock_fd);
+                        g_session_lock_fd = -1;
                         execv(self_exe, argv);
                         perror("execv");
                         return EXIT_FAILURE;
@@ -5215,11 +5394,28 @@ int main(int argc, char **argv) {
         }
         Container_destroy(g_container);
         Sandbox_destroy(g_sandbox);
+        Sandbox_release_session_lock(g_session_lock_fd);
+        g_session_lock_fd = -1;
         return EXIT_FAILURE;
     }
+    if (g_container && g_sandbox->tx_isolation && g_sandbox->tx_isolation->snapshot_root_count > 0) {
+        const TransactionIsolation *iso = g_sandbox->tx_isolation;
+        for (int i = 0; i < iso->snapshot_root_count; ++i) {
+            Container_add_snapshot_root(g_container, iso->snapshot_roots[i]);
+        }
+        printf("sandboxshell: %s enabled (%d folder%s)\n",
+               iso->level == SB_ISOLATION_SERIALIZABLE
+                   ? "Serializable (Repeatable Read + single-session)"
+                   : "Repeatable Read",
+               iso->snapshot_root_count,
+               iso->snapshot_root_count == 1 ? "" : "s");
+    } else if (g_exclusive_session) {
+        printf("sandboxshell: exclusive single-session lock enabled (no concurrent sandboxes allowed)\n");
+    }
+
     if (g_strict_mode) {
         Container_set_strict(g_container, 1);
-        printf("sandboxshell: strict/untrusted mode enabled (no-net, PID/IPC/mount isolation, seccomp, sensitive paths masked)\n");
+        printf("sandboxshell: strict mode enabled (network blocked, host processes and sensitive credentials hidden)\n");
     } else if (g_container) {
         for (int i = 0; i < g_sandbox->allowed_write_count; ++i) {
             Container_add_allow_write(g_container, g_sandbox->allowed_writes[i]);
@@ -5232,6 +5428,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sandboxshell: auto-commit: cannot determine current user\n");
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
+            Sandbox_release_session_lock(g_session_lock_fd);
+            g_session_lock_fd = -1;
             return EXIT_FAILURE;
         }
 
@@ -5254,6 +5452,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sandboxshell: auto-commit: authentication failed\n");
             Container_destroy(g_container);
             Sandbox_destroy(g_sandbox);
+            Sandbox_release_session_lock(g_session_lock_fd);
+            g_session_lock_fd = -1;
             return EXIT_FAILURE;
         }
 
@@ -5432,6 +5632,13 @@ int main(int argc, char **argv) {
                     builtin_savepoint(sb.args);
                 }
                 break;
+            case SB_CMD_SNAPSHOT:
+                if (cli_args_want_help(sb.args)) {
+                    cli_print_sb_help("snapshot");
+                } else {
+                    builtin_snapshot(sb.args);
+                }
+                break;
             case SB_CMD_AUTOCOMMIT:
                 if (cli_args_want_help(sb.args)) {
                     cli_print_sb_help("auto-commit");
@@ -5511,15 +5718,20 @@ int main(int argc, char **argv) {
                                 fallback = true;
                             }
 
-                            // 2. Check OverlayFS upper directory: <sandbox_root>/upper<virt_target>
+                            // 2. Check OverlayFS upper directories: upper_snap, upper, lower_snap
                             if (!fallback) {
-                                char upper_target[12288];
-                                snprintf(upper_target, sizeof(upper_target), "%s/upper%s", Sandbox_get_root(g_sandbox), virt_target);
-                                if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
-                                    chdir(upper_target) == 0) {
-                                    g_in_sandbox_dir = true;
-                                    populate_sandbox_mirror();
-                                    fallback = true;
+                                static const char *const sub_roots[] = {"/upper_snap", "/upper", "/lower_snap"};
+                                for (size_t si = 0; si < sizeof(sub_roots) / sizeof(sub_roots[0]); ++si) {
+                                    char upper_target[12288];
+                                    snprintf(upper_target, sizeof(upper_target), "%s%s%s",
+                                             Sandbox_get_root(g_sandbox), sub_roots[si], virt_target);
+                                    if (stat(upper_target, &mst) == 0 && S_ISDIR(mst.st_mode) &&
+                                        chdir(upper_target) == 0) {
+                                        g_in_sandbox_dir = true;
+                                        populate_sandbox_mirror();
+                                        fallback = true;
+                                        break;
+                                    }
                                 }
                             }
 
@@ -5658,6 +5870,8 @@ int main(int argc, char **argv) {
         }
         Sandbox_destroy(g_sandbox);
     }
+    Sandbox_release_session_lock(g_session_lock_fd);
+    g_session_lock_fd = -1;
 
     return g_terminate_sig != 0 ? 128 + (int)g_terminate_sig : 0;
 }

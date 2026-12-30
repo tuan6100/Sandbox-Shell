@@ -2,7 +2,8 @@
 #define SANDBOX_H
 
 /**
- * Core Filesystem Sandbox Lifecycle, Configuration & Auth API for SandboxShell
+ * @file sandbox.h
+ * @brief Core Filesystem Sandbox Lifecycle, Configuration & Auth API for SandboxShell
  *
  * This header defines the core Sandbox handle and lifecycle primitives:
  *   - Ephemeral Sandbox Root Management (/var/tmp/sandbox_XXXXXX)
@@ -27,29 +28,33 @@ extern "C" {
  * @brief Error classification codes returned by Sandbox lifecycle operations.
  */
 typedef enum {
-    SANDBOX_SUCCESS = 0, // Operation completed successfully
-    SANDBOX_ERROR_CREATE = 1, // Failed to create sandbox directory or mirror
-    SANDBOX_ERROR_COPY = 2, // Failed to mirror or copy file into sandbox
-    SANDBOX_ERROR_CHROOT = 3, // Chroot or namespace transition failed
-    SANDBOX_ERROR_EXECUTE = 4, // Fork or exec failure during command execution
-    SANDBOX_ERROR_CLEANUP = 5, // Failed to unmount or remove sandbox tree
-    SANDBOX_ERROR_INVALID_PATH = 6, // Provided path is invalid or non-existent
+    SANDBOX_SUCCESS = 0, ///< Operation completed successfully
+    SANDBOX_ERROR_CREATE = 1, ///< Failed to create sandbox directory or mirror
+    SANDBOX_ERROR_COPY = 2, ///< Failed to mirror or copy file into sandbox
+    SANDBOX_ERROR_CHROOT = 3, ///< Chroot or namespace transition failed
+    SANDBOX_ERROR_EXECUTE = 4, ///< Fork or exec failure during command execution
+    SANDBOX_ERROR_CLEANUP = 5, ///< Failed to unmount or remove sandbox tree
+    SANDBOX_ERROR_INVALID_PATH = 6, ///< Provided path is invalid or non-existent
+    SANDBOX_ERROR_SNAPSHOT_LIMIT = 7, ///< Physical snapshot copy exceeded configured byte budget
 } SandboxError;
+
+struct TransactionIsolation;
 
 /**
  * @struct Sandbox
  * @brief Represents an active filesystem sandbox instance.
  */
 typedef struct {
-    char sandbox_root[4096]; // Path to sandbox root directory (PATH_MAX)
-    char *allowed_writes[256]; // Paths allowed to be written to directly
-    int allowed_write_count; // Count of active allowed_writes paths
-    int is_active; // 1 = active; 0 = inactive / destroyed
-    pid_t sandbox_pid; // Process ID of sandboxed child
-    int savepoint_counter; // Per-instance savepoint auto-increment counter
-    int hist_counter; // Per-instance command history checkpoint counter
-    int64_t baseline_sec; // Session baseline timestamp (CLOCK_REALTIME sec)
-    int64_t baseline_nsec; // Session baseline timestamp (CLOCK_REALTIME nsec)
+    char sandbox_root[4096]; ///< Path to sandbox root directory (PATH_MAX)
+    char *allowed_writes[256]; ///< Paths allowed to be written to directly
+    int allowed_write_count; ///< Count of active allowed_writes paths
+    struct TransactionIsolation *tx_isolation; ///< Opaque transaction isolation & snapshot state (owned by transaction.h)
+    int is_active; ///< 1 = active; 0 = inactive / destroyed
+    pid_t sandbox_pid; ///< Process ID of sandboxed child
+    int savepoint_counter; ///< Per-instance savepoint auto-increment counter
+    int hist_counter; ///< Per-instance command history checkpoint counter
+    int64_t baseline_sec; ///< Session baseline timestamp (CLOCK_REALTIME sec)
+    int64_t baseline_nsec; ///< Session baseline timestamp (CLOCK_REALTIME nsec)
 } Sandbox;
 
 /**
