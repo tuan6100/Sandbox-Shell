@@ -172,9 +172,9 @@ static int lower_snap_copy_tree_fd(int src_dfd, int dst_dfd, const char *cur_hos
             }
             rc = lower_snap_copy_tree_fd(child_sfd, child_dfd, child_host, ctx, depth + 1);
             mode_t dmode = (st.st_mode & 07777) | 0500;
-            (void)fchmod(child_dfd, dmode);
+            fchmod(child_dfd, dmode);
             struct timespec dts[2] = {st.st_atim, st.st_mtim};
-            (void)futimens(child_dfd, dts);
+            futimens(child_dfd, dts);
             close(child_dfd);
             close(child_sfd);
         } else if (S_ISLNK(st.st_mode)) {
@@ -182,10 +182,10 @@ static int lower_snap_copy_tree_fd(int src_dfd, int dst_dfd, const char *cur_hos
             ssize_t rl = readlinkat(src_dfd, ent->d_name, target, sizeof(target) - 1);
             if (rl > 0) {
                 target[rl] = '\0';
-                (void)unlinkat(dst_dfd, ent->d_name, 0);
+                unlinkat(dst_dfd, ent->d_name, 0);
                 if (symlinkat(target, dst_dfd, ent->d_name) == 0) {
                     struct timespec lts[2] = {st.st_atim, st.st_mtim};
-                    (void)utimensat(dst_dfd, ent->d_name, lts, AT_SYMLINK_NOFOLLOW);
+                    utimensat(dst_dfd, ent->d_name, lts, AT_SYMLINK_NOFOLLOW);
                 }
             }
         } else if (S_ISREG(st.st_mode)) {
@@ -206,13 +206,13 @@ static int lower_snap_copy_tree_fd(int src_dfd, int dst_dfd, const char *cur_hos
             if (clone_or_copy_reg_fd(sfd, dfd, fsz, ctx) != 0) {
                 close(dfd);
                 close(sfd);
-                (void)unlinkat(dst_dfd, ent->d_name, 0);
+                unlinkat(dst_dfd, ent->d_name, 0);
                 rc = -1;
                 break;
             }
-            (void)fchmod(dfd, fmode);
+            fchmod(dfd, fmode);
             struct timespec fts[2] = {st.st_atim, st.st_mtim};
-            (void)futimens(dfd, fts);
+            futimens(dfd, fts);
             close(dfd);
             close(sfd);
         }
@@ -255,9 +255,9 @@ static SandboxError capture_single_snapshot_into(const char *sandbox_root,
     int rc = lower_snap_copy_tree_fd(src_dfd, dst_dfd, canonical_dir, ctx, 0);
     if (rc == 0) {
         mode_t rmode = (st.st_mode & 07777) | 0500;
-        (void)fchmod(dst_dfd, rmode);
+        fchmod(dst_dfd, rmode);
         struct timespec rts[2] = {st.st_atim, st.st_mtim};
-        (void)futimens(dst_dfd, rts);
+        futimens(dst_dfd, rts);
     }
     close(dst_dfd);
     close(src_dfd);
@@ -435,7 +435,7 @@ int Sandbox_refresh_snapshots(Sandbox *sandbox, size_t max_bytes) {
 
     if (rename(stage_root, lower_snap) != 0) {
         if (had_old) {
-            (void)rename(old_snap, lower_snap);
+            rename(old_snap, lower_snap);
         }
         sb_rm_rf_safe(stage_root);
         return -1;
@@ -498,7 +498,7 @@ static void resolve_and_unlink_lock_if_idle(int lock_fd, const char *expected_pr
         if (strncmp(base, expected_prefix, prefix_len) == 0 &&
             lstat(resolved, &st_path) == 0 &&
             st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
-            (void)unlink(resolved);
+            unlink(resolved);
             return;
         }
     }
@@ -512,7 +512,7 @@ static void resolve_and_unlink_lock_if_idle(int lock_fd, const char *expected_pr
         struct stat st_path;
         if (lstat(cand, &st_path) == 0 &&
             st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino) {
-            (void)unlink(cand);
+            unlink(cand);
             return;
         }
     }
@@ -598,7 +598,7 @@ int Sandbox_acquire_session_lock(const Sandbox *sandbox, bool exclusive, pid_t *
             char pbuf[32];
             int pn = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
             if (pn > 0) {
-                (void)pwrite(fd, pbuf, (size_t)pn, 0);
+                pwrite(fd, pbuf, (size_t)pn, 0);
             }
         }
     }
@@ -610,7 +610,7 @@ void Sandbox_release_session_lock(int lock_fd) {
         return;
     }
     resolve_and_unlink_lock_if_idle(lock_fd, "sandboxshell_session_");
-    (void)flock(lock_fd, LOCK_UN);
+    flock(lock_fd, LOCK_UN);
     close(lock_fd);
 }
 
@@ -2504,7 +2504,7 @@ void Sandbox_release_commit_lock(int lock_fd) {
         return;
     }
     resolve_and_unlink_lock_if_idle(lock_fd, ".sandboxshell_commit_");
-    (void)flock(lock_fd, LOCK_UN);
+    flock(lock_fd, LOCK_UN);
     close(lock_fd);
 }
 
@@ -2802,10 +2802,10 @@ static int sandbox_commit_entries_locked(Sandbox *sandbox, PendingList *list,
                         ssize_t ln = readlink(e->real_path, lt, sizeof(lt) - 1);
                         if (ln > 0) {
                             lt[ln] = '\0';
-                            (void)atomic_replace_symlink(lt, e->base_path);
+                            atomic_replace_symlink(lt, e->base_path);
                         }
                     } else if (S_ISREG(hst.st_mode)) {
-                        (void)copy_file_native(e->real_path, e->base_path);
+                        copy_file_native(e->real_path, e->base_path);
                     }
                 }
             }
@@ -3155,6 +3155,27 @@ int Sandbox_run_commit_helper(const char *sandbox_root, const char *manifest_pat
     return res >= 0 ? 0 : 1;
 }
 
+void Sandbox_set_max_auth_attempts(Sandbox *sandbox, int max_attempts) {
+    if (!sandbox || max_attempts < 1) {
+        return;
+    }
+    sandbox->max_commit_auth_attempts = max_attempts;
+}
+
+int Sandbox_get_max_auth_attempts(const Sandbox *sandbox) {
+    if (!sandbox || sandbox->max_commit_auth_attempts < 1) {
+        return SB_DEFAULT_MAX_AUTH_ATTEMPTS;
+    }
+    return sandbox->max_commit_auth_attempts;
+}
+
+int Sandbox_get_auth_failures(const Sandbox *sandbox) {
+    if (!sandbox || sandbox->commit_auth_failures < 0) {
+        return 0;
+    }
+    return sandbox->commit_auth_failures;
+}
+
 int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *password,
                             PendingList *list, const int *selected, int n_selected) {
     if (!sandbox || !username || !password || !list || !selected || n_selected <= 0) {
@@ -3162,8 +3183,16 @@ int Sandbox_commit_selected(Sandbox *sandbox, const char *username, const char *
     }
 
     if (!Sandbox_verify_password(username, password)) {
+        int limit = Sandbox_get_max_auth_attempts(sandbox);
+        ++sandbox->commit_auth_failures;
+        if (sandbox->commit_auth_failures >= limit) {
+            Sandbox_rollback_all(sandbox);
+            sandbox->commit_auth_failures = 0;
+            return SB_COMMIT_ERR_AUTH_ROLLBACK;
+        }
         return SB_COMMIT_ERR_AUTH;
     }
+    sandbox->commit_auth_failures = 0;
 
     for (int i = 0; i < n_selected; ++i) {
         int idx = selected[i];
@@ -3556,6 +3585,7 @@ int Sandbox_rollback_all(Sandbox *sandbox) {
 
     int rc = snapshot_restore(sandbox->sandbox_root, snap_dir);
     if (rc == 0) {
+        sandbox->commit_auth_failures = 0;
         sb_refresh_baseline(sandbox);
     }
     return rc;

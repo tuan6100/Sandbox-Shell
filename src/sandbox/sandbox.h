@@ -53,6 +53,8 @@ typedef struct {
     pid_t sandbox_pid; ///< Process ID of sandboxed child
     int savepoint_counter; ///< Per-instance savepoint auto-increment counter
     int hist_counter; ///< Per-instance command history checkpoint counter
+    int max_commit_auth_attempts; ///< Max failed commit password attempts before auto-rollback (0 = default 5)
+    int commit_auth_failures; ///< Consecutive failed commit password attempts in this session
     int64_t baseline_sec; ///< Session baseline timestamp (CLOCK_REALTIME sec)
     int64_t baseline_nsec; ///< Session baseline timestamp (CLOCK_REALTIME nsec)
 } Sandbox;

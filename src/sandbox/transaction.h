@@ -65,6 +65,8 @@ extern "C" {
 
 /** Maximum number of independent snapshot roots tracked per transaction session. */
 #define SB_MAX_SNAPSHOT_ROOTS 32
+/** Default maximum failed commit password attempts before automatic full rollback. */
+#define SB_DEFAULT_MAX_AUTH_ATTEMPTS 5
 
 /**
  * @enum SbIsolationLevel
@@ -98,6 +100,7 @@ typedef enum {
     SB_COMMIT_ERR_CONFLICT = -3, ///< Host file modified concurrently after collect
     SB_COMMIT_ERR_IO = -4, ///< I/O failure during commit (batch rolled back)
     SB_COMMIT_ERR_PERM = -5, ///< Root privileges required and elevation via sudo failed
+    SB_COMMIT_ERR_AUTH_ROLLBACK = -6, ///< Max wrong password attempts reached; all staged changes rolled back
 } SandboxCommitError;
 
 /**
@@ -348,7 +351,31 @@ int Sandbox_acquire_commit_lock(const Sandbox *sandbox, int timeout_ms);
 void Sandbox_release_commit_lock(int lock_fd);
 
 /**
+ * @brief Configure the maximum number of consecutive failed commit password attempts
+ *        allowed before Sandbox_commit_selected() automatically rolls back all staged changes.
+ * @param sandbox      Active sandbox instance (no-op if NULL).
+ * @param max_attempts Positive threshold (>= 1; values < 1 are ignored).
+ */
+void Sandbox_set_max_auth_attempts(Sandbox *sandbox, int max_attempts);
+
+/**
+ * @brief Return the effective maximum failed commit password attempts threshold for a sandbox.
+ * @param sandbox Active sandbox instance (returns SB_DEFAULT_MAX_AUTH_ATTEMPTS if NULL or unset).
+ * @return Configured threshold (>= 1).
+ */
+int Sandbox_get_max_auth_attempts(const Sandbox *sandbox);
+
+/**
+ * @brief Return the current count of consecutive failed commit password attempts.
+ * @param sandbox Active sandbox instance (returns 0 if NULL).
+ * @return Number of consecutive failed attempts (>= 0).
+ */
+int Sandbox_get_auth_failures(const Sandbox *sandbox);
+
+/**
  * @brief Selectively commit specified pending entries to the real filesystem.
+ * Tracks consecutive wrong password failures; reaching Sandbox_get_max_auth_attempts()
+ * automatically executes Sandbox_rollback_all() and returns SB_COMMIT_ERR_AUTH_ROLLBACK.
  * @param sandbox Active sandbox.
  * @param username Host OS username.
  * @param password Host OS password (or "" for passwordless accounts).

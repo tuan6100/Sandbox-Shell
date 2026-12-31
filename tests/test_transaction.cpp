@@ -942,6 +942,49 @@ namespace Sandbox_release_commit_lock_test {
 
 } // namespace Sandbox_release_commit_lock_test
 
+namespace Sandbox_set_max_auth_attempts_test {
+
+    class Sandbox_set_max_auth_attempts : public TransactionFixture {};
+
+    TEST_F(Sandbox_set_max_auth_attempts, ConfiguresPositiveThresholdAndIgnoresInvalidValues) {
+        ::Sandbox_set_max_auth_attempts(nullptr, 3);
+        EXPECT_EQ(Sandbox_get_max_auth_attempts(sandbox_), SB_DEFAULT_MAX_AUTH_ATTEMPTS);
+
+        ::Sandbox_set_max_auth_attempts(sandbox_, 3);
+        EXPECT_EQ(Sandbox_get_max_auth_attempts(sandbox_), 3);
+
+        ::Sandbox_set_max_auth_attempts(sandbox_, 0);
+        ::Sandbox_set_max_auth_attempts(sandbox_, -5);
+        EXPECT_EQ(Sandbox_get_max_auth_attempts(sandbox_), 3);
+
+        ::Sandbox_set_max_auth_attempts(sandbox_, 1);
+        EXPECT_EQ(Sandbox_get_max_auth_attempts(sandbox_), 1);
+    }
+
+} // namespace Sandbox_set_max_auth_attempts_test
+
+namespace Sandbox_get_max_auth_attempts_test {
+
+    class Sandbox_get_max_auth_attempts : public TransactionFixture {};
+
+    TEST_F(Sandbox_get_max_auth_attempts, ReturnsDefaultFiveForNullAndFreshSandbox) {
+        EXPECT_EQ(::Sandbox_get_max_auth_attempts(nullptr), SB_DEFAULT_MAX_AUTH_ATTEMPTS);
+        EXPECT_EQ(::Sandbox_get_max_auth_attempts(sandbox_), 5);
+    }
+
+} // namespace Sandbox_get_max_auth_attempts_test
+
+namespace Sandbox_get_auth_failures_test {
+
+    class Sandbox_get_auth_failures : public TransactionFixture {};
+
+    TEST_F(Sandbox_get_auth_failures, StartsAtZeroAndHandlesNull) {
+        EXPECT_EQ(::Sandbox_get_auth_failures(nullptr), 0);
+        EXPECT_EQ(::Sandbox_get_auth_failures(sandbox_), 0);
+    }
+
+} // namespace Sandbox_get_auth_failures_test
+
 namespace Sandbox_commit_selected_test {
 
     class Sandbox_commit_selected : public TransactionFixture {};
@@ -960,6 +1003,47 @@ namespace Sandbox_commit_selected_test {
         EXPECT_EQ(::Sandbox_commit_selected(sandbox_, "nonexistent_user_99999", "wrong", pl, idx, 1), SB_COMMIT_ERR_AUTH);
 
         PendingList_destroy(pl);
+    }
+
+    TEST_F(Sandbox_commit_selected, AutoRollsBackAllStagedChangesWhenMaxAuthAttemptsExceeded) {
+        char tmp_dir[] = "/tmp/sb_auth_rb_XXXXXX";
+        ASSERT_NE(mkdtemp(tmp_dir), nullptr);
+
+        const std::string root = Sandbox_get_root(sandbox_);
+        const std::string staged_dir = root + "/upper" + tmp_dir;
+        const std::string staged_file = staged_dir + "/secret.txt";
+        ASSERT_EQ(sb_mkdir_p_local(staged_dir.c_str()), 0);
+        writeFile(staged_file, "uncommitted data\n");
+
+        PendingList *pl = Sandbox_collect_pending(sandbox_);
+        ASSERT_NE(pl, nullptr);
+        ASSERT_EQ(PendingList_count(pl), 1);
+        int idx[1] = {0};
+
+        Sandbox_set_max_auth_attempts(sandbox_, 3);
+        EXPECT_EQ(Sandbox_get_auth_failures(sandbox_), 0);
+
+        // Attempt 1 & 2: fail auth, staged file must remain intact
+        EXPECT_EQ(::Sandbox_commit_selected(sandbox_, "nonexistent_user_99999", "wrong1", pl, idx, 1), SB_COMMIT_ERR_AUTH);
+        EXPECT_EQ(Sandbox_get_auth_failures(sandbox_), 1);
+        EXPECT_EQ(access(staged_file.c_str(), F_OK), 0);
+
+        EXPECT_EQ(::Sandbox_commit_selected(sandbox_, "nonexistent_user_99999", "wrong2", pl, idx, 1), SB_COMMIT_ERR_AUTH);
+        EXPECT_EQ(Sandbox_get_auth_failures(sandbox_), 2);
+        EXPECT_EQ(access(staged_file.c_str(), F_OK), 0);
+
+        // Attempt 3 (reaches configured threshold 3): must auto-rollback all staged changes and reset counter
+        EXPECT_EQ(::Sandbox_commit_selected(sandbox_, "nonexistent_user_99999", "wrong3", pl, idx, 1), SB_COMMIT_ERR_AUTH_ROLLBACK);
+        EXPECT_EQ(Sandbox_get_auth_failures(sandbox_), 0);
+        EXPECT_NE(access(staged_file.c_str(), F_OK), 0);
+
+        PendingList *pl_after = Sandbox_collect_pending(sandbox_);
+        ASSERT_NE(pl_after, nullptr);
+        EXPECT_EQ(PendingList_count(pl_after), 0);
+        PendingList_destroy(pl_after);
+        PendingList_destroy(pl);
+
+        rmdir(tmp_dir);
     }
 
 } // namespace Sandbox_commit_selected_test

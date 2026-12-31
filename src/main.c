@@ -4037,13 +4037,9 @@ static void builtin_commit(const char *arg) {
     }
 
     char pwd_buf[256] = {0};
-    const char *pwd = nullptr;
     bool passwordless_user = Sandbox_user_has_no_password(pw->pw_name) != 0;
 
-    if (g_auto_commit_enabled) {
-        // Fast-commit mode: skip y/N and password prompts using one-time verified credentials
-        pwd = g_auto_commit_password;
-    } else {
+    if (!g_auto_commit_enabled) {
         /* Confirmation and authentication
          * Restore canonical mode for the y/N prompt */
         struct termios saved2;
@@ -4069,26 +4065,11 @@ static void builtin_commit(const char *arg) {
             PendingList_destroy(pl);
             return;
         }
-
-        if (passwordless_user) {
-            pwd = "";
-        } else if (read_password_prompt("Enter your password: ", pwd_buf, sizeof(pwd_buf)) == 0) {
-            pwd = pwd_buf;
-        }
-
-        if (!pwd || (*pwd == '\0' && !passwordless_user)) {
-            secure_zero(pwd_buf, sizeof(pwd_buf));
-            fprintf(stderr, "commit: no password provided\n");
-            free(sel);
-            PendingList_destroy(pl);
-            return;
-        }
     }
 
     // Build index array from selection
     int *indices = malloc((size_t)n * sizeof(int));
     if (!indices) {
-        secure_zero(pwd_buf, sizeof(pwd_buf));
         fprintf(stderr, "commit: out of memory\n");
         free(sel);
         PendingList_destroy(pl);
@@ -4101,13 +4082,61 @@ static void builtin_commit(const char *arg) {
         }
     }
 
-    int fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, pwd, pl, indices, nidx);
+    int fs_result = SB_COMMIT_ERR_AUTH;
+    if (g_auto_commit_enabled) {
+        fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, g_auto_commit_password, pl, indices, nidx);
+    } else if (passwordless_user) {
+        fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, "", pl, indices, nidx);
+    } else {
+        for (;;) {
+            if (read_password_prompt("Enter your password: ", pwd_buf, sizeof(pwd_buf)) != 0 ||
+                pwd_buf[0] == '\0') {
+                secure_zero(pwd_buf, sizeof(pwd_buf));
+                fprintf(stderr, "commit: no password provided\n");
+                free(indices);
+                free(sel);
+                PendingList_destroy(pl);
+                return;
+            }
+            fs_result = Sandbox_commit_selected(g_sandbox, pw->pw_name, pwd_buf, pl, indices, nidx);
+            secure_zero(pwd_buf, sizeof(pwd_buf));
+            if (fs_result != SB_COMMIT_ERR_AUTH) {
+                break;
+            }
+            int fails = Sandbox_get_auth_failures(g_sandbox);
+            int limit = Sandbox_get_max_auth_attempts(g_sandbox);
+            int rem = limit - fails;
+            if (rem > 0) {
+                fprintf(stderr,
+                        "commit: authentication failed (%d/%d attempt%s — %d remaining before automatic rollback)\n",
+                        fails, limit, fails == 1 ? "" : "s", rem);
+            }
+        }
+    }
+
     secure_zero(pwd_buf, sizeof(pwd_buf));
     free(indices);
     free(sel);
     PendingList_destroy(pl);
 
-    if (fs_result == SB_COMMIT_ERR_AUTH) {
+    if (fs_result == SB_COMMIT_ERR_AUTH_ROLLBACK) {
+        if (g_auto_commit_enabled) {
+            secure_zero(g_auto_commit_password, sizeof(g_auto_commit_password));
+            g_auto_commit_enabled = false;
+        }
+        if (g_in_sandbox_dir) {
+            const char *home = getenv("HOME");
+            if (home && chdir(home) != 0) {
+                // Best-effort return to $HOME
+            }
+            g_in_sandbox_dir = false;
+        }
+        populate_sandbox_mirror();
+        fprintf(stderr,
+                "\033[31;1mcommit: maximum password attempts (%d) reached — "
+                "all staged sandbox changes have been automatically rolled back.\033[0m\n",
+                Sandbox_get_max_auth_attempts(g_sandbox));
+    } else if (fs_result == SB_COMMIT_ERR_AUTH) {
         fprintf(stderr, "commit: authentication failed\n");
     } else if (fs_result == SB_COMMIT_ERR_BUSY) {
         fprintf(stderr, "commit: timed out waiting for another sandbox session to finish committing\n");
@@ -5251,6 +5280,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sandboxshell: failed to create sandbox\n");
         return EXIT_FAILURE;
     }
+    Sandbox_set_max_auth_attempts(g_sandbox, args.max_auth_attempts);
 
     // Enforce single-sandbox concurrency when --exclusive (-ex) or -i serializable is active
     g_exclusive_session = args.exclusive_session != 0;

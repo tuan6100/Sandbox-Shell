@@ -157,6 +157,40 @@ namespace cli_args_parse_test {
         EXPECT_NE(err3.find("--help"), std::string::npos);
     }
 
+    TEST(cli_args_parse, ParsesMaxAuthAttemptsAndRejectsInvalidValues) {
+        ParsedCli def({"sandboxshell"});
+        EXPECT_EQ(def.args.has_error, 0);
+        EXPECT_EQ(def.args.max_auth_attempts, CLI_DEFAULT_MAX_AUTH_ATTEMPTS);
+        EXPECT_EQ(def.args.max_auth_attempts, 5);
+
+        ParsedCli long_opt({"sandboxshell", "--max-auth-attempts", "3"});
+        EXPECT_EQ(long_opt.args.has_error, 0);
+        EXPECT_EQ(long_opt.args.max_auth_attempts, 3);
+
+        ParsedCli short_opt({"sandboxshell", "-ma", "1"});
+        EXPECT_EQ(short_opt.args.has_error, 0);
+        EXPECT_EQ(short_opt.args.max_auth_attempts, 1);
+
+        ParsedCli eq_opt({"sandboxshell", "--max-auth-attempts=10"});
+        EXPECT_EQ(eq_opt.args.has_error, 0);
+        EXPECT_EQ(eq_opt.args.max_auth_attempts, 10);
+
+        for (const auto &bad_argv : std::vector<std::vector<std::string>>{
+                 {"sandboxshell", "--max-auth-attempts"},
+                 {"sandboxshell", "--max-auth-attempts", "0"},
+                 {"sandboxshell", "-ma", "-2"},
+                 {"sandboxshell", "-ma", "abc"},
+                 {"sandboxshell", "--max-auth-attempts=0"},
+                 {"sandboxshell", "--max-auth-attempts=xyz"},
+             }) {
+            testing::internal::CaptureStderr();
+            ParsedCli bad(bad_argv);
+            std::string err = testing::internal::GetCapturedStderr();
+            EXPECT_EQ(bad.args.has_error, 1);
+            EXPECT_NE(err.find("--help"), std::string::npos);
+        }
+    }
+
 } // namespace cli_args_parse_test
 
 namespace cli_args_print_usage_test {
