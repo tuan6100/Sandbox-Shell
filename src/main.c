@@ -4746,6 +4746,42 @@ static void exec_command_with_env(char *const *args) {
     _exit(EXIT_FAILURE);
 }
 
+static bool pipeline_requests_sudo(const Command *first) {
+    for (const Command *c = first; c && c->argc > 0; c = c->next) {
+        int idx = 0;
+        while (idx < c->argc && c->args[idx] != nullptr) {
+            const char *tok = c->args[idx];
+            const char *eq = strchr(tok, '=');
+            if (!eq || eq == tok || (!isalpha((unsigned char)tok[0]) && tok[0] != '_')) {
+                break;
+            }
+            bool valid_key = true;
+            for (const char *p = tok + 1; p < eq; ++p) {
+                if (!isalnum((unsigned char)*p) && *p != '_') {
+                    valid_key = false;
+                    break;
+                }
+            }
+            if (!valid_key) {
+                break;
+            }
+            ++idx;
+        }
+        if (idx < c->argc && c->args[idx] != nullptr) {
+            const char *cmd = c->args[idx];
+            if (strcmp(cmd, "sudo") == 0 ||
+                strcmp(cmd, "/usr/bin/sudo") == 0 ||
+                strcmp(cmd, "/bin/sudo") == 0) {
+                return true;
+            }
+        }
+        if (!c->pipe_to_next) {
+            break;
+        }
+    }
+    return false;
+}
+
 static void execute_pipeline(Command *first) {
     // Count commands in the pipeline
     int n = 0;
@@ -4842,6 +4878,9 @@ static void execute_pipeline(Command *first) {
     signal(SIGQUIT, SIG_DFL);
     secure_zero(g_auto_commit_password, sizeof(g_auto_commit_password));
     if (g_container) {
+        if (g_strict_mode && pipeline_requests_sudo(first)) {
+            Container_set_strict_sudo(g_container, 1);
+        }
         Container_enter(g_container);
     } else if (g_sandbox) {
         char cwd[4096];

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <pwd.h>
 #include <sched.h>
 #include <string>
 #include <vector>
@@ -335,6 +336,7 @@ namespace Container_set_strict_test {
         const std::string fname = "sandbox_gtest_strict_" + std::to_string(getpid()) + ".txt";
         const std::string host_tmp = "/tmp/" + fname;
         const std::string upper_tmp = root + "/upper/tmp/" + fname;
+        const uid_t orig_uid = getuid();
         unlink(host_tmp.c_str());
         pid_t pid = fork();
         ASSERT_GE(pid, 0);
@@ -343,6 +345,9 @@ namespace Container_set_strict_test {
             setenv("SSH_AUTH_SOCK", "/tmp/fake-agent.sock", 1);
             if (Container_enter(container) != 0) {
                 _exit(10);
+            }
+            if (orig_uid != 0 && getuid() != orig_uid) {
+                _exit(22);
             }
             if (std::getenv("DISPLAY") != nullptr || std::getenv("SSH_AUTH_SOCK") != nullptr) {
                 _exit(11);
@@ -426,7 +431,192 @@ namespace Container_set_strict_test {
         Sandbox_destroy(sandbox);
     }
 
+    TEST(Container_set_strict, AllowsSelfSuAndBlocksOtherUsersInStrictMode) {
+        const uid_t orig_uid = getuid();
+        if (orig_uid == 0) {
+            GTEST_SKIP() << "Strict mode self-su test requires non-root user";
+        }
+        struct passwd *pw = getpwuid(orig_uid);
+        if (!pw || !pw->pw_name || pw->pw_name[0] == '\0') {
+            GTEST_SKIP() << "Current user not found in passwd database";
+        }
+        struct stat su_st{};
+        if (lstat("/usr/bin/su", &su_st) != 0 || !S_ISREG(su_st.st_mode)) {
+            GTEST_SKIP() << "/usr/bin/su is not a regular file on this host";
+        }
+
+        const std::string cur_user = pw->pw_name;
+        Sandbox *sandbox = Sandbox_create();
+        ASSERT_NE(sandbox, nullptr);
+        Container *container = Container_create(Sandbox_get_root(sandbox));
+        ASSERT_NE(container, nullptr);
+        if (!container->can_newns || !container->can_newuser) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
+        }
+        Container_set_strict(container, 1);
+
+        // 1. su <current_user> must succeed, keep real UID, and keep strict caps/NO_NEW_PRIVS/seccomp intact
+        pid_t p_self = fork();
+        ASSERT_GE(p_self, 0);
+        if (p_self == 0) {
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            const std::string expected_uid = std::to_string(orig_uid);
+            const std::string cmd =
+                "test \"$(id -u)\" = \"" + expected_uid + "\" && "
+                "grep -q '^NoNewPrivs:\t1$' /proc/self/status && "
+                "grep -q '^CapEff:\t0000000000000000$' /proc/self/status && "
+                "grep -q '^CapBnd:\t0000000000000000$' /proc/self/status && "
+                "! unshare -U true 2>/dev/null";
+            execl("/usr/bin/su", "su", cur_user.c_str(), "-s", "/bin/sh", "-c", cmd.c_str(),
+                  static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        int st_self = 0;
+        ASSERT_EQ(waitpid(p_self, &st_self, 0), p_self);
+        ASSERT_TRUE(WIFEXITED(st_self));
+        EXPECT_EQ(WEXITSTATUS(st_self), 0);
+
+        // 2. su root (and bare `su`) must be denied in strict mode
+        pid_t p_root = fork();
+        ASSERT_GE(p_root, 0);
+        if (p_root == 0) {
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            execl("/usr/bin/su", "su", "root", "-s", "/bin/sh", "-c", "true",
+                  static_cast<char *>(nullptr));
+            _exit(127);
+        }
+        int st_root = 0;
+        ASSERT_EQ(waitpid(p_root, &st_root, 0), p_root);
+        ASSERT_TRUE(WIFEXITED(st_root));
+        EXPECT_NE(WEXITSTATUS(st_root), 0);
+
+        // 3. /usr/bin/sudo must execute cleanly as a deny stub (exit 1, not EACCES/126/127)
+        struct stat sudo_st{};
+        if (lstat("/usr/bin/sudo", &sudo_st) == 0 && S_ISREG(sudo_st.st_mode)) {
+            pid_t p_sudo = fork();
+            ASSERT_GE(p_sudo, 0);
+            if (p_sudo == 0) {
+                if (Container_enter(container) != 0) {
+                    _exit(10);
+                }
+                int devnull = open("/dev/null", O_WRONLY);
+                if (devnull >= 0) {
+                    dup2(devnull, STDERR_FILENO);
+                    close(devnull);
+                }
+                execl("/usr/bin/sudo", "sudo", "true", static_cast<char *>(nullptr));
+                _exit(127);
+            }
+            int st_sudo = 0;
+            ASSERT_EQ(waitpid(p_sudo, &st_sudo, 0), p_sudo);
+            ASSERT_TRUE(WIFEXITED(st_sudo));
+            EXPECT_EQ(WEXITSTATUS(st_sudo), 1);
+        }
+
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+    }
+
 } // namespace Container_set_strict_test
+
+namespace Container_set_strict_sudo_test {
+
+    TEST(Container_set_strict_sudo, NullContainerIsSafeNoOpAndTogglesFlag) {
+        Container_set_strict_sudo(nullptr, 1);
+        Container_set_strict_sudo(nullptr, 0);
+
+        Container *c = Container_create("/tmp");
+        ASSERT_NE(c, nullptr);
+        EXPECT_EQ(c->strict_sudo, 0);
+
+        Container_set_strict_sudo(c, 1);
+        EXPECT_EQ(c->strict_sudo, 1);
+
+        Container_set_strict_sudo(c, 0);
+        EXPECT_EQ(c->strict_sudo, 0);
+
+        Container_destroy(c);
+    }
+
+    TEST(Container_set_strict_sudo, AllowsOfflineLocalSystemInstallWhileEnforcingStrictHardening) {
+        const uid_t orig_uid = getuid();
+        if (orig_uid == 0) {
+            GTEST_SKIP() << "Strict sudo test requires non-root user";
+        }
+        struct stat sudo_st{};
+        if (lstat("/usr/bin/sudo", &sudo_st) != 0 || !S_ISREG(sudo_st.st_mode)) {
+            GTEST_SKIP() << "/usr/bin/sudo is not a regular file on this host";
+        }
+
+        Sandbox *sandbox = Sandbox_create();
+        ASSERT_NE(sandbox, nullptr);
+        const std::string root = Sandbox_get_root(sandbox);
+        Container *container = Container_create(root.c_str());
+        ASSERT_NE(container, nullptr);
+        if (!container->can_newns || !container->can_newuser) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
+        }
+        Container_set_strict(container, 1);
+        Container_set_strict_sudo(container, 1);
+
+        const std::string bin_name = "sb_gtest_strict_app_" + std::to_string(getpid());
+        const std::string host_bin = "/usr/local/bin/" + bin_name;
+        const std::string upper_bin = root + "/upper" + host_bin;
+
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            setenv("DISPLAY", ":0", 1);
+            setenv("SSH_AUTH_SOCK", "/tmp/fake-agent.sock", 1);
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            const std::string script =
+                "set -e; "
+                "test \"$(id -u)\" = \"0\"; "
+                "test \"$SANDBOXSHELL_STRICT\" = \"1\"; "
+                "test -z \"$DISPLAY\" && test -z \"$SSH_AUTH_SOCK\"; "
+                "grep -q '^NoNewPrivs:\t1$' /proc/self/status; "
+                "grep -q '^CapEff:\t0000000000000000$' /proc/self/status; "
+                "grep -q '^CapBnd:\t0000000000000000$' /proc/self/status; "
+                "! unshare -U true 2>/dev/null; "
+                "test ! -e /tmp/.X11-unix; "
+                "printf '#!/bin/sh\\necho STRICT_LOCAL_APP_OK\\n' > " + host_bin + "; "
+                "chmod 0755 " + host_bin + "; "
+                "chown 105:108 " + host_bin + "; "
+                "test \"$(" + host_bin + ")\" = \"STRICT_LOCAL_APP_OK\"";
+            execl("/usr/bin/sudo", "sudo", "sh", "-c", script.c_str(), static_cast<char *>(nullptr));
+            _exit(127);
+        }
+
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+
+        // Installed app must NOT leak to real host, and MUST be staged in overlay upperdir
+        struct stat st{};
+        EXPECT_NE(lstat(host_bin.c_str(), &st), 0);
+        EXPECT_EQ(lstat(upper_bin.c_str(), &st), 0);
+
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+    }
+
+} // namespace Container_set_strict_sudo_test
 
 namespace Container_enter_test {
 

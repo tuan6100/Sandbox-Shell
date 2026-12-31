@@ -34,10 +34,21 @@ extern "C" {
  *            with empty read-only `tmpfs`, and credential files (`~/.netrc`,
  *            `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`) with read-only `/dev/null`.
  *      - Environment & Shim Hardening:
+ *          * Maps the user namespace directly to the real non-root UID/GID (never UID 0)
+ *            for regular commands; when a command is explicitly launched with `sudo` at
+ *            the SandboxShell prompt (`strict_sudo`), maps container UID 0 to the caller's
+ *            unprivileged host UID so offline local installers (`rpm -i`, `dpkg -i`,
+ *            `make install`) can write into OverlayFS system paths while retaining zero
+ *            host privileges, offline networking, secret masking, PID/IPC isolation,
+ *            zero capabilities, `NO_NEW_PRIVS`, and the strict `seccomp-bpf` filter.
  *          * Scrubs `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `XAUTHORITY`,
  *            `PULSE_SERVER`, `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `SSH_AGENT_PID`,
  *            `GPG_AGENT_INFO`, and `DOCKER_HOST`; sets `SANDBOXSHELL_STRICT=1`.
- *          * Omits fake `sudo`, virtual shadow stubs, and `LD_PRELOAD` injection.
+ *          * Binds a read-only self-only `su` shim over `/usr/bin/su` (and `/bin/su`) so
+ *            `su $USER` can launch the user's interactive shell inside the same strict
+ *            sandbox while rejecting switching to `root` or any other user, and binds a
+ *            read-only `sudo` stub (denying elevation inside subshells, or executing
+ *            directly in sandbox-only UID 0 when `strict_sudo` is active).
  *      - Capability Drop & Seccomp-BPF Filter:
  *          * Clears ambient, bounding, effective, permitted, and inheritable Linux
  *            capabilities to zero (`CapEff = 0`, `CapBnd = 0`).
@@ -63,6 +74,7 @@ typedef struct {
     int can_newipc; // 1 if IPC namespaces (CLONE_NEWIPC) can be created (used in strict mode), 0 otherwise
     int can_newpid; // 1 if PID namespaces (CLONE_NEWPID) can be created (used in strict mode), 0 otherwise
     int strict_mode; // 1 to enforce hardened isolation (net/ipc/pid/seccomp/masking), 0 for default dev mode
+    int strict_sudo; // 1 for per-command offline local install via `sudo` inside strict mode (sandbox UID 0, still 0 caps/seccomp/offline)
     int apparmor_userns_restricted; // 1 if kernel.apparmor_restrict_unprivileged_userns blocks unprivileged userns
     char *allowed_writes[256]; // Canonical host paths bind-mounted directly through the overlay (ignored in strict mode)
     int allowed_write_count; // Number of registered paths in allowed_writes (max 256)
@@ -105,6 +117,22 @@ void Container_add_snapshot_root(Container *c, const char *path);
  * @param enable Non-zero to enable strict mode, 0 for default dev mode.
  */
 void Container_set_strict(Container *c, int enable);
+
+/**
+ * @brief Enable sandbox-only fake-root (`sudo`) for a single strict-mode command
+ *        invoked directly at the SandboxShell prompt (e.g. offline `sudo rpm -i`
+ *        or `sudo dpkg -i`).
+ *
+ * Preserves all strict-mode kernel boundaries: offline network (`CLONE_NEWNET`),
+ * isolated IPC & PID namespaces (with orphan reaping), masked `$HOME` credentials,
+ * scrubbed GUI/agent env, zero Linux capabilities (`CapEff=0`, `CapBnd=0`),
+ * `PR_SET_NO_NEW_PRIVS`, and the strict `seccomp-bpf` syscall filter.
+ * Ignored unless strict mode is also enabled.
+ *
+ * @param c Pointer to Container struct (safely ignored if NULL).
+ * @param enable Non-zero to enable strict-mode local install `sudo`, 0 to disable.
+ */
+void Container_set_strict_sudo(Container *c, int enable);
 
 /**
  * @brief Enter the isolated container environment.
