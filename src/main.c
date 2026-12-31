@@ -4409,6 +4409,7 @@ static void builtin_rollback(const char *arg) {
     // Filter/sort flags passed directly to rollback imply selective rollback
     if (strncmp(arg, "--path", 6) == 0 || (strncmp(arg, "-p", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--name", 6) == 0 || (strncmp(arg, "-n", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        strncmp(arg, "--pattern", 9) == 0 || (strncmp(arg, "-g", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--status", 8) == 0 ||
         strncmp(arg, "--sort", 6) == 0 || (strncmp(arg, "-o", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--desc", 6) == 0 || strncmp(arg, "--asc", 5) == 0) {

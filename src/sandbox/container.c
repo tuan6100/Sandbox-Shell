@@ -123,14 +123,14 @@ static int write_proc_file(const char *path, const char *content) {
 static void setup_id_maps(uid_t uid, gid_t gid, bool map_as_root) {
     write_proc_file("/proc/self/setgroups", "deny");
 
-    unsigned inner_uid = map_as_root ? 0u : (unsigned)uid;
-    unsigned inner_gid = map_as_root ? 0u : (unsigned)gid;
+    unsigned inner_uid = map_as_root ? 0u : uid;
+    unsigned inner_gid = map_as_root ? 0u : gid;
 
     char buf[64];
-    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_uid, (unsigned)uid);
+    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_uid, uid);
     write_proc_file("/proc/self/uid_map", buf);
 
-    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_gid, (unsigned)gid);
+    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_gid, gid);
     write_proc_file("/proc/self/gid_map", buf);
 }
 
