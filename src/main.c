@@ -1872,56 +1872,72 @@ static char *readline_with_completion(const char *prompt) {
     }                                                              \
     _found; })
 
-                // history ring scan
-                for (int hi = 0; hi < g_history.count; ++hi) {
-                    const char *hcmd = history_get(hi);
-                    if (!hcmd) {
-                        continue;
-                    }
+                // Context-aware completion for `sbx <subcommand> [options]`
+                char before_word[RL_BUF_SIZE];
+                size_t bw_len = (size_t)ws < sizeof(before_word) - 1 ? (size_t)ws : sizeof(before_word) - 1;
+                memcpy(before_word, buf, bw_len);
+                before_word[bw_len] = '\0';
 
-                    if (is_first_word) {
-                        // Extract first token
-                        char tok[256];
-                        if (sscanf(hcmd, "%255s", tok) != 1) {
+                const char *sb_cands[32];
+                int sb_n = Autocomplete_complete_sb_command(before_word, prefix, sb_cands, 32);
+                if (sb_n >= 0) {
+                    for (int si = 0; si < sb_n; ++si) {
+                        if (!ALREADY_HAVE(sb_cands[si])) {
+                            PUSH_CAND(strdup(sb_cands[si]));
+                        }
+                    }
+                } else {
+                    // history ring scan
+                    for (int hi = 0; hi < g_history.count; ++hi) {
+                        const char *hcmd = history_get(hi);
+                        if (!hcmd) {
                             continue;
                         }
-                        if (strncmp(tok, prefix, pfxlen) != 0) {
-                            continue;
-                        }
-                        if (!ALREADY_HAVE(tok)) {
-                            PUSH_CAND(strdup(tok));
-                        }
-                    } else {
-                        /* Look at the argument in the same position as cursor
-                         * Simple heuristic: match ANY token in the cmd line */
-                        char line_copy[RL_BUF_SIZE];
-                        strncpy(line_copy, hcmd, RL_BUF_SIZE - 1);
-                        line_copy[RL_BUF_SIZE - 1] = '\0';
-                        char *sp = nullptr;
-                        char *tok = strtok_r(line_copy, " \t", &sp);
-                        tok = strtok_r(nullptr, " \t", &sp); // skip cmd
-                        while (tok) {
-                            if (strncmp(tok, prefix, pfxlen) == 0 && !ALREADY_HAVE(tok)) {
+
+                        if (is_first_word) {
+                            // Extract first token
+                            char tok[256];
+                            if (sscanf(hcmd, "%255s", tok) != 1) {
+                                continue;
+                            }
+                            if (strncmp(tok, prefix, pfxlen) != 0) {
+                                continue;
+                            }
+                            if (!ALREADY_HAVE(tok)) {
                                 PUSH_CAND(strdup(tok));
                             }
-                            tok = strtok_r(nullptr, " \t", &sp);
+                        } else {
+                            /* Look at the argument in the same position as cursor
+                             * Simple heuristic: match ANY token in the cmd line */
+                            char line_copy[RL_BUF_SIZE];
+                            strncpy(line_copy, hcmd, RL_BUF_SIZE - 1);
+                            line_copy[RL_BUF_SIZE - 1] = '\0';
+                            char *sp = nullptr;
+                            char *tok = strtok_r(line_copy, " \t", &sp);
+                            tok = strtok_r(nullptr, " \t", &sp); // skip cmd
+                            while (tok) {
+                                if (strncmp(tok, prefix, pfxlen) == 0 && !ALREADY_HAVE(tok)) {
+                                    PUSH_CAND(strdup(tok));
+                                }
+                                tok = strtok_r(nullptr, " \t", &sp);
+                            }
                         }
                     }
-                }
 
-                if (g_autocomplete) {
-                    int tcount = 0;
-                    char **tresults = Autocomplete_query(
-                        g_autocomplete,
-                        prefix,
-                        &tcount
-                    );
-                    for (int ti = 0; ti < tcount; ++ti) {
-                        if (!ALREADY_HAVE(tresults[ti])) {
-                            PUSH_CAND(strdup(tresults[ti]));
+                    if (g_autocomplete) {
+                        int tcount = 0;
+                        char **tresults = Autocomplete_query(
+                            g_autocomplete,
+                            prefix,
+                            &tcount
+                        );
+                        for (int ti = 0; ti < tcount; ++ti) {
+                            if (!ALREADY_HAVE(tresults[ti])) {
+                                PUSH_CAND(strdup(tresults[ti]));
+                            }
                         }
+                        Autocomplete_free_results(tresults, tcount);
                     }
-                    Autocomplete_free_results(tresults, tcount);
                 }
 
 #undef PUSH_CAND
@@ -3648,7 +3664,7 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                 printf("  ! Usage: e <1-%d|file> [vim|nano]\n", view_n);
                 continue;
             }
-            (void)parser_next_token(&cur, editor_tok, sizeof(editor_tok));
+            parser_next_token(&cur, editor_tok, sizeof(editor_tok));
             int idx = find_single_pending_view_index(pl, view_idx, view_n, target_tok);
             if (idx < 0) {
                 printf("  ! invalid file '%s' (use e 1-%d or exact file name)\n", target_tok, view_n);
@@ -3975,11 +3991,11 @@ static void builtin_commit(const char *arg) {
                 if (strcmp(p, "6") == 0 || strncmp(p, "6 ", 2) == 0) {
                     want_edit = true;
                     const char *cur = p + 1;
-                    (void)parser_next_token(&cur, ed_override, sizeof(ed_override));
+                    parser_next_token(&cur, ed_override, sizeof(ed_override));
                 } else if (strcmp(p, "edit") == 0 || strncmp(p, "edit ", 5) == 0) {
                     want_edit = true;
                     const char *cur = p + 4;
-                    (void)parser_next_token(&cur, ed_override, sizeof(ed_override));
+                    parser_next_token(&cur, ed_override, sizeof(ed_override));
                 } else if (strcmp(p, "vim") == 0 || strcmp(p, "nano") == 0 || strcmp(p, "vi") == 0) {
                     want_edit = true;
                     copy_str_trunc(ed_override, sizeof(ed_override), p);
@@ -4768,7 +4784,7 @@ static void execute_pipeline(Command *first) {
         if (isatty(STDIN_FILENO) && tcsetpgrp(STDIN_FILENO, container_pid) == 0) {
             gave_tty = true;
         }
-        g_fg_pgid = (sig_atomic_t)container_pid;
+        g_fg_pgid = container_pid;
 
         int wstatus = 0;
         int forwarded_term = 0;
@@ -5368,15 +5384,13 @@ int main(int argc, char **argv) {
     }
 
     /* Create sandbox mirror for the starting CWD and populate it with
-     * the real directory contents (shallow copy-on-cd).
-     */
+     * the real directory contents (shallow copy-on-cd). */
     populate_sandbox_mirror();
 
     /* Container namespace isolation
      * Probes which Linux namespaces the kernel permits and prepares a
      * Container struct.  Container_enter() is called inside each child
-     * fork() to apply the isolation.  Never returns nullptr.
-     */
+     * fork() to apply the isolation.  Never returns nullptr. */
     g_container = Container_create(Sandbox_get_root(g_sandbox));
     if (g_container && !g_container->can_newns) {
         char self_exe[4096] = "/path/to/sandboxshell";
@@ -5496,7 +5510,7 @@ int main(int argc, char **argv) {
         unsetenv("SANDBOX_PASSWORD");
     }
 
-    // Autocomplete
+    // Autocomplete (subcommands/flags for `sbx` are completed contextually via Autocomplete_complete_sb_command)
     g_autocomplete = Autocomplete_create();
     if (g_autocomplete) {
         Autocomplete_add(g_autocomplete, "cd");
@@ -5506,35 +5520,6 @@ int main(int argc, char **argv) {
         Autocomplete_add(g_autocomplete, "exit");
         Autocomplete_add(g_autocomplete, "help");
         Autocomplete_add(g_autocomplete, "sbx");
-        Autocomplete_add(g_autocomplete, "sbx help");
-        Autocomplete_add(g_autocomplete, "sbx status");
-        Autocomplete_add(g_autocomplete, "sbx status --path");
-        Autocomplete_add(g_autocomplete, "sbx status --name");
-        Autocomplete_add(g_autocomplete, "sbx status --pattern");
-        Autocomplete_add(g_autocomplete, "sbx status --status");
-        Autocomplete_add(g_autocomplete, "sbx status --sort");
-        Autocomplete_add(g_autocomplete, "sbx commit");
-        Autocomplete_add(g_autocomplete, "sbx commit --top");
-        Autocomplete_add(g_autocomplete, "sbx commit --end");
-        Autocomplete_add(g_autocomplete, "sbx commit --words");
-        Autocomplete_add(g_autocomplete, "sbx commit --replace");
-        Autocomplete_add(g_autocomplete, "sbx commit --markers");
-        Autocomplete_add(g_autocomplete, "sbx commit --path");
-        Autocomplete_add(g_autocomplete, "sbx commit --name");
-        Autocomplete_add(g_autocomplete, "sbx commit --pattern");
-        Autocomplete_add(g_autocomplete, "sbx commit --sort");
-        Autocomplete_add(g_autocomplete, "sbx rollback");
-        Autocomplete_add(g_autocomplete, "sbx rollback -i");
-        Autocomplete_add(g_autocomplete, "sbx rollback -f");
-        Autocomplete_add(g_autocomplete, "sbx rollback --path");
-        Autocomplete_add(g_autocomplete, "sbx rollback --name");
-        Autocomplete_add(g_autocomplete, "sbx rollback --pattern");
-        Autocomplete_add(g_autocomplete, "sbx rollback --sort");
-        Autocomplete_add(g_autocomplete, "sbx savepoint");
-        Autocomplete_add(g_autocomplete, "sbx auto-commit");
-        Autocomplete_add(g_autocomplete, "sbx auto-commit on");
-        Autocomplete_add(g_autocomplete, "sbx auto-commit off");
-        Autocomplete_add(g_autocomplete, "sbx auto-commit status");
         // Seed trie from system shell histories (bash/zsh/fish)
         history_load_system(g_autocomplete);
     }
@@ -5801,7 +5786,7 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
-                    /* Populate sandbox mirror for the new directory */
+                    // Populate sandbox mirror for the new directory
                     populate_sandbox_mirror();
                 }
                 // cd swallows the entire pipe chain if any (cd | foo is nonsense)

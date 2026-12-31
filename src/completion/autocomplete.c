@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "autocomplete.h"
+#include <ctype.h>
 #include <dirent.h> 
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,6 +198,162 @@ void Autocomplete_free_results(char **results, int count) {
         free(results[i]);
     }
     free(results);
+}
+
+static bool ac_next_token(const char **cursor, char *out, size_t out_sz) {
+    if (!cursor || !*cursor || !out || out_sz == 0) {
+        return false;
+    }
+    const char *p = *cursor;
+    while (*p && isspace((unsigned char)*p)) {
+        ++p;
+    }
+    if (*p == '\0') {
+        *cursor = p;
+        return false;
+    }
+    size_t n = 0;
+    while (*p && !isspace((unsigned char)*p)) {
+        if (n + 1 < out_sz) {
+            out[n++] = *p;
+        }
+        ++p;
+    }
+    out[n] = '\0';
+    *cursor = p;
+    return true;
+}
+
+static int ac_collect_prefix_matches(const char *const *pool, size_t pool_len,
+                                     const char *prefix, const char **out_cands, int max_cands) {
+    size_t plen = prefix ? strlen(prefix) : 0;
+    int count = 0;
+    for (size_t i = 0; i < pool_len && count < max_cands; ++i) {
+        if (plen == 0 || strncmp(pool[i], prefix, plen) == 0) {
+            out_cands[count++] = pool[i];
+        }
+    }
+    return count;
+}
+
+int Autocomplete_complete_sb_command(const char *line_before_word, const char *prefix,
+                                     const char **out_cands, int max_cands) {
+    if (!line_before_word || !out_cands || max_cands <= 0) {
+        return -1;
+    }
+
+    /* Support completing after a command separator (`;` or `|`). */
+    const char *seg = line_before_word;
+    for (const char *p = line_before_word; *p; ++p) {
+        if (*p == ';' || *p == '|') {
+            seg = p + 1;
+        }
+    }
+
+    const char *cur = seg;
+    char cmd_tok[64] = {0};
+    if (!ac_next_token(&cur, cmd_tok, sizeof(cmd_tok))) {
+        return -1;
+    }
+    if (strcmp(cmd_tok, "sbx") != 0) {
+        return -1;
+    }
+
+    /* Token 1: `sbx <subcommand>` */
+    char sub_tok[64] = {0};
+    if (!ac_next_token(&cur, sub_tok, sizeof(sub_tok))) {
+        static const char *const k_subcmds[] = {
+            "status", "commit", "rollback", "savepoint", "snapshot", "auto-commit", "help"
+        };
+        return ac_collect_prefix_matches(k_subcmds, sizeof(k_subcmds) / sizeof(k_subcmds[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    /* Track the last complete token preceding the cursor to complete option values. */
+    char prev_tok[64] = {0};
+    char tmp_tok[64] = {0};
+    int arg_count = 0;
+    while (ac_next_token(&cur, tmp_tok, sizeof(tmp_tok))) {
+        snprintf(prev_tok, sizeof(prev_tok), "%s", tmp_tok);
+        ++arg_count;
+    }
+
+    if (strcmp(sub_tok, "help") == 0) {
+        if (arg_count > 0) {
+            return 0;
+        }
+        static const char *const k_help_topics[] = {
+            "status", "commit", "rollback", "savepoint", "snapshot", "auto-commit"
+        };
+        return ac_collect_prefix_matches(k_help_topics, sizeof(k_help_topics) / sizeof(k_help_topics[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    if (strcmp(sub_tok, "snapshot") == 0 || strcmp(sub_tok, "snap") == 0) {
+        if (arg_count > 0) {
+            return 0;
+        }
+        static const char *const k_snap_cmds[] = {"status", "refresh", "--help"};
+        return ac_collect_prefix_matches(k_snap_cmds, sizeof(k_snap_cmds) / sizeof(k_snap_cmds[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    if (strcmp(sub_tok, "auto-commit") == 0 || strcmp(sub_tok, "autocommit") == 0) {
+        if (arg_count > 0) {
+            return 0;
+        }
+        static const char *const k_ac_cmds[] = {"on", "off", "status", "--help"};
+        return ac_collect_prefix_matches(k_ac_cmds, sizeof(k_ac_cmds) / sizeof(k_ac_cmds[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    if (strcmp(sub_tok, "savepoint") == 0) {
+        static const char *const k_sp_opts[] = {"--help"};
+        return ac_collect_prefix_matches(k_sp_opts, sizeof(k_sp_opts) / sizeof(k_sp_opts[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    bool is_filterable = strcmp(sub_tok, "status") == 0 ||
+                         strcmp(sub_tok, "commit") == 0 ||
+                         strcmp(sub_tok, "rollback") == 0;
+    if (is_filterable) {
+        if (strcmp(prev_tok, "--sort") == 0 || strcmp(prev_tok, "-o") == 0) {
+            static const char *const k_sort_vals[] = {
+                "path", "name", "size", "status", "none",
+                "path:asc", "path:desc", "name:asc", "name:desc",
+                "size:asc", "size:desc", "status:asc", "status:desc"
+            };
+            return ac_collect_prefix_matches(k_sort_vals, sizeof(k_sort_vals) / sizeof(k_sort_vals[0]),
+                                             prefix, out_cands, max_cands);
+        }
+        if (strcmp(prev_tok, "--status") == 0) {
+            static const char *const k_status_vals[] = {"new", "modify", "delete", "conflict"};
+            return ac_collect_prefix_matches(k_status_vals, sizeof(k_status_vals) / sizeof(k_status_vals[0]),
+                                             prefix, out_cands, max_cands);
+        }
+        if (strcmp(sub_tok, "status") == 0) {
+            static const char *const k_status_opts[] = {
+                "--path", "--name", "--pattern", "--status", "--sort", "--asc", "--desc", "--help"
+            };
+            return ac_collect_prefix_matches(k_status_opts, sizeof(k_status_opts) / sizeof(k_status_opts[0]),
+                                             prefix, out_cands, max_cands);
+        }
+        if (strcmp(sub_tok, "commit") == 0) {
+            static const char *const k_commit_opts[] = {
+                "--path", "--name", "--pattern", "--status", "--sort", "--asc", "--desc",
+                "--replace", "--top", "--end", "--words", "--markers", "--help"
+            };
+            return ac_collect_prefix_matches(k_commit_opts, sizeof(k_commit_opts) / sizeof(k_commit_opts[0]),
+                                             prefix, out_cands, max_cands);
+        }
+        static const char *const k_rollback_opts[] = {
+            "-i", "-f", "--path", "--name", "--pattern", "--status", "--sort", "--asc", "--desc", "--help"
+        };
+        return ac_collect_prefix_matches(k_rollback_opts, sizeof(k_rollback_opts) / sizeof(k_rollback_opts[0]),
+                                         prefix, out_cands, max_cands);
+    }
+
+    return 0;
 }
 
 void Autocomplete_destroy(Autocomplete *ac) {

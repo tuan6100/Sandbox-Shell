@@ -193,6 +193,47 @@ namespace Autocomplete_free_results_test {
 
 } // namespace Autocomplete_free_results_test
 
+namespace Autocomplete_complete_sb_command_test {
+
+    TEST(Autocomplete_complete_sb_command, CompletesSubcommandsFlagsValuesAndIgnoresNonSbxLines) {
+        const char *cands[32] = {nullptr};
+
+        // Non-sbx or invalid arguments return -1 so caller uses normal completion
+        EXPECT_EQ(Autocomplete_complete_sb_command(nullptr, "", cands, 32), -1);
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "", nullptr, 32), -1);
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "", cands, 0), -1);
+        EXPECT_EQ(Autocomplete_complete_sb_command("", "sb", cands, 32), -1);
+        EXPECT_EQ(Autocomplete_complete_sb_command("ls ", "-l", cands, 32), -1);
+
+        // Subcommand completion right after `sbx `
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "", cands, 32), 7);
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "st", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "status");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "sn", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "snapshot");
+        EXPECT_EQ(Autocomplete_complete_sb_command("  echo hi; sbx ", "co", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "commit");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx ", "zzz", cands, 32), 0);
+
+        // Subcommand-specific flags & arguments
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx commit ", "--m", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "--markers");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx status --sort ", "sz", cands, 32), 0);
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx status --sort ", "si", cands, 32), 3);
+        EXPECT_STREQ(cands[0], "size");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx commit --status ", "co", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "conflict");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx snapshot ", "ref", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "refresh");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx auto-commit ", "", cands, 32), 4);
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx help ", "sn", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "snapshot");
+        EXPECT_EQ(Autocomplete_complete_sb_command("sbx rollback ", "-f", cands, 32), 1);
+        EXPECT_STREQ(cands[0], "-f");
+    }
+
+} // namespace Autocomplete_complete_sb_command_test
+
 namespace Autocomplete_destroy_test {
 
     TEST(Autocomplete_destroy, HandlesNullAndPopulatedTriesSafely) {
