@@ -10,15 +10,16 @@ compile_commands.json
 CTestTestfile.cmake
 _deps
 CMakeUserPresets.json
+**/*.gcov
+**/__pycache__/*
 
 /.ccls-cache
 /.cache/
 /build**
 .idea
 .vscode
-.vs
 .DS_Store
 .keys
 .logs
-docs
-!docs/doxygen-awesome.css
+/docs/*
+!/docs/doxygen-awesome.css
