@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/vfs.h>
@@ -587,24 +588,24 @@ static int verify_via_chkpwd(const char *username, const char *password) {
         return -1;
     }
 
-    int pfd[2];
-    if (pipe(pfd) != 0) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         return -1;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+        close(sv[0]);
+        close(sv[1]);
         return -1;
     }
 
     if (pid == 0) {
-        close(pfd[1]);
-        if (dup2(pfd[0], STDIN_FILENO) < 0) {
+        close(sv[1]);
+        if (dup2(sv[0], STDIN_FILENO) < 0) {
             _exit(EXIT_FAILURE);
         }
-        close(pfd[0]);
+        close(sv[0]);
 
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
@@ -616,8 +617,23 @@ static int verify_via_chkpwd(const char *username, const char *password) {
         execl(chkpwd, chkpwd, username, "nullok", (char *)nullptr);
         _exit(EXIT_FAILURE);
     }
-    close(pfd[0]);
-    close(pfd[1]);
+
+    close(sv[0]);
+    const char *pw_str = password ? password : "";
+    const size_t total = strlen(pw_str) + 1; // include NUL terminator per unix_chkpwd protocol
+    size_t off = 0;
+    while (off < total) {
+        ssize_t nw = send(sv[1], pw_str + off, total - off, MSG_NOSIGNAL);
+        if (nw < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        off += (size_t)nw;
+    }
+    shutdown(sv[1], SHUT_WR);
+    close(sv[1]);
 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
@@ -751,16 +767,17 @@ int Sandbox_user_has_no_password(const char *username) {
     if (sp) {
         return is_shadow_no_password(sp->sp_pwdp) ? 1 : 0;
     }
-    // Unprivileged fallback 1: unix_chkpwd with nullok succeeds iff sp_pwdp is ""
-    if (verify_via_chkpwd(username, "") == 1) {
-        return 1;
-    }
-    // Unprivileged fallback 2: probe `passwd -S` for the caller's own account (detects NP / L / LK)
+    // Unprivileged fallback 1: probe `passwd -S` for the caller's own account (detects P/PS vs NP/L/LK
+    // without triggering an unnecessary failed unix_chkpwd probe on accounts that have a password)
     if (pw->pw_uid == getuid()) {
         int ps = probe_passwd_status_no_password(username);
         if (ps >= 0) {
             return ps;
         }
+    }
+    // Unprivileged fallback 2: unix_chkpwd with nullok succeeds iff sp_pwdp is ""
+    if (verify_via_chkpwd(username, "") == 1) {
+        return 1;
     }
     return 0;
 }

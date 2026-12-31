@@ -5,9 +5,12 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <sched.h>
 #include <string>
+#include <vector>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -550,6 +553,121 @@ namespace Container_enter_test {
         std::string upper_content((std::istreambuf_iterator(upper_in)),
                                   std::istreambuf_iterator<char>());
         EXPECT_NE(upper_content.find("sandbox_copyup_marker"), std::string::npos);
+
+        Container_destroy(container);
+        Sandbox_destroy(sandbox);
+    }
+
+    TEST(Container_enter, OnDemandPromotesDeepRootOwnedUsrDirsForUnlinkCreateAndRmdir) {
+        if (geteuid() == 0) {
+            GTEST_SKIP() << "Test targets unprivileged userns overflowuid handling";
+        }
+        Sandbox *sandbox = Sandbox_create();
+        ASSERT_NE(sandbox, nullptr);
+
+        Container *container = Container_create(Sandbox_get_root(sandbox));
+        ASSERT_NE(container, nullptr);
+        if (!container->can_newns || !container->can_newuser) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "User/mount namespaces unavailable in this environment";
+        }
+
+        // Find two root-owned regular files under /usr/share in distinct directories at depth >= 8 under /usr
+        // (strictly deeper than startup pre-population eff_depth == 6).
+        struct DeepTarget {
+            std::string dir;
+            std::string leaf;
+            std::string full;
+        };
+        std::vector<DeepTarget> targets;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 "/usr/share",
+                 std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec) || it->is_symlink(ec)) {
+                continue;
+            }
+            std::string full = it->path().string();
+            std::string dir = it->path().parent_path().string();
+            // Count depth of parent dir under /usr: /usr/a/b/... -> count('/') - 1
+            int depth = 0;
+            for (char ch : dir) {
+                if (ch == '/') {
+                    ++depth;
+                }
+            }
+            depth -= 1; // /usr has 1 slash -> depth 0
+            if (depth < 8) {
+                continue;
+            }
+            struct stat st{};
+            struct stat dst{};
+            if (lstat(full.c_str(), &st) != 0 || lstat(dir.c_str(), &dst) != 0) {
+                continue;
+            }
+            if (st.st_uid != 0 || dst.st_uid != 0 || (dst.st_mode & 0002) != 0) {
+                continue;
+            }
+            bool dup_dir = false;
+            for (const auto &t : targets) {
+                if (t.dir == dir) {
+                    dup_dir = true;
+                    break;
+                }
+            }
+            if (!dup_dir) {
+                targets.push_back({dir, it->path().filename().string(), full});
+                if (targets.size() >= 2) {
+                    break;
+                }
+            }
+        }
+        if (targets.size() < 2) {
+            Container_destroy(container);
+            Sandbox_destroy(sandbox);
+            GTEST_SKIP() << "Could not find 2 deep (>= depth 8) root-owned files under /usr/share";
+        }
+
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            if (Container_enter(container) != 0) {
+                _exit(10);
+            }
+            /* Exec a child process (just like sandboxshell does) so whichever
+             * backend is active — seccomp_unotify on bare-metal Linux or
+             * LD_PRELOAD libsandbox_preload.so on WSL2 — handles the syscalls. */
+            const char *py_script =
+                "import os, sys\n"
+                "d0, l0, f1 = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+                "dfd = os.open(d0, os.O_RDONLY | os.O_DIRECTORY)\n"
+                "os.unlink(l0, dir_fd=dfd)\n"
+                "cfd = os.open('.sb_deep_create_test', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dfd)\n"
+                "os.write(cfd, b'ok\\n')\n"
+                "os.close(cfd)\n"
+                "os.mkdir('.sb_deep_sub_test', 0o755, dir_fd=dfd)\n"
+                "os.unlink('.sb_deep_create_test', dir_fd=dfd)\n"
+                "os.rmdir('.sb_deep_sub_test', dir_fd=dfd)\n"
+                "os.close(dfd)\n"
+                "os.unlink(f1)\n"
+                "assert not os.path.exists(f1)\n";
+            execlp("python3", "python3", "-c", py_script,
+                   targets[0].dir.c_str(), targets[0].leaf.c_str(), targets[1].full.c_str(),
+                   static_cast<char *>(nullptr));
+            _exit(127);
+        }
+
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+
+        // Real host files must remain completely untouched
+        struct stat hst{};
+        EXPECT_EQ(lstat(targets[0].full.c_str(), &hst), 0);
+        EXPECT_EQ(lstat(targets[1].full.c_str(), &hst), 0);
 
         Container_destroy(container);
         Sandbox_destroy(sandbox);
