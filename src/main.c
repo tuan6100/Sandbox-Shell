@@ -4743,7 +4743,7 @@ static void execute_pipeline(Command *first) {
 
         int wstatus = 0;
         int forwarded_term = 0;
-        for (;;) {
+        while (true) {
             pid_t wr = waitpid(container_pid, &wstatus, WUNTRACED);
             if (wr < 0) {
                 if (errno == EINTR) {

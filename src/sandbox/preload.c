@@ -430,13 +430,98 @@ static void unescape_mountinfo(const char *src, char *dst, size_t dst_sz) {
 }
 
 typedef struct {
+    char src[4096];
+    char dst[4096];
+    bool read_only;
+} PreloadSavedBind;
+
+static constexpr int MAX_PRELOAD_SAVED_BINDS = 16;
+
+typedef struct {
     char mountpoint[4096];
     char lowerdir[4096];
     char upperdir[4096];
     char workdir[4096];
     bool has_userxattr;
     bool has_child_mounts;
+    PreloadSavedBind saved_binds[MAX_PRELOAD_SAVED_BINDS];
+    int saved_bind_count;
 } PreloadOverlayInfo;
+
+static bool preload_resolve_child_bind_source(const char *raw_mountinfo, const char *child_majmin,
+                                              const char *child_root, const char *child_mp,
+                                              const char *parent_mp, char *src_out, size_t src_sz) {
+    struct stat mst;
+    if (lstat(child_mp, &mst) != 0) {
+        return false;
+    }
+
+    if (child_root[0] == '/' && !is_path_under_dir(child_root, parent_mp)) {
+        struct stat sst;
+        if (lstat(child_root, &sst) == 0 && sst.st_dev == mst.st_dev && sst.st_ino == mst.st_ino) {
+            int n = snprintf(src_out, src_sz, "%s", child_root);
+            return n > 0 && (size_t)n < src_sz;
+        }
+    }
+
+    const char *line = raw_mountinfo;
+    while (line && *line) {
+        const char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen > 0 && llen < 16384) {
+            char copy[16384];
+            memcpy(copy, line, llen);
+            copy[llen] = '\0';
+            char *sep = strstr(copy, " - ");
+            if (sep) {
+                *sep = '\0';
+                char *p = copy;
+                char *toks[5] = {nullptr};
+                for (int f = 0; f < 5; ++f) {
+                    while (*p == ' ') {
+                        ++p;
+                    }
+                    char *start = p;
+                    while (*p && *p != ' ') {
+                        ++p;
+                    }
+                    if (*p) {
+                        *p++ = '\0';
+                    }
+                    toks[f] = start;
+                }
+                if (toks[2] && toks[3] && toks[4] &&
+                    strcmp(toks[2], child_majmin) == 0 &&
+                    strcmp(toks[3], "/") == 0) {
+                    char base_mp[4096];
+                    unescape_mountinfo(toks[4], base_mp, sizeof(base_mp));
+                    size_t bl = strlen(base_mp);
+                    while (bl > 1 && base_mp[bl - 1] == '/') {
+                        --bl;
+                    }
+                    char cand[8192];
+                    int cn = (bl == 1 && base_mp[0] == '/')
+                                 ? snprintf(cand, sizeof(cand), "%s", child_root)
+                                 : snprintf(cand, sizeof(cand), "%.*s%s", (int)bl, base_mp, child_root);
+                    if (cn > 0 && (size_t)cn < sizeof(cand) &&
+                        !is_path_under_dir(cand, parent_mp)) {
+                        struct stat sst;
+                        if (lstat(cand, &sst) == 0 &&
+                            sst.st_dev == mst.st_dev && sst.st_ino == mst.st_ino) {
+                            int n = snprintf(src_out, src_sz, "%s", cand);
+                            return n > 0 && (size_t)n < src_sz;
+                        }
+                    }
+                }
+            }
+        }
+        if (!nl) {
+            break;
+        }
+        line = nl + 1;
+    }
+    return false;
+}
 
 static void extract_ovl_opt(const char *opts, const char *key, char *out, size_t out_sz) {
     out[0] = '\0';
@@ -490,7 +575,7 @@ static char *read_proc_mountinfo_raw() {
         close(fd);
         return nullptr;
     }
-    for (;;) {
+    while (true) {
         if (len + 4096 >= cap) {
             if (cap >= 4U * 1024U * 1024U) {
                 break;
@@ -616,9 +701,10 @@ static bool find_overlay_mount_for_path(const char *abs_path, PreloadOverlayInfo
             char *sep = strstr(copy, " - ");
             if (sep) {
                 *sep = '\0';
+                const char *post = sep + 3;
                 char *p = copy;
-                char *mp_tok = nullptr;
-                for (int field = 0; field < 5; ++field) {
+                char *toks[6] = {nullptr};
+                for (int field = 0; field < 6; ++field) {
                     while (*p == ' ') {
                         ++p;
                     }
@@ -626,19 +712,37 @@ static bool find_overlay_mount_for_path(const char *abs_path, PreloadOverlayInfo
                     while (*p && *p != ' ') {
                         ++p;
                     }
-                    if (field == 4) {
-                        if (*p) {
-                            *p = '\0';
-                        }
-                        mp_tok = start;
+                    if (*p) {
+                        *p++ = '\0';
                     }
+                    toks[field] = start;
                 }
-                if (mp_tok && mp_tok[0] != '\0') {
+                if (toks[2] && toks[3] && toks[4] && toks[4][0] != '\0') {
                     char mp[4096];
-                    unescape_mountinfo(mp_tok, mp, sizeof(mp));
+                    unescape_mountinfo(toks[4], mp, sizeof(mp));
                     if (strlen(mp) > best_len && is_path_under_dir(mp, out->mountpoint)) {
-                        out->has_child_mounts = true;
-                        break;
+                        char fstype[64] = {0};
+                        (void)sscanf(post, "%63s", fstype);
+                        bool virtual_fs = strcmp(fstype, "overlay") == 0 ||
+                                          strcmp(fstype, "tmpfs") == 0 ||
+                                          strcmp(fstype, "proc") == 0 ||
+                                          strcmp(fstype, "sysfs") == 0 ||
+                                          strcmp(fstype, "devtmpfs") == 0;
+                        char croot[4096];
+                        unescape_mountinfo(toks[3], croot, sizeof(croot));
+                        char resolved_src[4096];
+                        if (!virtual_fs &&
+                            out->saved_bind_count < MAX_PRELOAD_SAVED_BINDS &&
+                            preload_resolve_child_bind_source(raw, toks[2], croot, mp,
+                                                              out->mountpoint, resolved_src, sizeof(resolved_src))) {
+                            PreloadSavedBind *sb = &out->saved_binds[out->saved_bind_count++];
+                            snprintf(sb->src, sizeof(sb->src), "%s", resolved_src);
+                            snprintf(sb->dst, sizeof(sb->dst), "%s", mp);
+                            sb->read_only = toks[5] != nullptr && opts_contain_token(toks[5], "ro");
+                        } else {
+                            out->has_child_mounts = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -693,34 +797,41 @@ static bool promote_overlay_dir_on_demand(const char *dir_abs) {
         goto unlock;
     }
 
-    PreloadOverlayInfo mi;
-    if (!find_overlay_mount_for_path(dir_abs, &mi) || mi.has_child_mounts) {
+    PreloadOverlayInfo *mi = calloc(1, sizeof(*mi));
+    if (!mi) {
+        goto unlock;
+    }
+    if (!find_overlay_mount_for_path(dir_abs, mi) || mi->has_child_mounts) {
+        free(mi);
         goto unlock;
     }
 
     char new_work[4200];
     unsigned long seq = __atomic_fetch_add(&g_copyup_seq, 1UL, __ATOMIC_RELAXED) + 1UL;
-    const char *work_marker = strstr(mi.workdir, "/.work/");
+    const char *work_marker = strstr(mi->workdir, "/.work/");
     if (work_marker) {
-        size_t prefix_len = (size_t)(work_marker - mi.workdir);
+        size_t prefix_len = (size_t)(work_marker - mi->workdir);
         int wn = snprintf(new_work, sizeof(new_work), "%.*s/.work/odp_%d_%lu",
-                          (int)prefix_len, mi.workdir, (int)getpid(), seq);
+                          (int)prefix_len, mi->workdir, (int)getpid(), seq);
         if (wn <= 0 || (size_t)wn >= sizeof(new_work)) {
+            free(mi);
             goto unlock;
         }
     } else {
         int wn = snprintf(new_work, sizeof(new_work), "%s_odp_%d_%lu",
-                          mi.workdir, (int)getpid(), seq);
+                          mi->workdir, (int)getpid(), seq);
         if (wn <= 0 || (size_t)wn >= sizeof(new_work)) {
+            free(mi);
             goto unlock;
         }
     }
     if (!preload_mkdir_p_0755(new_work)) {
+        free(mi);
         goto unlock;
     }
 
-    size_t mplen = strlen(mi.mountpoint);
-    while (mplen > 1 && mi.mountpoint[mplen - 1] == '/') {
+    size_t mplen = strlen(mi->mountpoint);
+    while (mplen > 1 && mi->mountpoint[mplen - 1] == '/') {
         --mplen;
     }
     const char *rel = dir_abs + mplen;
@@ -729,24 +840,25 @@ static bool promote_overlay_dir_on_demand(const char *dir_abs) {
     }
 
     struct stat mp_st;
-    bool has_mp_st = lstat(mi.mountpoint, &mp_st) == 0;
+    bool has_mp_st = lstat(mi->mountpoint, &mp_st) == 0;
 
-    if (umount2(mi.mountpoint, MNT_DETACH) != 0) {
+    if (umount2(mi->mountpoint, MNT_DETACH) != 0) {
         (void)syscall(SYS_unlinkat, AT_FDCWD, new_work, AT_REMOVEDIR);
+        free(mi);
         goto unlock;
     }
     if (has_mp_st) {
-        record_detached_mount(mp_st.st_dev, mi.mountpoint);
+        record_detached_mount(mp_st.st_dev, mi->mountpoint);
     }
 
-    bool single_lower = strchr(mi.lowerdir, ':') == nullptr;
+    bool single_lower = strchr(mi->lowerdir, ':') == nullptr;
     if (*rel != '\0') {
         char rel_copy[4096];
         snprintf(rel_copy, sizeof(rel_copy), "%s", rel);
         char cur_upper[8192];
         char cur_lower[8192];
-        snprintf(cur_upper, sizeof(cur_upper), "%s", mi.upperdir);
-        snprintf(cur_lower, sizeof(cur_lower), "%s", single_lower ? mi.lowerdir : "");
+        snprintf(cur_upper, sizeof(cur_upper), "%s", mi->upperdir);
+        snprintf(cur_lower, sizeof(cur_lower), "%s", single_lower ? mi->lowerdir : "");
 
         char *saveptr = nullptr;
         for (char *tok = strtok_r(rel_copy, "/", &saveptr); tok != nullptr; tok = strtok_r(nullptr, "/", &saveptr)) {
@@ -785,32 +897,40 @@ static bool promote_overlay_dir_on_demand(const char *dir_abs) {
 
     char opts[16384];
     int rc = -1;
-    if (mi.has_userxattr) {
+    if (mi->has_userxattr) {
         int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s,userxattr",
-                          mi.lowerdir, mi.upperdir, new_work);
+                          mi->lowerdir, mi->upperdir, new_work);
         if (on > 0 && (size_t)on < sizeof(opts)) {
-            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+            rc = mount("overlay", mi->mountpoint, "overlay", 0, opts);
         }
     }
     if (rc != 0) {
         int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s",
-                          mi.lowerdir, mi.upperdir, new_work);
+                          mi->lowerdir, mi->upperdir, new_work);
         if (on > 0 && (size_t)on < sizeof(opts)) {
-            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+            rc = mount("overlay", mi->mountpoint, "overlay", 0, opts);
         }
     }
     if (rc != 0) {
         int on = snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s%s",
-                          mi.lowerdir, mi.upperdir, mi.workdir,
-                          mi.has_userxattr ? ",userxattr" : "");
+                          mi->lowerdir, mi->upperdir, mi->workdir,
+                          mi->has_userxattr ? ",userxattr" : "");
         if (on > 0 && (size_t)on < sizeof(opts)) {
-            rc = mount("overlay", mi.mountpoint, "overlay", 0, opts);
+            rc = mount("overlay", mi->mountpoint, "overlay", 0, opts);
         }
     }
     if (rc == 0) {
+        for (int i = 0; i < mi->saved_bind_count; ++i) {
+            if (mount(mi->saved_binds[i].src, mi->saved_binds[i].dst, nullptr, MS_BIND, nullptr) == 0 &&
+                mi->saved_binds[i].read_only) {
+                (void)mount(nullptr, mi->saved_binds[i].dst, nullptr,
+                            MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr);
+            }
+        }
         __atomic_fetch_add(&g_remount_count, 1UL, __ATOMIC_RELEASE);
         result = lstat(dir_abs, &cur_st) == 0 && S_ISDIR(cur_st.st_mode) && cur_st.st_uid != ovf;
     }
+    free(mi);
 
 unlock:
     __atomic_store_n(&g_remount_lock, 0, __ATOMIC_RELEASE);

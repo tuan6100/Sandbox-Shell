@@ -543,7 +543,7 @@ static bool copy_reg_file_at(int src_dirfd, const char *name, int dst_dirfd, con
     }
     bool ok = true;
     char buf[32768];
-    for (;;) {
+    while (true) {
         ssize_t nr = read(sfd, buf, sizeof(buf));
         if (nr < 0) {
             if (errno == EINTR) {
@@ -1902,7 +1902,7 @@ static void install_preload_shim(const char *sandbox_root, int preload_src_fd) {
 
         bool ok = true;
         char buf[65536];
-        for (;;) {
+        while (true) {
             ssize_t nr = read(src_fd, buf, sizeof(buf));
             if (nr < 0) {
                 if (errno == EINTR) {
