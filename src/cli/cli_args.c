@@ -67,6 +67,7 @@ CliArgs cli_args_parse(int argc, char **argv) {
     memset(&args, 0, sizeof(args));
     args.isolation = SB_ISOLATION_READ_COMMITTED;
     args.snapshot_max_mb = CLI_DEFAULT_SNAPSHOT_MAX_MB;
+    args.max_auth_attempts = CLI_DEFAULT_MAX_AUTH_ATTEMPTS;
 
     const char *prog = (argc > 0 && argv && argv[0] && argv[0][0] != '\0') ? argv[0] : "sandboxshell";
 
@@ -147,6 +148,25 @@ CliArgs cli_args_parse(int argc, char **argv) {
                 args.has_error = 1;
                 break;
             }
+        } else if (strcmp(argv[i], "--max-auth-attempts") == 0 || strcmp(argv[i], "-ma") == 0) {
+            int parsed_attempts = 0;
+            if (i + 1 >= argc || !cli_parse_nonneg_int_strict(argv[i + 1], &parsed_attempts) || parsed_attempts < 1) {
+                fprintf(stderr, "%s: %s requires a positive integer (>= 1)\n", prog, argv[i]);
+                fprintf(stderr, "Try '%s --help' for more information.\n", prog);
+                args.has_error = 1;
+                break;
+            }
+            args.max_auth_attempts = parsed_attempts;
+            ++i;
+        } else if (strncmp(argv[i], "--max-auth-attempts=", 20) == 0) {
+            int parsed_attempts = 0;
+            if (!cli_parse_nonneg_int_strict(argv[i] + 20, &parsed_attempts) || parsed_attempts < 1) {
+                fprintf(stderr, "%s: invalid --max-auth-attempts value '%s' (must be >= 1)\n", prog, argv[i] + 20);
+                fprintf(stderr, "Try '%s --help' for more information.\n", prog);
+                args.has_error = 1;
+                break;
+            }
+            args.max_auth_attempts = parsed_attempts;
         } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "-V") == 0) {
             args.show_version = 1;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -214,6 +234,10 @@ void cli_args_print_usage(const char *prog) {
     printf("      Maximum disk space in MiB allowed when copying snapshot files\n");
     printf("      (default: 512, 0 = unlimited). If the workspace exceeds this\n");
     printf("      limit, the session warns and falls back to read-committed.\n\n");
+    printf("  --max-auth-attempts <N> (-ma <N>)\n");
+    printf("      Maximum number of wrong password attempts allowed during `sbx commit`\n");
+    printf("      before all staged sandbox changes are automatically rolled back\n");
+    printf("      (default: 5).\n\n");
     printf("  --version               (-v, -V)\n");
     printf("      Print the version number and exit.\n\n");
     printf("  --help                  (-h)\n");
@@ -384,7 +408,9 @@ void cli_print_sb_help(const char *topic) {
         printf("  (interactive)           Use `e <#> [vim|nano]` or option [6] to edit in $VISUAL/$EDITOR\n\n");
         printf("Auto-Commit (Fast-Commit) Mode:\n");
         printf("  When `sbx auto-commit` is ON, `sbx commit` skips interactive selection, y/N,\n");
-        printf("  and password prompts. Conflicts still require an explicit merge flag.\n\n");
+        printf("  and password prompts. Conflicts still require an explicit merge flag.\n");
+        printf("  Exceeding the wrong password limit (--max-auth-attempts, default 5)\n");
+        printf("  automatically rolls back all staged sandbox changes.\n\n");
         printf("Examples:\n");
         printf("  sbx commit\n");
         printf("  sbx commit --path /home --sort name\n");

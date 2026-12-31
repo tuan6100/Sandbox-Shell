@@ -486,6 +486,8 @@ Sandbox *Sandbox_create() {
     sandbox->sandbox_pid = -1;
     sandbox->savepoint_counter = 0;
     sandbox->hist_counter = 0;
+    sandbox->max_commit_auth_attempts = 0;
+    sandbox->commit_auth_failures = 0;
     sb_refresh_baseline(sandbox);
 
     for (int i = 0; i < 256; ++i) {

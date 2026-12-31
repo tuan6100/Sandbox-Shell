@@ -21,6 +21,7 @@ extern "C" {
  *   --exclusive, -ex              Allow only one sandbox session at a time (per user).
  *   --snapshot-path, -sp <dir>    Add an extra directory to snapshot (implies -i repeatable-read).
  *   --snapshot-budget, -sb <MiB>  Max snapshot disk copy budget in MiB (default: 512, 0 = unlimited).
+ *   --max-auth-attempts, -ma <N>  Max wrong commit password attempts before auto-rollback (default: 5).
  *   --version, -v, -V             Display version information and exit.
  *   --help, -h                    Display help usage banner and exit.
  */
@@ -31,6 +32,8 @@ extern "C" {
 #define CLI_MAX_SNAPSHOT_PATHS 32
 /** Default maximum physical copy budget (MiB) for snapshots (0 = unlimited). */
 #define CLI_DEFAULT_SNAPSHOT_MAX_MB 512
+/** Default maximum failed commit password attempts before automatic rollback. */
+#define CLI_DEFAULT_MAX_AUTH_ATTEMPTS SB_DEFAULT_MAX_AUTH_ATTEMPTS
 
 /**
  * @struct CliArgs
@@ -47,6 +50,7 @@ typedef struct {
     char *snapshot_paths[CLI_MAX_SNAPSHOT_PATHS]; ///< Extra directories requested via --snapshot-path/-sp
     int snapshot_path_count; ///< Number of valid entries in snapshot_paths
     int snapshot_max_mb; ///< Max snapshot copy budget in MiB via --snapshot-budget/-sb (0 = unlimited)
+    int max_auth_attempts; ///< Max failed commit password attempts via --max-auth-attempts/-ma (default: 5)
     int show_help; ///< 1 if --help/-h was passed, 0 otherwise
     int show_version; ///< 1 if --version/-v/-V was passed, 0 otherwise
     int has_error; ///< 1 if an unknown option or missing option value was encountered, 0 otherwise

@@ -75,6 +75,18 @@ char **Autocomplete_query(Autocomplete *ac, const char *prefix, int *count);
 void Autocomplete_free_results(char **results, int count);
 
 /**
+ * @brief Collect context-aware autocomplete candidates for an in-shell `sbx` command line.
+ * @param line_before_word Text preceding the current token under completion (e.g. "sbx ", "sbx commit ").
+ * @param prefix           Partial token currently being typed (e.g. "st", "--m", or "").
+ * @param out_cands        Caller-provided array receiving static candidate strings matching `prefix`.
+ * @param max_cands        Maximum entries that can be stored in `out_cands`.
+ * @return Number of matching candidates (>= 0) when `line_before_word` is an `sbx` command context,
+ *         or -1 when not an `sbx` command (caller should fall back to normal completion).
+ */
+int Autocomplete_complete_sb_command(const char *line_before_word, const char *prefix,
+                                     const char **out_cands, int max_cands);
+
+/**
  * @brief Recursively release all memory allocated by the autocomplete engine.
  * @param ac Pointer to Autocomplete engine (safe to pass NULL).
  */
