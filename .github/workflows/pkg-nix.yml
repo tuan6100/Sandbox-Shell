@@ -1,0 +1,26 @@
+name: Package — Nix (flake.nix)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Nix (flake.nix) — x86_64-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Nix with Flakes
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Build, check & package Nix flake
+        env:
+          VERIFY_INSTALL: "1"
+        run: bash scripts/packaging/build-nix.sh
+
+      - name: Upload Nix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-nix-x86_64
+          path: dist/*-nix-*.tar.gz*

@@ -32,7 +32,7 @@ else
     need_cmd git
     TMP_DIR="$(mktemp -d)"
     SRC_DIR="$TMP_DIR/Sandbox-Shell"
-    echo "==> Cloning SandboxShell from $REPO_URL ..."
+    echo "Cloning SandboxShell from $REPO_URL ..."
     git clone --depth 1 "$REPO_URL" "$SRC_DIR"
 fi
 
@@ -42,7 +42,7 @@ if [ -z "$TMP_DIR" ]; then
 fi
 
 JOBS="$(nproc 2>/dev/null || echo 2)"
-echo "==> Building SandboxShell (Release, no tests) ..."
+echo "Building SandboxShell (Release, no tests) ..."
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" \
@@ -50,18 +50,18 @@ cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
     -DSANDBOX_ENABLE_SANITIZERS=OFF
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
-echo "==> Installing to $PREFIX ..."
+echo "Installing to $PREFIX ..."
 if [ -w "$PREFIX" ] && [ -w "$PREFIX/bin" ] 2>/dev/null; then
     cmake --install "$BUILD_DIR"
 else
     sudo cmake --install "$BUILD_DIR"
 fi
 
-echo "==> Installed:"
+echo "Installed:"
 echo "    - $PREFIX/bin/sandboxshell"
 for libdir in "$PREFIX/lib/sandboxshell" "$PREFIX/lib64/sandboxshell"; do
     if [ -f "$libdir/libsandbox_preload.so" ]; then
         echo "    - $libdir/libsandbox_preload.so"
     fi
 done
-echo "==> Done! Run 'sandboxshell --help' to get started."
+echo "Done! Run 'sandboxshell --help' to get started."

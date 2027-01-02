@@ -1,0 +1,31 @@
+name: Package — APK (.apk)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: APK (.apk) — Alpine Linux x86_64
+    runs-on: ubuntu-24.04
+    container:
+      image: alpine:3.21
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Alpine build & packaging tools
+        run: |
+          apk add --no-cache \
+            bash build-base cmake ninja pkgconf \
+            libxcrypt-dev linux-headers gtest-dev alpine-sdk tar gzip
+
+      - name: Build, test & package Alpine .apk
+        env:
+          VERIFY_INSTALL: "1"
+        run: bash scripts/packaging/build-apk.sh
+
+      - name: Upload Alpine .apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-apk-x86_64
+          path: dist/*.apk*

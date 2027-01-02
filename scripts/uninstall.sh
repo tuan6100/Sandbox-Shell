@@ -28,7 +28,7 @@ for f in \
     "$PREFIX/lib64/sandboxshell/libsandbox_preload.so"
 do
     if [ -e "$f" ] || [ -L "$f" ]; then
-        echo "==> Removing $f"
+        echo "Removing $f"
         run_rm "$f"
         REMOVED=1
     fi
@@ -40,5 +40,5 @@ run_rmdir "$PREFIX/lib64/sandboxshell"
 if [ "$REMOVED" -eq 0 ]; then
     echo "uninstall.sh: no SandboxShell files found under $PREFIX."
 else
-    echo "==> SandboxShell uninstalled cleanly from $PREFIX."
+    echo "SandboxShell uninstalled cleanly from $PREFIX."
 fi

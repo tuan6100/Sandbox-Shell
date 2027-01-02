@@ -1,0 +1,31 @@
+name: Package — DNF (.rpm)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: DNF (.rpm) — Fedora x86_64
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:42
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora build & packaging tools
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ cmake ninja-build pkgconf-pkg-config \
+            libxcrypt-devel gtest-devel rpm-build tar findutils grep
+
+      - name: Build, test & package Fedora .rpm
+        env:
+          VERIFY_INSTALL: "1"
+        run: bash scripts/packaging/build-dnf.sh
+
+      - name: Upload Fedora .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-dnf-x86_64
+          path: dist/*.rpm*

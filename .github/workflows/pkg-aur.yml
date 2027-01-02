@@ -1,0 +1,51 @@
+name: Package — Arch / CachyOS (AUR)
+
+on:
+  workflow_call:
+    inputs:
+      publish_aur:
+        description: "Publish PKGBUILD and .SRCINFO to AUR (requires AUR_SSH_PRIVATE_KEY secret)"
+        type: boolean
+        default: false
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: false
+      AUR_GIT_EMAIL:
+        required: false
+  workflow_dispatch:
+    inputs:
+      publish_aur:
+        description: "Publish PKGBUILD and .SRCINFO to AUR (requires AUR_SSH_PRIVATE_KEY secret)"
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Arch / CachyOS (AUR) — x86_64
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Arch / AUR build & publishing tools
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cmake ninja pkgconf libxcrypt gtest git openssh curl
+
+      - name: Build, test, generate AUR PKGBUILD/.SRCINFO & optionally publish
+        env:
+          VERIFY_INSTALL: "1"
+          AUR_PUBLISH: ${{ inputs.publish_aur && '1' || '0' }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL }}
+        run: bash scripts/packaging/build-aur.sh
+
+      - name: Upload Arch / AUR package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-aur-x86_64
+          path: |
+            dist/*.pkg.tar.*
+            dist/PKGBUILD
+            dist/.SRCINFO
