@@ -1,15 +1,40 @@
 SandboxShell
 Copyright 2026 Tuan Anh Ho
 
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Derived / Modified Upstream Software
+
 This product includes and modifies software originally developed by secona
 (kerang: https://github.com/secona/kerang), licensed under the Apache License,
 Version 2.0.
 
-Modified files derived from kerang include:
+Files derived from kerang and modified for SandboxShell:
+  - CMakeLists.txt
+  - src/CMakeLists.txt
   - src/main.c
   - src/parser/parser.c, src/parser/parser.h
   - src/parser/tokenizer.c, src/parser/tokenizer.h
-  - CMakeLists.txt, src/CMakeLists.txt, tests/CMakeLists.txt
+  - tests/CMakeLists.txt
 
-Development/test dependency (fetched at build time, not bundled in source):
-  - GoogleTest (https://github.com/google/googletest), BSD 3-Clause License
+External Build & Runtime Dependencies (Not Bundled in Source)
+
+- GoogleTest (https://github.com/google/googletest, v1.18.0)
+  Copyright 2008, Google Inc.
+  Licensed under the BSD 3-Clause License
+
+- libxcrypt (https://github.com/besser82/libxcrypt)
+  Licensed under the LGPL-2.1-or-later / BSD / Public Domain
+
+
+Bundled Third-Party Components
+
+- Doxygen Awesome (https://github.com/jothepro/doxygen-awesome-css)
+  Copyright (c) 2021 - 2025 jothepro
+  Licensed under the MIT License
+  File: docs/doxygen-awesome.css
+
+- SandboxShell icon (assets/icon.svg, assets/ascii-icon.txt)
+  Incorporates a stylized Tux penguin motif inspired by the original Linux Tux
+  mascot by Larry Ewing (1996, lewing@isc.tamu.edu).
+

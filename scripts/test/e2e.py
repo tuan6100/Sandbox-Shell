@@ -1,6 +1,9 @@
+from abc import ABC, abstractmethod
 import argparse
 import base64
 import glob
+import hashlib
+import json
 import os
 import pty
 import re
@@ -11,8 +14,103 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class TermColor:
+    def __init__(self, mode: str = "auto"):
+        if mode == "always":
+            self.enabled = True
+        elif mode == "never":
+            self.enabled = False
+        else:
+            self.enabled = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+    def wrap(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.enabled else text
+
+    def green(self, text: str) -> str:
+        return self.wrap("32;1", text)
+
+    def red(self, text: str) -> str:
+        return self.wrap("31;1", text)
+
+    def yellow(self, text: str) -> str:
+        return self.wrap("33;1", text)
+
+    def dim(self, text: str) -> str:
+        return self.wrap("2", text)
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class PassCache:
+    """Persists passed E2E test names keyed by binary + script + mode fingerprint."""
+
+    def __init__(self, path: str, fingerprint: str, enabled: bool = False):
+        self.path = path
+        self.fingerprint = fingerprint
+        self.enabled = enabled
+        self.passed: dict = {}
+        self._load()
+
+    def _load(self):
+        if not self.path or not os.path.isfile(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("fingerprint") == self.fingerprint:
+                entries = data.get("passed", {})
+                if isinstance(entries, dict):
+                    self.passed = dict(entries)
+        except (OSError, ValueError):
+            self.passed = {}
+
+    def _save(self):
+        if not self.path:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self.path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"fingerprint": self.fingerprint, "passed": self.passed}, f, indent=2)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def has_pass(self, name: str) -> bool:
+        return self.enabled and name in self.passed
+
+    def get_detail(self, name: str) -> str:
+        return str(self.passed.get(name, ""))
+
+    def record_pass(self, name: str, detail: str):
+        self.passed[name] = detail
+        self._save()
+
+    def invalidate_case(self, name: str):
+        if name in self.passed:
+            del self.passed[name]
+            self._save()
+
+    @staticmethod
+    def clear(path: str):
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 VG_ERR_RE = re.compile(r"ERROR SUMMARY:\s+([\d,]+)\s+errors?")
 VG_DEF_LOST_RE = re.compile(r"definitely lost:\s+([\d,]+)\s+bytes")
 VG_IND_LOST_RE = re.compile(r"indirectly lost:\s+([\d,]+)\s+bytes")
@@ -26,7 +124,6 @@ def strip_ansi(s: str) -> str:
 
 
 def binary_has_asan(binary: str) -> bool:
-    """Detect whether an ELF binary is linked with AddressSanitizer."""
     try:
         r = subprocess.run(["ldd", binary], capture_output=True, text=True, timeout=10)
         if "libasan" in r.stdout:
@@ -49,7 +146,6 @@ def binary_has_asan(binary: str) -> bool:
 
 
 def detect_passwordless_user(user: str) -> bool:
-    """Return True if the current OS account has no password set (NP / L / LK)."""
     passwd_bin = shutil.which("passwd")
     if not passwd_bin:
         return False
@@ -67,7 +163,6 @@ def detect_passwordless_user(user: str) -> bool:
 
 
 def inspect_asan_logs(log_dir: str, captured_outputs: list, check_leaks: bool = True) -> tuple:
-    """Return (ok: bool, summary: str, detail: str) for ASan/UBSan/LSan logs."""
     findings = []
     for path in sorted(glob.glob(os.path.join(log_dir, "**", "asan.log*"), recursive=True) +
                        glob.glob(os.path.join(log_dir, "**", "ubsan.log*"), recursive=True)):
@@ -95,7 +190,6 @@ def inspect_asan_logs(log_dir: str, captured_outputs: list, check_leaks: bool = 
 
 
 def inspect_valgrind_logs(log_dir: str, check_leaks: bool = True) -> tuple:
-    """Return (ok: bool, summary: str, detail: str) for Valgrind memcheck logs."""
     logs = sorted(glob.glob(os.path.join(log_dir, "**", "valgrind*.log"), recursive=True))
     if not logs:
         return False, "Valgrind produced no log files", "Expected valgrind*.log in " + log_dir
@@ -105,7 +199,6 @@ def inspect_valgrind_logs(log_dir: str, check_leaks: bool = True) -> tuple:
     total_ind_lost = 0
     total_procs = 0
     bad_snippets = []
-
     for path in logs:
         try:
             with open(path, "r", errors="replace") as f:
@@ -116,15 +209,12 @@ def inspect_valgrind_logs(log_dir: str, check_leaks: bool = True) -> tuple:
         def_matches = VG_DEF_LOST_RE.findall(text)
         ind_matches = VG_IND_LOST_RE.findall(text)
         total_procs += len(err_matches)
-
         err_cnt = sum(int(m.replace(",", "")) for m in err_matches)
         def_lost = sum(int(m.replace(",", "")) for m in def_matches)
         ind_lost = sum(int(m.replace(",", "")) for m in ind_matches)
-
         total_errors += err_cnt
         total_def_lost += def_lost
         total_ind_lost += ind_lost
-
         has_problem = err_cnt > 0 or (check_leaks and (def_lost > 0 or ind_lost > 0))
         if has_problem:
             bad_snippets.append(f"=== {os.path.basename(path)} (errors={err_cnt}, def_lost={def_lost}B, ind_lost={ind_lost}B) ===\n{text[:1800]}")
@@ -303,7 +393,6 @@ class SandboxPTY:
         return self.wait_for(expect, timeout=timeout)
 
     def send_body(self, line: str, expect: str = "]> ", timeout=None) -> str:
-        """Send a command and return only the command's output (excluding echoed input and prompt)."""
         raw = self.send(line, expect=expect, timeout=timeout)
         lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if lines and line[:20] in lines[0]:
@@ -323,7 +412,7 @@ class SandboxPTY:
                 self.proc.wait(timeout=5)
             except Exception:
                 pass
-        # Drain any trailing output written during shutdown/sanitizer exit
+
         try:
             while True:
                 r, _, _ = select.select([self.master], [], [], 0.05)
@@ -349,7 +438,6 @@ def snapshot_sandbox_dirs():
 
 
 def host_sudo_run(argv, password: str = "", timeout: float = 60.0):
-    """Run an administrative command on host (passwordless sudo first, then sudo -S)."""
     if os.geteuid() == 0:
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     if subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
@@ -359,40 +447,152 @@ def host_sudo_run(argv, password: str = "", timeout: float = 60.0):
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
-def verify_pkg_in_host_db(pm: str, pkg: str) -> tuple:
-    """Return (ok: bool, detail: str) checking host's real package database."""
-    if pm in ("dnf", "zypper"):
+class DistroPackageManager(ABC):
+    """Abstract base class defining shared package-install & host-verification E2E flows.
+
+    Concrete subclasses encapsulate package-manager-specific install, host DB
+    verification, and cleanup commands so test callers stay distro-agnostic.
+    """
+
+    name: str = ""
+    candidates: tuple = ("tree", "jq", "bc", "pv", "dos2unix", "figlet")
+    version_check_pkgs: tuple = ("tree", "jq", "bc", "pv")
+
+    @classmethod
+    @abstractmethod
+    def is_available(cls):
+        """Return True if this package manager is present on the host."""
+
+    @abstractmethod
+    def install_command(self, pkg):
+        """Shell command to install `pkg` non-interactively inside a sandbox."""
+
+    @abstractmethod
+    def verify_host_db(self, pkg):
+        """Return (ok: bool, detail: str) checking host package DB registration."""
+
+    @abstractmethod
+    def remove_from_host(self, pkg, password):
+        """Uninstall `pkg` from the real host during post-commit test cleanup."""
+
+    def supports_sandbox_pkg_install(self):
+        return True
+
+    def supports_dynamic_binaries(self):
+        return True
+
+    @staticmethod
+    def find_host_binary(pkg):
+        found = shutil.which(pkg)
+        if found:
+            return found
+        for extra_dir in ("/usr/games", os.path.expanduser("~/.nix-profile/bin")):
+            candidate = os.path.join(extra_dir, pkg)
+            if os.path.exists(candidate):
+                return candidate
+        return None
+
+    def is_installed_on_host(self, pkg: str) -> bool:
+        return self.find_host_binary(pkg) is not None
+
+    def pick_uninstalled_pkg(self):
+        for pkg in self.candidates:
+            if not self.is_installed_on_host(pkg):
+                return pkg
+        return self.candidates[0] if self.candidates else None
+
+    def assert_not_executable_on_host(self, pkg: str) -> None:
+        assert not self.is_installed_on_host(pkg), f"{pkg} leaked to host!"
+        hr = subprocess.run(
+            ["sh", "-c", f'PATH="$PATH:/usr/games:$HOME/.nix-profile/bin" {pkg} --version'],
+            capture_output=True, text=True, timeout=10,
+        )
+        assert hr.returncode != 0, f"rolled-back package '{pkg}' unexpectedly ran on host (rc=0): {hr.stdout}"
+
+    def verify_committed_on_host(self, pkg: str) -> str:
+        host_bin = self.find_host_binary(pkg)
+        assert host_bin and os.access(host_bin, os.X_OK), f"committed '{pkg}' binary missing or not executable on host!"
+        if pkg in self.version_check_pkgs:
+            vr = subprocess.run([host_bin, "--version"], capture_output=True, text=True, timeout=10)
+            assert vr.returncode == 0, f"host '{pkg} --version' failed (rc={vr.returncode}): {vr.stderr}"
+        db_ok, db_detail = self.verify_host_db(pkg)
+        assert db_ok, f"host {self.name} DB does not recognize committed '{pkg}': {db_detail}"
+        return host_bin
+
+    def run_install_and_rollback_test(self, runner: "Runner") -> str:
+        pkg = self.pick_uninstalled_pkg()
+        if not pkg:
+            return "SKIP"
+        was_on_host = self.is_installed_on_host(pkg)
+        sh = runner.spawn(["-ws", "/tmp"])
+        try:
+            install_cmd = self.install_command(pkg)
+            out = sh.send_body(f"sh -c '{install_cmd} && echo PKG_INSTALL_OK'", timeout=240.0)
+            assert "PKG_INSTALL_OK" in out, f"{self.name} install {pkg} failed:\n{out[-800:]}"
+            out_w = sh.send_body(f'sh -c \'PATH="$PATH:/usr/games:$HOME/.nix-profile/bin" command -v {pkg}\'')
+            assert f"/{pkg}" in out_w, f"{pkg} not found after install: {out_w!r}"
+            out_rb = sh.send_body("sbx rollback", timeout=60.0)
+            assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
+            out_st = sh.send_body("sbx status")
+            assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
+            if not was_on_host:
+                out_gone = sh.send_body(
+                    f'sh -c \'PATH="$PATH:/usr/games:$HOME/.nix-profile/bin" command -v {pkg} && echo STILL_PRESENT || echo GONE_OK\''
+                )
+                assert "GONE_OK" in out_gone, f"{pkg} still present in sandbox after rollback: {out_gone!r}"
+        finally:
+            sh.close()
+        if not was_on_host:
+            self.assert_not_executable_on_host(pkg)
+        return f"{self.name} installed '{pkg}' -> rolled back cleanly (sandbox & host clean)"
+
+    def run_install_and_commit_test(self, runner: "Runner") -> str:
+        pkg = self.pick_uninstalled_pkg()
+        if not pkg or self.is_installed_on_host(pkg):
+            return "SKIP"
+        try:
+            sh = runner.spawn(["-ws", "/tmp"])
+            try:
+                install_cmd = self.install_command(pkg)
+                out = sh.send_body(f"sh -c '{install_cmd} && echo PKG_INSTALL_OK'", timeout=240.0)
+                assert "PKG_INSTALL_OK" in out, f"{self.name} install {pkg} failed:\n{out[-800:]}"
+                out_w = sh.send_body(f'sh -c \'PATH="$PATH:/usr/games:$HOME/.nix-profile/bin" command -v {pkg}\'')
+                assert f"/{pkg}" in out_w, f"{pkg} not found in sandbox: {out_w!r}"
+
+                os.write(sh.master, b"sbx commit --replace\n")
+                tok, out_c0 = sh.wait_any(["selected] > ", "(y/N): "], timeout=60.0)
+                assert tok is not None, f"commit prompt did not appear:\n{out_c0[-600:]}"
+                if tok == "selected] > ":
+                    out_d = sh.send("d", expect="(y/N): ", timeout=30.0)
+                    assert "(y/N): " in out_d, f"commit confirm did not appear:\n{out_d[-400:]}"
+                out_done = runner.confirm_and_auth_commit(sh, timeout=120.0)
+                assert "Committed " in out_done and "to the real filesystem" in out_done, f"package commit failed:\n{out_done[-800:]}"
+            finally:
+                sh.close()
+
+            host_bin = self.verify_committed_on_host(pkg)
+            return f"{self.name} installed '{pkg}' -> committed to host ({host_bin}, DB valid) & cleaned up"
+        finally:
+            if self.is_installed_on_host(pkg) or self.verify_host_db(pkg)[0]:
+                self.remove_from_host(pkg, runner.password)
+
+
+class RpmPackageManager(DistroPackageManager):
+    """Shared base for RPM-based distros (Fedora, RHEL, Amazon Linux, openSUSE, SLES)."""
+
+    def verify_host_db(self, pkg: str) -> tuple:
         r = subprocess.run(["rpm", "-q", pkg], capture_output=True, text=True, timeout=15)
         return r.returncode == 0, (r.stdout or r.stderr).strip()
-    if pm == "apt":
-        r = subprocess.run(["dpkg", "-s", pkg], capture_output=True, text=True, timeout=15)
-        ok = r.returncode == 0 and "Status: install ok installed" in r.stdout
-        return ok, (r.stdout or r.stderr).strip()[:200]
-    if pm == "pacman":
-        r = subprocess.run(["pacman", "-Q", pkg], capture_output=True, text=True, timeout=15)
-        return r.returncode == 0, (r.stdout or r.stderr).strip()
-    if pm == "apk":
-        r = subprocess.run(["apk", "info", "-e", pkg], capture_output=True, text=True, timeout=15)
-        return r.returncode == 0, (r.stdout or r.stderr).strip()
-    return False, f"unsupported pm {pm}"
 
 
-def remove_pkg_from_host(pm: str, pkg: str, password: str):
-    if pm == "dnf":
-        host_sudo_run(["dnf", "remove", "-y", pkg], password, timeout=90)
-    elif pm == "apt":
-        host_sudo_run(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "purge", "-y", pkg], password, timeout=90)
-    elif pm == "pacman":
-        host_sudo_run(["pacman", "-Rns", "--noconfirm", pkg], password, timeout=90)
-    elif pm == "zypper":
-        host_sudo_run(["zypper", "--non-interactive", "remove", pkg], password, timeout=90)
-    elif pm == "apk":
-        host_sudo_run(["apk", "del", pkg], password, timeout=90)
+class DnfPackageManager(RpmPackageManager):
+    name = "dnf"
 
+    @classmethod
+    def is_available(cls):
+        return bool(shutil.which("dnf") or shutil.which("dnf5") or shutil.which("yum"))
 
-def detect_pkg_manager():
-    """Return (name, install_cmd_fmt, probe_candidates) for current distro."""
-    if shutil.which("dnf") or shutil.which("dnf5"):
+    def install_command(self, pkg):
         extra = ""
         try:
             with open("/etc/os-release") as f:
@@ -400,23 +600,147 @@ def detect_pkg_manager():
                     extra = " --nogpgcheck"
         except OSError:
             pass
-        return ("dnf", f"sudo dnf install -y{extra} {{pkg}}", ["tree", "jq", "figlet", "sl"])
-    if shutil.which("apt-get"):
-        return ("apt", "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkg}", ["tree", "jq", "sl", "figlet"])
-    if shutil.which("pacman"):
-        return ("pacman", "sudo pacman -S --noconfirm {pkg}", ["tree", "jq", "sl", "figlet"])
-    if shutil.which("zypper"):
-        return ("zypper", "sudo zypper --non-interactive install {pkg}", ["tree", "jq", "figlet", "sl"])
-    if shutil.which("apk"):
-        return ("apk", "sudo apk add --no-cache {pkg}", ["tree", "jq", "figlet"])
-    return (None, None, [])
+        return f"sudo dnf install -y{extra} {pkg}"
+
+    def remove_from_host(self, pkg, password):
+        host_sudo_run(["dnf", "remove", "-y", pkg], password, timeout=90)
 
 
-def pick_uninstalled_pkg(candidates):
-    for pkg in candidates:
-        if not shutil.which(pkg) and not os.path.exists(f"/usr/games/{pkg}"):
-            return pkg
-    return candidates[0] if candidates else None
+class ZypperPackageManager(RpmPackageManager):
+    name = "zypper"
+
+    @classmethod
+    def is_available(cls):
+        return bool(shutil.which("zypper"))
+
+    def install_command(self, pkg):
+        return f"sudo zypper --non-interactive install {pkg}"
+
+    def remove_from_host(self, pkg, password) -> None:
+        host_sudo_run(["zypper", "--non-interactive", "remove", pkg], password, timeout=90)
+
+
+class AptPackageManager(DistroPackageManager):
+    name = "apt"
+
+    @classmethod
+    def is_available(cls):
+        return bool(shutil.which("apt-get"))
+
+    def install_command(self, pkg):
+        return (
+            'if [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then sudo apt-get update -qq; fi && '
+            f"sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkg}"
+        )
+
+    def verify_host_db(self, pkg):
+        r = subprocess.run(["dpkg", "-s", pkg], capture_output=True, text=True, timeout=15)
+        ok = r.returncode == 0 and "Status: install ok installed" in r.stdout
+        return ok, (r.stdout or r.stderr).strip()[:200]
+
+    def remove_from_host(self, pkg, password) -> None:
+        host_sudo_run(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "purge", "-y", pkg], password, timeout=90)
+
+
+class PacmanPackageManager(DistroPackageManager):
+    name = "pacman"
+
+    @classmethod
+    def is_available(cls):
+        return bool(shutil.which("pacman"))
+
+    def install_command(self, pkg):
+        return f"sudo pacman -S --noconfirm {pkg}"
+
+    def verify_host_db(self, pkg):
+        r = subprocess.run(["pacman", "-Q", pkg], capture_output=True, text=True, timeout=15)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+
+    def remove_from_host(self, pkg, password) -> None:
+        host_sudo_run(["pacman", "-Rns", "--noconfirm", pkg], password, timeout=90)
+
+
+class ApkPackageManager(DistroPackageManager):
+    name = "apk"
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return bool(shutil.which("apk"))
+
+    def install_command(self, pkg) -> str:
+        return f"sudo apk add --no-cache {pkg}"
+
+    def verify_host_db(self, pkg) -> tuple:
+        r = subprocess.run(["apk", "info", "-e", pkg], capture_output=True, text=True, timeout=15)
+        return r.returncode == 0, (r.stdout or r.stderr).strip()
+
+    def remove_from_host(self, pkg, password: str) -> None:
+        host_sudo_run(["apk", "del", pkg], password, timeout=90)
+
+
+class NixPackageManager(DistroPackageManager):
+    """NixOS / Nix per-user profile package manager (`nix-env` / `nix profile`)."""
+
+    name = "nix"
+
+    @classmethod
+    def is_available(cls):
+        return os.path.exists("/etc/NIXOS") or bool(shutil.which("nix-env"))
+
+    def supports_sandbox_pkg_install(self):
+        return bool(shutil.which("nix-env") or shutil.which("nix"))
+
+    def supports_dynamic_binaries(self):
+        if not os.path.exists("/etc/NIXOS"):
+            return True
+        return os.path.exists("/run/current-system/sw/lib/nix-ld")
+
+    def install_command(self, pkg):
+        return (
+            f'(nix-env -iA nixos.{pkg} 2>/dev/null '
+            f'|| nix-env -iA nixpkgs.{pkg} 2>/dev/null '
+            f'|| nix --extra-experimental-features "nix-command flakes" profile install nixpkgs#{pkg})'
+        )
+
+    def verify_host_db(self, pkg):
+        if shutil.which("nix-env"):
+            r = subprocess.run(["nix-env", "-q"], capture_output=True, text=True, timeout=20)
+            if r.returncode == 0 and any(line.startswith(f"{pkg}-") or line == pkg for line in r.stdout.splitlines()):
+                return True, r.stdout.strip()[:200]
+        if shutil.which("nix"):
+            r = subprocess.run(
+                ["nix", "--extra-experimental-features", "nix-command flakes", "profile", "list"],
+                capture_output=True, text=True, timeout=20,
+            )
+            if r.returncode == 0 and pkg in r.stdout:
+                return True, r.stdout.strip()[:200]
+        return False, f"'{pkg}' not present in nix user profile"
+
+    def remove_from_host(self, pkg, password) -> None:
+        if shutil.which("nix-env"):
+            subprocess.run(["nix-env", "-e", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        if shutil.which("nix"):
+            subprocess.run(
+                ["nix", "--extra-experimental-features", "nix-command flakes", "profile", "remove", pkg],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+            )
+
+
+PACKAGE_MANAGERS = (
+    DnfPackageManager,
+    AptPackageManager,
+    PacmanPackageManager,
+    ZypperPackageManager,
+    ApkPackageManager,
+    NixPackageManager,
+)
+
+
+def detect_pkg_manager() -> Optional[DistroPackageManager]:
+    for cls in PACKAGE_MANAGERS:
+        if cls.is_available():
+            return cls()
+    return None
 
 
 class Runner:
@@ -431,6 +755,9 @@ class Runner:
         check_leaks: bool = True,
         keep_mem_logs: str = "",
         name_filter: str = "",
+        color_mode: str = "auto",
+        cache_file: str = "",
+        resume_cached: bool = False,
     ):
         self.binary = os.path.abspath(binary)
         self.password = password
@@ -441,18 +768,31 @@ class Runner:
         self.check_leaks = check_leaks
         self.keep_mem_logs = keep_mem_logs
         self.name_filter = re.compile(name_filter) if name_filter else None
+        self.color = TermColor(color_mode)
         self.results = []
         self.user = os.environ.get("USER") or subprocess.check_output(["id", "-un"], text=True).strip()
         self.home = os.path.expanduser("~")
         self.passwordless = detect_passwordless_user(self.user)
+        self.pm = detect_pkg_manager()
         self._cur_mem_dir = None
         self._cur_spawn_idx = 0
         self._cur_spawns = []
+        self.cache = PassCache(cache_file, self._build_cache_fingerprint(), enabled=resume_cached) if cache_file else None
+
+    def _build_cache_fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(sha256_file(self.binary).encode())
+        h.update(sha256_file(os.path.abspath(__file__)).encode())
+        preload = os.path.join(os.path.dirname(self.binary), "libsandbox_preload.so")
+        if os.path.isfile(preload):
+            h.update(sha256_file(preload).encode())
+        h.update(f"|{self.memcheck}|{self.check_leaks}|{self.can_commit()}|{self.skip_root_commit}".encode())
+        return h.hexdigest()[:24]
 
     def can_commit(self) -> bool:
         return bool(self.password) or self.passwordless
 
-    def confirm_and_auth_commit(self, sh: SandboxPTY, timeout: float = 60.0) -> str:
+    def confirm_and_auth_commit(self, sh: SandboxPTY, timeout = 60.0) -> str:
         """Send 'y' to commit confirmation and supply password if prompted."""
         os.write(sh.master, b"y\n")
         tok, out = sh.wait_any(["password:", "]> "], timeout=timeout)
@@ -481,6 +821,13 @@ class Runner:
     def run_case(self, name: str, fn):
         if self.name_filter and not self.name_filter.search(name):
             return
+        tag = f"[{self.memcheck.upper()}] " if self.memcheck != "none" else ""
+        if self.cache and self.cache.has_pass(name):
+            cached_detail = self.cache.get_detail(name)
+            self.results.append((name, "PASS_CACHED", 0.0, cached_detail))
+            msg = f" — {cached_detail}" if cached_detail else ""
+            print(f"[{self.color.green('PASS')}] {tag}{name} {self.color.dim('(cached)')}{msg}", flush=True)
+            return
         t0 = time.time()
         safe_tag = re.sub(r"[^A-Za-z0-9_]+", "_", name)[:40].strip("_")
         if self.keep_mem_logs and self.memcheck in ("asan", "valgrind"):
@@ -497,13 +844,12 @@ class Runner:
 
         self._cur_spawn_idx = 0
         self._cur_spawns = []
-        tag = f"[{self.memcheck.upper()}] " if self.memcheck != "none" else ""
         try:
             detail = fn()
             dt = time.time() - t0
             if detail == "SKIP":
                 self.results.append((name, "SKIP", dt, ""))
-                print(f"[SKIP] {tag}{name} ({dt:.2f}s)", flush=True)
+                print(f"[{self.color.yellow('SKIP')}] {tag}{name} ({dt:.2f}s)", flush=True)
                 return
 
             # Ensure all spawned shells are closed before checking memory reports
@@ -530,12 +876,16 @@ class Runner:
 
             full_detail = (detail or "") + mem_badge
             self.results.append((name, "PASS", dt, full_detail))
+            if self.cache:
+                self.cache.record_pass(name, full_detail)
             msg = f" — {full_detail}" if full_detail else ""
-            print(f"[PASS] {tag}{name} ({dt:.2f}s){msg}", flush=True)
+            print(f"[{self.color.green('PASS')}] {tag}{name} ({dt:.2f}s){msg}", flush=True)
         except Exception as e:
             dt = time.time() - t0
             self.results.append((name, "FAIL", dt, str(e)))
-            print(f"[FAIL] {tag}{name} ({dt:.2f}s) — {e}", flush=True)
+            if self.cache:
+                self.cache.invalidate_case(name)
+            print(f"[{self.color.red('FAIL')}] {tag}{name} ({dt:.2f}s) — {e}", flush=True)
         finally:
             if cleanup_mem_dir and self._cur_mem_dir:
                 shutil.rmtree(self._cur_mem_dir, ignore_errors=True)
@@ -815,75 +1165,21 @@ class Runner:
 
     # T11a: Real distro package install + in-session rollback + host isolation
     def t11a_package_install_and_rollback(self):
-        if self.skip_pkg:
+        if self.skip_pkg or not self.pm or not self.pm.supports_sandbox_pkg_install():
             return "SKIP"
-        pm, cmd_fmt, candidates = detect_pkg_manager()
-        if not pm:
-            return "SKIP"
-        pkg = pick_uninstalled_pkg(candidates)
-        was_on_host = bool(shutil.which(pkg) or os.path.exists(f"/usr/games/{pkg}"))
-        sh = self.spawn(["-ws", "/tmp"])
-        try:
-            install_cmd = cmd_fmt.format(pkg=pkg)
-            out = sh.send_body(f"sh -c '{install_cmd} && echo PKG_INSTALL_OK'", timeout=180.0)
-            assert "PKG_INSTALL_OK" in out, f"{pm} install {pkg} failed:\n{out[-800:]}"
-            out_w = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg}'")
-            assert f"/{pkg}" in out_w, f"{pkg} not found after install: {out_w!r}"
-            out_rb = sh.send_body("sbx rollback", timeout=60.0)
-            assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
-            out_st = sh.send_body("sbx status")
-            assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
-            if not was_on_host:
-                out_gone = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg} && echo STILL_PRESENT || echo GONE_OK'")
-                assert "GONE_OK" in out_gone, f"{pkg} still present in sandbox after rollback: {out_gone!r}"
-        finally:
-            sh.close()
-        if not was_on_host:
-            assert not shutil.which(pkg) and not os.path.exists(f"/usr/games/{pkg}"), f"{pkg} leaked to host!"
-        return f"{pm} installed '{pkg}' -> rolled back cleanly (sandbox & host clean)"
+        return self.pm.run_install_and_rollback_test(self)
 
     # T11b: Real distro package install + commit to real host + verify + cleanup
     def t11b_package_install_and_commit(self):
-        if self.skip_pkg or not self.can_commit() or self.skip_root_commit:
+        if (
+            self.skip_pkg
+            or not self.can_commit()
+            or self.skip_root_commit
+            or not self.pm
+            or not self.pm.supports_sandbox_pkg_install()
+        ):
             return "SKIP"
-        pm, cmd_fmt, candidates = detect_pkg_manager()
-        if not pm:
-            return "SKIP"
-        pkg = pick_uninstalled_pkg(candidates)
-        was_on_host = bool(shutil.which(pkg) or os.path.exists(f"/usr/games/{pkg}"))
-        if was_on_host:
-            return "SKIP"
-        try:
-            sh = self.spawn(["-ws", "/tmp"])
-            try:
-                install_cmd = cmd_fmt.format(pkg=pkg)
-                out = sh.send_body(f"sh -c '{install_cmd} && echo PKG_INSTALL_OK'", timeout=180.0)
-                assert "PKG_INSTALL_OK" in out, f"{pm} install {pkg} failed:\n{out[-800:]}"
-                out_w = sh.send_body(f"sh -c 'PATH=$PATH:/usr/games command -v {pkg}'")
-                assert f"/{pkg}" in out_w, f"{pkg} not found in sandbox: {out_w!r}"
-
-                os.write(sh.master, b"sbx commit --replace\n")
-                tok, out_c0 = sh.wait_any(["selected] > ", "(y/N): "], timeout=60.0)
-                assert tok is not None, f"commit prompt did not appear:\n{out_c0[-600:]}"
-                if tok == "selected] > ":
-                    out_d = sh.send("d", expect="(y/N): ", timeout=30.0)
-                    assert "(y/N): " in out_d, f"commit confirm did not appear:\n{out_d[-400:]}"
-                out_done = self.confirm_and_auth_commit(sh, timeout=120.0)
-                assert "Committed " in out_done and "to the real filesystem" in out_done, f"package commit failed:\n{out_done[-800:]}"
-            finally:
-                sh.close()
-
-            host_bin = shutil.which(pkg) or (f"/usr/games/{pkg}" if os.path.exists(f"/usr/games/{pkg}") else None)
-            assert host_bin and os.access(host_bin, os.X_OK), f"committed '{pkg}' binary missing or not executable on host!"
-            if pkg in ("tree", "jq"):
-                vr = subprocess.run([host_bin, "--version"], capture_output=True, text=True, timeout=10)
-                assert vr.returncode == 0, f"host '{pkg} --version' failed (rc={vr.returncode}): {vr.stderr}"
-            db_ok, db_detail = verify_pkg_in_host_db(pm, pkg)
-            assert db_ok, f"host {pm} DB does not recognize committed '{pkg}': {db_detail}"
-            return f"{pm} installed '{pkg}' -> committed to host ({host_bin}, DB valid) & cleaned up"
-        finally:
-            if shutil.which(pkg) or os.path.exists(f"/usr/games/{pkg}") or verify_pkg_in_host_db(pm, pkg)[0]:
-                remove_pkg_from_host(pm, pkg, self.password)
+        return self.pm.run_install_and_commit_test(self)
 
     # T12: Strict / untrusted mode security invariants
     def t12_strict_mode(self):
@@ -940,7 +1236,7 @@ class Runner:
     def t14_curl_install_nvm_rollback(self):
         if self.skip_pkg:
             return "SKIP"
-        if os.path.exists("/etc/NIXOS") and not os.path.exists("/run/current-system/sw/lib/nix-ld"):
+        if self.pm and not self.pm.supports_dynamic_binaries():
             return "SKIP"
         if not shutil.which("curl") and not shutil.which("wget"):
             return "SKIP"
@@ -952,76 +1248,87 @@ class Runner:
         url = "https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh"
         fetch = f"curl -fsSL {url}" if shutil.which("curl") else f"wget -qO- {url}"
         tool = "curl" if shutil.which("curl") else "wget"
-        sh = self.spawn(["-ws", wd])
         try:
-            cmd = (
-                f"sh -c 'mkdir -p \"{nvm_dir}\" && "
-                f"NVM_DIR=\"{nvm_dir}\" PROFILE=/dev/null METHOD=script "
-                f"bash -c \"{fetch} | bash\" && echo NVM_INSTALL_OK'"
-            )
-            out = sh.send_body(cmd, timeout=180.0)
-            assert "NVM_INSTALL_OK" in out, f"nvm install via {tool} failed:\n{out[-800:]}"
+            sh = self.spawn(["-ws", wd])
+            try:
+                cmd = (
+                    f"sh -c 'mkdir -p \"{nvm_dir}\" && "
+                    f"NVM_DIR=\"{nvm_dir}\" PROFILE=/dev/null METHOD=script "
+                    f"bash -c \"{fetch} | bash\" && echo NVM_INSTALL_OK'"
+                )
+                out = sh.send_body(cmd, timeout=180.0)
+                assert "NVM_INSTALL_OK" in out, f"nvm install via {tool} failed:\n{out[-800:]}"
 
-            out_node = sh.send_body(
-                f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && "
-                f"nvm install --lts && node -v && echo NODE_INSTALL_OK'",
-                timeout=300.0,
-            )
-            assert "NODE_INSTALL_OK" in out_node, f"nvm install --lts failed:\n{out_node[-800:]}"
-            m_nv = re.search(r"v\d+\.\d+\.\d+", out_node)
-            node_ver = m_nv.group(0) if m_nv else "unknown"
+                out_node = sh.send_body(
+                    f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && "
+                    f"nvm install --lts && node -v && echo NODE_INSTALL_OK'",
+                    timeout=300.0,
+                )
+                assert "NODE_INSTALL_OK" in out_node, f"nvm install --lts failed:\n{out_node[-800:]}"
+                m_nv = re.search(r"v\d+\.\d+\.\d+", out_node)
+                node_ver = m_nv.group(0) if m_nv else "unknown"
 
-            js_prog = (
-                "const fs = require('fs');\n"
-                "const fib = n => n < 2 ? n : fib(n-1) + fib(n-2);\n"
-                "const res = { fib12: fib(12), node: process.version };\n"
-                "fs.writeFileSync('js_out.json', JSON.stringify(res));\n"
-                "console.log('JS_PROG1_OK fib12=' + res.fib12);\n"
-            )
-            b64_js1 = base64.b64encode(js_prog.encode()).decode()
-            sh.send(f"python3 -c \"import base64; open('app.js','wb').write(base64.b64decode('{b64_js1}'))\"")
-            out_js1 = sh.send_body(
-                f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && node app.js'"
-            )
-            assert "JS_PROG1_OK fib12=144" in out_js1, f"JS program 1 failed: {out_js1!r}"
+                js_prog = (
+                    "const fs = require('fs');\n"
+                    "const fib = n => n < 2 ? n : fib(n-1) + fib(n-2);\n"
+                    "const res = { fib12: fib(12), node: process.version };\n"
+                    "fs.writeFileSync('js_out.json', JSON.stringify(res));\n"
+                    "console.log('JS_PROG1_OK fib12=' + res.fib12);\n"
+                )
+                b64_js1 = base64.b64encode(js_prog.encode()).decode()
+                sh.send(f"python3 -c \"import base64; open('app.js','wb').write(base64.b64decode('{b64_js1}'))\"")
+                out_js1 = sh.send_body(
+                    f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && node app.js'"
+                )
+                assert "JS_PROG1_OK fib12=144" in out_js1, f"JS program 1 failed: {out_js1!r}"
 
-            js_prog2 = (
-                "const fs = require('fs').promises;\n"
-                "(async () => {\n"
-                "  const data = JSON.parse(await fs.readFile('js_out.json', 'utf8'));\n"
-                "  console.log('JS_PROG2_OK verified=' + (data.fib12 === 144));\n"
-                "})();\n"
-            )
-            b64_js2 = base64.b64encode(js_prog2.encode()).decode()
-            sh.send(f"python3 -c \"import base64; open('verify.js','wb').write(base64.b64decode('{b64_js2}'))\"")
-            out_js2 = sh.send_body(
-                f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && node verify.js'"
-            )
-            assert "JS_PROG2_OK verified=true" in out_js2, f"JS program 2 failed: {out_js2!r}"
+                js_prog2 = (
+                    "const fs = require('fs').promises;\n"
+                    "(async () => {\n"
+                    "  const data = JSON.parse(await fs.readFile('js_out.json', 'utf8'));\n"
+                    "  console.log('JS_PROG2_OK verified=' + (data.fib12 === 144));\n"
+                    "})();\n"
+                )
+                b64_js2 = base64.b64encode(js_prog2.encode()).decode()
+                sh.send(f"python3 -c \"import base64; open('verify.js','wb').write(base64.b64decode('{b64_js2}'))\"")
+                out_js2 = sh.send_body(
+                    f"bash -c 'export NVM_DIR=\"{nvm_dir}\"; . \"$NVM_DIR/nvm.sh\" && node verify.js'"
+                )
+                assert "JS_PROG2_OK verified=true" in out_js2, f"JS program 2 failed: {out_js2!r}"
 
-            assert not os.path.exists(nvm_dir), f"{nvm_dir} leaked to host before rollback!"
-            assert not os.path.exists(os.path.join(wd, "js_out.json")), "js_out.json leaked to host!"
+                assert not os.path.exists(nvm_dir), f"{nvm_dir} leaked to host before rollback!"
+                assert not os.path.exists(os.path.join(wd, "js_out.json")), "js_out.json leaked to host!"
 
-            out_rb = sh.send_body("sbx rollback", timeout=90.0)
-            assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
-            out_st = sh.send_body("sbx status")
-            assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
-            out_gone = sh.send_body(
-                f"sh -c '(test -d \"{nvm_dir}\" || test -f js_out.json) && echo STILL_PRESENT || echo GONE_OK'"
+                out_rb = sh.send_body("sbx rollback", timeout=90.0)
+                assert "Rolled back all pending sandbox changes" in out_rb, f"rollback failed: {out_rb!r}"
+                out_st = sh.send_body("sbx status")
+                assert "Nothing staged" in out_st, f"sandbox not clean after rollback: {out_st!r}"
+                out_gone = sh.send_body(
+                    f"sh -c '(test -d \"{nvm_dir}\" || test -f js_out.json) && echo STILL_PRESENT || echo GONE_OK'"
+                )
+                assert "GONE_OK" in out_gone, f"nvm/js artifacts still present after rollback: {out_gone!r}"
+            finally:
+                sh.close()
+            assert not os.path.exists(nvm_dir), f"{nvm_dir} leaked to host after exit!"
+            assert not os.path.exists(os.path.join(wd, "js_out.json")), "js_out.json leaked to host after exit!"
+            # Re-run nvm/node command on real host after exiting sandbox and expect failure (no leak)
+            hr = subprocess.run(
+                ["bash", "-c", f'export NVM_DIR="{nvm_dir}"; . "$NVM_DIR/nvm.sh" && node app.js'],
+                cwd=wd, capture_output=True, text=True, timeout=15,
             )
-            assert "GONE_OK" in out_gone, f"nvm/js artifacts still present after rollback: {out_gone!r}"
+            assert hr.returncode != 0 and "JS_PROG1_OK" not in hr.stdout, (
+                f"rolled-back nvm/node unexpectedly succeeded on host (rc={hr.returncode}): {hr.stdout} {hr.stderr}"
+            )
         finally:
-            sh.close()
             shutil.rmtree(nvm_dir, ignore_errors=True)
             shutil.rmtree(wd, ignore_errors=True)
-        assert not os.path.exists(nvm_dir), f"{nvm_dir} leaked to host after exit!"
-        return f"{tool} installed nvm + node {node_ver} -> ran 2 JS programs -> rolled back cleanly"
+        return f"{tool} installed nvm + node {node_ver} -> ran 2 JS programs -> rolled back cleanly (host exec rejected)"
 
     # T15: Scripted app install via wget/curl (rustup + rustc/cargo) -> compile & run Rust programs -> commit/rollback
     def t15_curl_wget_install_rustup(self):
         if self.skip_pkg:
             return "SKIP"
-        if os.path.exists("/etc/NIXOS") and not os.path.exists("/run/current-system/sw/lib/nix-ld"):
+        if self.pm and not self.pm.supports_dynamic_binaries():
             return "SKIP"
         if not shutil.which("wget") and not shutil.which("curl"):
             return "SKIP"
@@ -1119,21 +1426,43 @@ class Runner:
 
             if do_commit:
                 host_bin = os.path.join(cargo_home, "bin", "rustc")
+                host_cargo = os.path.join(cargo_home, "bin", "cargo")
                 host_hello = os.path.join(wd, "hello")
                 assert os.path.isfile(host_bin) and os.access(host_bin, os.X_OK), f"committed rustc missing on host: {host_bin}"
                 assert os.path.isfile(host_hello) and os.access(host_hello, os.X_OK), "committed hello binary missing on host"
                 env_host = os.environ.copy()
                 env_host["RUSTUP_HOME"] = rustup_home
                 env_host["CARGO_HOME"] = cargo_home
+                env_host["PATH"] = f"{os.path.join(cargo_home, 'bin')}:{env_host.get('PATH', '')}"
                 vr = subprocess.run([host_bin, "--version"], env=env_host, capture_output=True, text=True, timeout=15)
                 assert vr.returncode == 0 and "rustc " in vr.stdout, f"host rustc --version failed: {vr.stdout} {vr.stderr}"
                 hr = subprocess.run([host_hello], cwd=wd, capture_output=True, text=True, timeout=15)
                 assert hr.returncode == 0 and "RUSTC_PROG1_OK fact6=720" in hr.stdout, f"host ./hello failed: {hr.stdout} {hr.stderr}"
+                cr = subprocess.run([host_cargo, "run", "--quiet"], cwd=os.path.join(wd, "demo_app"), env=env_host, capture_output=True, text=True, timeout=60)
+                assert cr.returncode == 0 and "CARGO_PROG2_OK sum=55" in cr.stdout, f"host cargo run failed: {cr.stdout} {cr.stderr}"
                 return f"{tool} installed {rustc_ver} -> ran rustc+cargo -> committed to host & verified"
             else:
                 assert not os.path.exists(rustup_home) and not os.path.exists(cargo_home), "rustup leaked to host!"
                 assert not os.path.exists(os.path.join(wd, "hello")), "hello leaked to host!"
-                return f"{tool} installed {rustc_ver} -> ran rustc+cargo -> rolled back cleanly"
+                # Re-run rustc and ./hello on real host after exiting sandbox and expect failure (no leak)
+                env_host = os.environ.copy()
+                env_host["RUSTUP_HOME"] = rustup_home
+                env_host["CARGO_HOME"] = cargo_home
+                rr = subprocess.run(
+                    ["sh", "-c", f'"{os.path.join(cargo_home, "bin", "rustc")}" --version'],
+                    cwd=wd, env=env_host, capture_output=True, text=True, timeout=15,
+                )
+                assert rr.returncode != 0 and "rustc " not in rr.stdout, (
+                    f"rolled-back rustc unexpectedly ran on host (rc={rr.returncode}): {rr.stdout} {rr.stderr}"
+                )
+                hr = subprocess.run(
+                    ["sh", "-c", "./hello"],
+                    cwd=wd, capture_output=True, text=True, timeout=15,
+                )
+                assert hr.returncode != 0 and "RUSTC_PROG1_OK" not in hr.stdout, (
+                    f"rolled-back ./hello unexpectedly ran on host (rc={hr.returncode}): {hr.stdout} {hr.stderr}"
+                )
+                return f"{tool} installed {rustc_ver} -> ran rustc+cargo -> rolled back cleanly (host exec rejected)"
         finally:
             shutil.rmtree(rustup_home, ignore_errors=True)
             shutil.rmtree(cargo_home, ignore_errors=True)
@@ -1206,16 +1535,22 @@ class Runner:
         for name, fn in cases:
             self.run_case(name, fn)
 
-        passed = sum(1 for _, st, _, _ in self.results if st == "PASS")
+        passed = sum(1 for _, st, _, _ in self.results if st in ("PASS", "PASS_CACHED"))
+        cached = sum(1 for _, st, _, _ in self.results if st == "PASS_CACHED")
         failed = sum(1 for _, st, _, _ in self.results if st == "FAIL")
         skipped = sum(1 for _, st, _, _ in self.results if st == "SKIP")
         mode_hdr = f" ({self.memcheck.upper()})" if self.memcheck != "none" else ""
-        print(f"\n================ E2E SUMMARY{mode_hdr} ================")
-        print(f"Total: {len(self.results)} | PASS: {passed} | FAIL: {failed} | SKIP: {skipped}")
+        pass_lbl = f"{self.color.green('PASS')}: {passed}" + (f" ({cached} cached)" if cached else "")
+        fail_lbl = f"{self.color.red('FAIL') if failed else 'FAIL'}: {failed}"
+        skip_lbl = f"{self.color.yellow('SKIP') if skipped else 'SKIP'}: {skipped}"
+        print(f"\nSUMMARY{mode_hdr}")
+        print(f"Total: {len(self.results)} | {pass_lbl} | {fail_lbl} | {skip_lbl}")
         if failed:
             for name, st, _, err in self.results:
                 if st == "FAIL":
-                    print(f"  FAILED -> {name}: {err}")
+                    print(f"  {self.color.red('FAILED')} -> {name}: {err}")
+            if self.cache:
+                print(self.color.dim(f"  Tip: re-run with --resume to skip already-passed tests (cache: {self.cache.path})"))
         return 1 if failed else 0
 
 
@@ -1298,7 +1633,38 @@ def main():
     ap.add_argument("--skip-pkg", action="store_true", help="Skip live package/script install tests (T11, T14, T15)")
     ap.add_argument("--skip-root-commit", action="store_true", help="Skip /etc root-assisted commit test")
     ap.add_argument("--cmd-timeout", type=float, default=25.0, help="Default PTY command/start timeout in seconds")
+    ap.add_argument("--resume", action="store_true", help="Skip tests that already passed in the pass cache for this binary & script")
+    ap.add_argument(
+        "--cache-file",
+        default=os.path.join(tempfile.gettempdir(), "sandboxshell_e2e_pass_cache.json"),
+        help="Path to pass-cache JSON file (default: /tmp/sandboxshell_e2e_pass_cache.json)",
+    )
+    ap.add_argument("--clear-cache", action="store_true", help="Clear the pass cache before running")
+    ap.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="Colorize PASS/FAIL/SKIP output (default: auto)",
+    )
     args = ap.parse_args()
+
+    if args.clear_cache:
+        PassCache.clear(args.cache_file)
+
+    if not args.skip_pkg:
+        try:
+            st = os.statvfs("/tmp")
+            free_mib = (st.f_bavail * st.f_frsize) // (1024 * 1024)
+            if free_mib < 1500:
+                print(
+                    f"\033[33m[NOTE] /tmp currently has only {free_mib} MiB free.\n"
+                    f"       If running inside a browser/VM (e.g. unkernel), increase VM memory to >= 3072 MiB\n"
+                    f"       (Settings -> Memory or ?mem=3072) before running E2E tests to avoid\n"
+                    f"       'No space left on device' in T15 (rustup/cargo).\033[0m",
+                    flush=True,
+                )
+        except OSError:
+            pass
 
     runs = resolve_runs(args)
     overall_rc = 0
@@ -1314,6 +1680,9 @@ def main():
             check_leaks=not args.no_leak_fail,
             keep_mem_logs=args.keep_mem_logs,
             name_filter=args.filter,
+            color_mode=args.color,
+            cache_file=args.cache_file,
+            resume_cached=args.resume,
         )
         rc = runner.run_all()
         if rc != 0:

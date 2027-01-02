@@ -426,12 +426,13 @@ void cli_print_sb_help(const char *topic) {
         printf("  sbx rollback <savepoint>         Rewind sandbox state to a named/numbered savepoint\n");
         printf("  sbx rollback ~<N>                Rewind N commands back in command history\n");
         printf("  sbx rollback -i [filter/sort]    Interactively select individual files to revert\n");
-        printf("  sbx rollback -f <file>           Revert a specific file by path/name/index\n\n");
+        printf("  sbx rollback [filter/sort opts]  Selective rollback using --path/--name/--pattern/--status/--sort\n");
+        printf("  sbx rollback -f <file>           Shortcut to revert a specific file by path/name/index\n\n");
         printf("Examples:\n");
         printf("  sbx rollback\n");
         printf("  sbx rollback sp1\n");
         printf("  sbx rollback ~2\n");
-        printf("  sbx rollback -i --name '*.tmp'\n");
+        printf("  sbx rollback --name '*.tmp'\n");
         printf("  sbx rollback -f config.ini\n\n");
         return;
     }

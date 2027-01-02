@@ -120,14 +120,17 @@ static int write_proc_file(const char *path, const char *content) {
  * @param uid  Real host User ID of the caller.
  * @param gid  Real host Group ID of the caller.
  */
-static void setup_id_maps(uid_t uid, gid_t gid) {
+static void setup_id_maps(uid_t uid, gid_t gid, bool map_as_root) {
     write_proc_file("/proc/self/setgroups", "deny");
 
+    unsigned inner_uid = map_as_root ? 0u : uid;
+    unsigned inner_gid = map_as_root ? 0u : gid;
+
     char buf[64];
-    snprintf(buf, sizeof(buf), "0 %u 1\n", (unsigned)uid);
+    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_uid, uid);
     write_proc_file("/proc/self/uid_map", buf);
 
-    snprintf(buf, sizeof(buf), "0 %u 1\n", (unsigned)gid);
+    snprintf(buf, sizeof(buf), "%u %u 1\n", inner_gid, gid);
     write_proc_file("/proc/self/gid_map", buf);
 }
 
@@ -270,7 +273,8 @@ static void pre_populate_upper_dirs_fd(int root_src_fd, int root_dst_fd, int max
                 continue;
             }
 
-            bool is_mapped_user = st.st_uid == 0;
+            uid_t mapped_uid = geteuid();
+            bool is_mapped_user = st.st_uid == mapped_uid;
             bool has_sticky = (st.st_mode & S_ISVTX) != 0;
             mode_t mode = is_mapped_user ? (st.st_mode & 07777) | 0700 : (has_sticky ? 01777 : 0777);
             if (mkdirat(dst_fd, ent->d_name, mode) != 0 && errno != EEXIST) {
@@ -1655,6 +1659,123 @@ static void bind_mount_shim(const char *bin_dir, const char *name, const char *t
  * scripts calling /usr/bin/sudo directly still hit the sandbox shims without
  * touching upper/usr or host binaries.
  */
+static constexpr char FAKE_SU_STRICT[] =
+    "#!/bin/sh\n"
+    "# sandboxshell strict-mode self-only su shim (no privilege escalation, no unshare)\n"
+    "PROG=\"${0##*/}\"\n"
+    "LOGIN=0\n"
+    "TARGET_USER=\"\"\n"
+    "SHELL_BIN=\"\"\n"
+    "CMD_STR=\"\"\n"
+    "HAS_CMD_STR=0\n"
+    "while [ $# -gt 0 ]; do\n"
+    "    case \"$1\" in\n"
+    "        -|-l|--login) LOGIN=1; shift ;;\n"
+    "        -s|--shell) shift; if [ $# -gt 0 ]; then SHELL_BIN=\"$1\"; shift; fi ;;\n"
+    "        -c|--command|--session-command) shift; if [ $# -gt 0 ]; then CMD_STR=\"$1\"; HAS_CMD_STR=1; shift; fi ;;\n"
+    "        -g|--group|-G|--supp-group) shift; [ $# -gt 0 ] && shift ;;\n"
+    "        -m|-p|--preserve-environment|-P|-f|--fast|-w|--whitelist-environment) shift ;;\n"
+    "        --) shift; break ;;\n"
+    "        -*) shift ;;\n"
+    "        *) if [ -z \"$TARGET_USER\" ]; then TARGET_USER=\"$1\"; shift; else break; fi ;;\n"
+    "    esac\n"
+    "done\n"
+    "[ -z \"$TARGET_USER\" ] && TARGET_USER=\"root\"\n"
+    "CUR_UID=$(id -u)\n"
+    "TARGET_UID=$(id -u \"$TARGET_USER\" 2>/dev/null)\n"
+    "if [ -z \"$TARGET_UID\" ]; then\n"
+    "    echo \"$PROG: user $TARGET_USER does not exist\" >&2\n"
+    "    exit 1\n"
+    "fi\n"
+    "if [ \"$TARGET_UID\" != \"$CUR_UID\" ]; then\n"
+    "    echo \"$PROG: strict mode denies switching to '$TARGET_USER' (only current user is allowed)\" >&2\n"
+    "    exit 1\n"
+    "fi\n"
+    "PW_ENTRY=$(getent passwd \"$TARGET_USER\" 2>/dev/null)\n"
+    "USER_HOME=$(printf '%s' \"$PW_ENTRY\" | cut -d: -f6)\n"
+    "USER_SHELL=$(printf '%s' \"$PW_ENTRY\" | cut -d: -f7)\n"
+    "if [ -z \"$SHELL_BIN\" ]; then\n"
+    "    if [ -n \"$SHELL\" ] && [ -x \"$SHELL\" ]; then\n"
+    "        SHELL_BIN=\"$SHELL\"\n"
+    "    elif [ -n \"$USER_SHELL\" ] && [ -x \"$USER_SHELL\" ]; then\n"
+    "        SHELL_BIN=\"$USER_SHELL\"\n"
+    "    else\n"
+    "        SHELL_BIN=\"/bin/sh\"\n"
+    "    fi\n"
+    "fi\n"
+    "export USER=\"$TARGET_USER\"\n"
+    "export LOGNAME=\"$TARGET_USER\"\n"
+    "[ -n \"$USER_HOME\" ] && export HOME=\"$USER_HOME\"\n"
+    "if [ \"$LOGIN\" -eq 1 ] && [ -n \"$USER_HOME\" ] && [ -d \"$USER_HOME\" ]; then\n"
+    "    cd \"$USER_HOME\" 2>/dev/null || true\n"
+    "fi\n"
+    "[ \"$HAS_CMD_STR\" -eq 1 ] && exec \"$SHELL_BIN\" -c \"$CMD_STR\"\n"
+    "[ $# -gt 0 ] && exec \"$@\"\n"
+    "exec \"$SHELL_BIN\"\n";
+
+static constexpr char FAKE_SUDO_STRICT_DENY[] =
+    "#!/bin/sh\n"
+    "# sandboxshell strict-mode sudo guard inside subshells\n"
+    "echo \"sudo: cannot elevate inside a strict subshell; exit to the [strict] prompt and run 'sudo <command>' directly\" >&2\n"
+    "exit 1\n";
+
+static constexpr char FAKE_SUDO_STRICT_EXEC[] =
+    "#!/bin/sh\n"
+    "# sandboxshell strict-mode offline local-install sudo shim (no unshare, sandbox-only UID 0)\n"
+    "SHELL_MODE=0\n"
+    "SUDO_USER_TARGET=\"\"\n"
+    "while [ $# -gt 0 ]; do\n"
+    "    case \"$1\" in\n"
+    "        -E|-n|-H|-k|-K|-v|-V|-A|-b|-P|-S) shift ;;\n"
+    "        -u) shift; if [ $# -gt 0 ]; then SUDO_USER_TARGET=\"$1\"; shift; fi ;;\n"
+    "        -g|-r|-t|-p|-c|-h|-C|-D|-R|-T|-U) shift; [ $# -gt 0 ] && shift ;;\n"
+    "        -i|-s) shift; SHELL_MODE=1 ;;\n"
+    "        --) shift; break ;;\n"
+    "        -*) shift ;;\n"
+    "        [A-Za-z_]*=*) export \"$1\"; shift ;;\n"
+    "        *) break ;;\n"
+    "    esac\n"
+    "done\n"
+    "if [ -n \"$SUDO_USER_TARGET\" ] && [ \"$SUDO_USER_TARGET\" != \"root\" ]; then\n"
+    "    echo \"sudo: strict mode does not allow switching to user '$SUDO_USER_TARGET'\" >&2\n"
+    "    exit 1\n"
+    "fi\n"
+    "export USER=root\n"
+    "export LOGNAME=root\n"
+    "if [ \"$SHELL_MODE\" -eq 1 ] && [ $# -eq 0 ]; then\n"
+    "    exec \"${SHELL:-/bin/sh}\"\n"
+    "fi\n"
+    "if [ $# -eq 0 ]; then\n"
+    "    echo \"usage: sudo <command> [args...]\" >&2\n"
+    "    exit 1\n"
+    "fi\n"
+    "exec \"$@\"\n";
+
+static void install_strict_shims(const char *sandbox_root, bool allow_sudo_exec) {
+    char bin_dir[8192];
+    int bn = snprintf(bin_dir, sizeof(bin_dir), "%s/.sandbox_bin", sandbox_root);
+    if (bn < 0 || (size_t)bn >= sizeof(bin_dir)) {
+        return;
+    }
+    ovl_mkdir_p(bin_dir);
+    write_shim_script(bin_dir, "su_strict", FAKE_SU_STRICT, sizeof(FAKE_SU_STRICT) - 1);
+    const char *sudo_name = allow_sudo_exec ? "sudo_strict_exec" : "sudo_strict_deny";
+    const char *sudo_body = allow_sudo_exec ? FAKE_SUDO_STRICT_EXEC : FAKE_SUDO_STRICT_DENY;
+    size_t sudo_len = allow_sudo_exec ? (sizeof(FAKE_SUDO_STRICT_EXEC) - 1) : (sizeof(FAKE_SUDO_STRICT_DENY) - 1);
+    write_shim_script(bin_dir, sudo_name, sudo_body, sudo_len);
+
+    /* Bind-mount read-only onto system su/sudo paths BEFORE apply_strict_masks() hides
+     * sandbox_root (/var/tmp). Do NOT expose sandbox_root in PATH. */
+    bind_mount_shim(bin_dir, "su_strict", "/usr/bin/su");
+    bind_mount_shim(bin_dir, sudo_name, "/usr/bin/sudo");
+    int bin_fd = open("/bin", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (bin_fd >= 0) {
+        close(bin_fd);
+        bind_mount_shim(bin_dir, "su_strict", "/bin/su");
+        bind_mount_shim(bin_dir, sudo_name, "/bin/sudo");
+    }
+}
+
 static void install_fake_sudo(const char *sandbox_root) {
     /* Place the wrappers in a hidden infrastructure directory that is
      * excluded from commit walks (see sandbox_walk_cb skip list). */
@@ -2016,9 +2137,84 @@ static void scrub_strict_env() {
 }
 
 /**
+ * @brief Stage libsandbox_preload.so into the volatile strict `/run` tmpfs
+ * (read-only bind-mounted at `/run/.sb_preload.so`) so sandbox_root stays hidden
+ * and `upper/` is untouched when `seccomp_unotify` falls back on WSL2.
+ */
+static void install_strict_preload_shim(int preload_src_fd) {
+    int src_fd = preload_src_fd;
+    bool own_src_fd = false;
+    if (src_fd < 0) {
+        src_fd = open_preload_source_fd();
+        own_src_fd = true;
+    } else {
+        lseek(src_fd, 0, SEEK_SET);
+    }
+    if (src_fd < 0) {
+        return;
+    }
+
+    static constexpr char DST_PATH[] = "/run/.sb_preload.so";
+    unlink(DST_PATH);
+    int dst_fd = open(DST_PATH, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    if (dst_fd < 0) {
+        if (own_src_fd) {
+            close(src_fd);
+        }
+        return;
+    }
+
+    bool ok = true;
+    char buf[65536];
+    while (true) {
+        ssize_t nr = read(src_fd, buf, sizeof(buf));
+        if (nr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (nr == 0) {
+            break;
+        }
+        size_t off = 0;
+        while (off < (size_t)nr) {
+            ssize_t nw = write(dst_fd, buf + off, (size_t)nr - off);
+            if (nw < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            off += (size_t)nw;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+    fchmod(dst_fd, 0555);
+    if (own_src_fd) {
+        close(src_fd);
+    }
+    if (close(dst_fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        unlink(DST_PATH);
+        return;
+    }
+    if (mount(DST_PATH, DST_PATH, nullptr, MS_BIND, nullptr) == 0) {
+        mount(nullptr, DST_PATH, nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr);
+    }
+    setenv("LD_PRELOAD", DST_PATH, 1);
+}
+
+/**
  * @brief Hide host runtime sockets, shared memory, sandbox_root, and sensitive $HOME credentials.
  */
-static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
+static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd, bool preserve_virtual_shadow) {
     /* Replace /run, /dev/shm, and /mnt/wslg with isolated empty mounts directly
      * via mount(2) (no preceding stat() TOCTOU check). */
     mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=0755");
@@ -2034,9 +2230,11 @@ static void apply_strict_masks(const char *sandbox_root, const char *virt_cwd) {
         mask_dir_ro_tmpfs(sandbox_root);
     }
 
-    // Mask sensitive system shadow files and remount /sys read-only if permitted
-    mask_file_devnull("/etc/shadow");
-    mask_file_devnull("/etc/gshadow");
+    // Mask sensitive system shadow files (unless replaced by password-less virtual stubs for strict-sudo)
+    if (!preserve_virtual_shadow) {
+        mask_file_devnull("/etc/shadow");
+        mask_file_devnull("/etc/gshadow");
+    }
     if (mount("/sys", "/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
         mount(nullptr, "/sys", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
     }
@@ -2343,6 +2541,12 @@ void Container_set_strict(Container *c, int enable) {
     }
 }
 
+void Container_set_strict_sudo(Container *c, int enable) {
+    if (c) {
+        c->strict_sudo = enable ? 1 : 0;
+    }
+}
+
 void Container_add_allow_write(Container *c, const char *path) {
     if (!c || !path || path[0] != '/' || c->allowed_write_count >= 256) {
         return;
@@ -2384,6 +2588,7 @@ int Container_enter(Container *c) {
      * 65534 nobody, causing EACCES on mode 0700 files). Since root already holds
      * CAP_SYS_ADMIN in the initial user namespace, CLONE_NEWUSER is omitted.   */
     bool strict = c->strict_mode != 0;
+    bool strict_sudo = strict && c->strict_sudo != 0;
     if (strict && !c->can_newns) {
         fprintf(stderr, "sandbox: strict mode requires mount namespace isolation (check AppArmor userns profile)\n");
         _exit(EXIT_FAILURE);
@@ -2422,7 +2627,7 @@ int Container_enter(Container *c) {
     /* Open libsandbox_preload.so BEFORE unshare(CLONE_NEWNS) so subsequent
      * mount overlays / CWD bind-mounts cannot hide it. */
     int preload_src_fd = -1;
-    if ((flags & CLONE_NEWUSER) != 0 && !strict && c->can_newns && c->sandbox_root[0] != '\0') {
+    if ((flags & CLONE_NEWUSER) != 0 && (!strict || strict_sudo) && c->can_newns && c->sandbox_root[0] != '\0') {
         preload_src_fd = open_preload_source_fd();
     }
 
@@ -2433,9 +2638,9 @@ int Container_enter(Container *c) {
         setenv("SANDBOXSHELL_ACTIVE", "1", 1);
         return -1;
     }
-    // Remap UID/GID in user namespace
+    // Remap UID/GID in user namespace (strict mode preserves real non-root UID/GID unless strict_sudo)
     if (flags & CLONE_NEWUSER) {
-        setup_id_maps(real_uid, real_gid);
+        setup_id_maps(real_uid, real_gid, !strict || strict_sudo);
     }
 
     bool is_userns = (flags & CLONE_NEWUSER) != 0;
@@ -2563,9 +2768,16 @@ int Container_enter(Container *c) {
          * contain sandbox_root or locked submounts. */
         mount_dynamic_root_overlays(c->sandbox_root, is_userns, strict, mounted_roots, &n_mounted);
 
-        if (is_userns && !strict) {
-            synthesize_virtual_shadow_stubs();
-            install_fake_sudo(c->sandbox_root);
+        if (is_userns) {
+            if (strict) {
+                if (strict_sudo) {
+                    synthesize_virtual_shadow_stubs();
+                }
+                install_strict_shims(c->sandbox_root, strict_sudo);
+            } else {
+                synthesize_virtual_shadow_stubs();
+                install_fake_sudo(c->sandbox_root);
+            }
         }
 
         /* Isolate /tmp with OverlayFS whenever sandbox_root lives outside /tmp
@@ -2673,7 +2885,7 @@ int Container_enter(Container *c) {
         }
 
         if (strict) {
-            apply_strict_masks(c->sandbox_root, virt_cwd);
+            apply_strict_masks(c->sandbox_root, virt_cwd, strict_sudo && is_userns);
         } else if (aw_count > 0) {
             /* Re-bind staged --allow-write host paths on top of overlays so
              * writes go directly through to the real host filesystem. */
@@ -2759,6 +2971,18 @@ int Container_enter(Container *c) {
                 if (mount("/proc/sys", "/proc/sys", nullptr, MS_BIND | MS_REC, nullptr) == 0) {
                     mount(nullptr, "/proc/sys", nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
                 }
+            }
+        }
+
+        /* When running a prompt-level `sudo <cmd>` offline install in strict mode,
+         * install copy-up / ownership virtualization (unotify or volatile /run
+         * LD_PRELOAD fallback) BEFORE dropping capabilities and installing the
+         * strict seccomp-bpf deny filter (SECCOMP_RET_ERRNO has higher kernel
+         * precedence than SECCOMP_RET_USER_NOTIF, so every blocked syscall still
+         * returns EPERM). */
+        if (strict_sudo && is_userns && c->can_newns && c->sandbox_root[0] != '\0') {
+            if (unotify_install_supervisor() != 0) {
+                install_strict_preload_shim(preload_src_fd);
             }
         }
 

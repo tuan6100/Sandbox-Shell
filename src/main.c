@@ -2982,6 +2982,27 @@ static bool show_pending_diff_paged_view(PendingList *pl, const int *view_idx, i
     return matched;
 }
 
+static void print_no_matching_pending(const char *cmd, const PendingViewState *vs) {
+    fprintf(stderr, "%s: no pending file matching", cmd);
+    if (vs) {
+        if (vs->name_filter[0] != '\0') {
+            fprintf(stderr, " --name '%s'", vs->name_filter);
+        }
+        if (vs->path_filter[0] != '\0') {
+            fprintf(stderr, " --path '%s'", vs->path_filter);
+        }
+        if (vs->pattern_filter[0] != '\0') {
+            fprintf(stderr, " --pattern '%s'", vs->pattern_filter);
+        }
+        if (vs->status_mask != 0) {
+            char sm[64];
+            cli_format_status_mask(vs->status_mask, sm, sizeof(sm));
+            fprintf(stderr, " --status '%s'", sm);
+        }
+    }
+    fprintf(stderr, ".\n");
+}
+
 static void print_pending_changes_view(PendingList *pl, const int *view_idx, int view_n, const PendingViewState *vs) {
     int n = PendingList_count(pl);
     printf("Pending sandbox changes (%d file%s):\n", n, n == 1 ? "" : "s");
@@ -3023,6 +3044,13 @@ static void builtin_list_changes(const char *arg, int allow_interactive) {
     PendingFilterSort opts;
     cli_view_state_to_opts(&vs, &opts);
     int view_n = PendingList_build_view(pl, &opts, view_idx);
+
+    if (view_n == 0 && cli_view_state_is_filtered(&vs)) {
+        print_no_matching_pending("status", &vs);
+        free(view_idx);
+        PendingList_destroy(pl);
+        return;
+    }
 
     if (remainder[0] != '\0') {
         if (!show_pending_diff_paged_view(pl, view_idx, view_n, remainder)) {
@@ -3603,6 +3631,8 @@ static bool interactive_select_pending(PendingList *pl, int *sel,
                 }
                 print_pending_table_view(pl, view_idx, view_n, sel, vs);
                 print_interactive_select_help(action_verb, allow_edit);
+            } else if (view_n == 0) {
+                printf("  ! No files match current filter (use 'fc' to clear filters, '*' for all, or 'q' to cancel)\n");
             } else {
                 printf("  ! No files selected (enter 1-%d, a-b, '*' for all, or 'q' to cancel)\n", view_n);
             }
@@ -3837,10 +3867,11 @@ static void builtin_commit(const char *arg) {
         }
     }
 
-    if (view_n == 0 && cli_view_state_is_filtered(&vs) && (g_auto_commit_enabled || n == 1 || !isatty(STDIN_FILENO))) {
-        printf("No pending changes match the filter.\n");
+    if (view_n == 0 && cli_view_state_is_filtered(&vs)) {
+        print_no_matching_pending("commit", &vs);
         free(view_idx);
         free(sel);
+        free(manually_resolved);
         PendingList_destroy(pl);
         return;
     }
@@ -4192,11 +4223,9 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
 
     int *view_idx = malloc((size_t)n * sizeof(int));
     int *sel = calloc((size_t)n, sizeof(int));
-    int *manually_resolved = calloc((size_t)n, sizeof(int));
-    if (!view_idx || !sel || !manually_resolved) {
+    if (!view_idx || !sel) {
         free(view_idx);
         free(sel);
-        free(manually_resolved);
         PendingList_destroy(pl);
         return;
     }
@@ -4273,12 +4302,26 @@ static void builtin_rollback_selected(const char *initial_spec, bool file_query_
         sel[0] = 1;
     }
 
-    if (view_n == 0 && cli_view_state_is_filtered(&vs) && (file_query_mode || n == 1 || !isatty(STDIN_FILENO))) {
-        printf("No pending changes match the filter.\n");
+    if (view_n == 0 && cli_view_state_is_filtered(&vs)) {
+        print_no_matching_pending("rollback", &vs);
         free(view_idx);
         free(sel);
         PendingList_destroy(pl);
         return;
+    }
+
+    if (file_query_mode) {
+        int matched = 0;
+        for (int i = 0; i < n; ++i) {
+            matched += sel[i];
+        }
+        if (matched == 0) {
+            fprintf(stderr, "rollback: no pending file matching '%s'.\n", remainder);
+            free(view_idx);
+            free(sel);
+            PendingList_destroy(pl);
+            return;
+        }
     }
 
     printf("Changes staged in sandbox (%d file%s):\n", n, n == 1 ? "" : "s");
@@ -4409,6 +4452,7 @@ static void builtin_rollback(const char *arg) {
     // Filter/sort flags passed directly to rollback imply selective rollback
     if (strncmp(arg, "--path", 6) == 0 || (strncmp(arg, "-p", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--name", 6) == 0 || (strncmp(arg, "-n", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
+        strncmp(arg, "--pattern", 9) == 0 || (strncmp(arg, "-g", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--status", 8) == 0 ||
         strncmp(arg, "--sort", 6) == 0 || (strncmp(arg, "-o", 2) == 0 && (arg[2] == '\0' || isspace((unsigned char)arg[2]))) ||
         strncmp(arg, "--desc", 6) == 0 || strncmp(arg, "--asc", 5) == 0) {
@@ -4746,6 +4790,42 @@ static void exec_command_with_env(char *const *args) {
     _exit(EXIT_FAILURE);
 }
 
+static bool pipeline_requests_sudo(const Command *first) {
+    for (const Command *c = first; c && c->argc > 0; c = c->next) {
+        int idx = 0;
+        while (idx < c->argc && c->args[idx] != nullptr) {
+            const char *tok = c->args[idx];
+            const char *eq = strchr(tok, '=');
+            if (!eq || eq == tok || (!isalpha((unsigned char)tok[0]) && tok[0] != '_')) {
+                break;
+            }
+            bool valid_key = true;
+            for (const char *p = tok + 1; p < eq; ++p) {
+                if (!isalnum((unsigned char)*p) && *p != '_') {
+                    valid_key = false;
+                    break;
+                }
+            }
+            if (!valid_key) {
+                break;
+            }
+            ++idx;
+        }
+        if (idx < c->argc && c->args[idx] != nullptr) {
+            const char *cmd = c->args[idx];
+            if (strcmp(cmd, "sudo") == 0 ||
+                strcmp(cmd, "/usr/bin/sudo") == 0 ||
+                strcmp(cmd, "/bin/sudo") == 0) {
+                return true;
+            }
+        }
+        if (!c->pipe_to_next) {
+            break;
+        }
+    }
+    return false;
+}
+
 static void execute_pipeline(Command *first) {
     // Count commands in the pipeline
     int n = 0;
@@ -4842,6 +4922,9 @@ static void execute_pipeline(Command *first) {
     signal(SIGQUIT, SIG_DFL);
     secure_zero(g_auto_commit_password, sizeof(g_auto_commit_password));
     if (g_container) {
+        if (g_strict_mode && pipeline_requests_sudo(first)) {
+            Container_set_strict_sudo(g_container, 1);
+        }
         Container_enter(g_container);
     } else if (g_sandbox) {
         char cwd[4096];

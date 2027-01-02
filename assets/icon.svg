@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="SandboxShell Icon">
+  <title>SandboxShell</title>
+  <defs>
+
+    <linearGradient id="backLeftWall" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+
+    <linearGradient id="backRightWall" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e2e8f0"/>
+      <stop offset="100%" stop-color="#94a3b8"/>
+    </linearGradient>
+
+    <linearGradient id="sandTopGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fef9c3"/>
+      <stop offset="50%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+
+    <linearGradient id="sandLeftGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="42%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+
+    <linearGradient id="sandRightGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="50%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+
+    <linearGradient id="sandHandfulGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fef9c3"/>
+      <stop offset="45%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+
+    <radialGradient id="sparkleGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#fef08a" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#fde047" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="frontGlassLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="48%" stop-color="#fef9c3" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#fde047" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <linearGradient id="frontGlassRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#fde68a" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#b45309" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <linearGradient id="frameStrokeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+
+    <linearGradient id="tuxBodyGrad" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#273449"/>
+      <stop offset="35%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#020617"/>
+    </linearGradient>
+
+    <linearGradient id="tuxBellyGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="80%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+
+    <linearGradient id="tuxBeakGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="55%" stop-color="#facc15"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+
+    <radialGradient id="floorShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0f172a" stop-opacity="0.28"/>
+      <stop offset="70%" stop-color="#0f172a" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+    </radialGradient>
+
+    <clipPath id="clipCubeInterior">
+      <polygon points="256,134 432,216 432,382 256,464 80,382 80,216"/>
+    </clipPath>
+    <clipPath id="clipFrontLeft">
+      <polygon points="80,216 256,298 256,464 80,382"/>
+    </clipPath>
+    <clipPath id="clipFrontRight">
+      <polygon points="256,298 432,216 432,382 256,464"/>
+    </clipPath>
+    <clipPath id="clipTuxAboveBottom">
+      <polygon points="80,0 432,0 432,382 256,464 80,382"/>
+    </clipPath>
+
+    <clipPath id="clipTuxTorso">
+      <path d="M 140,0 L 372,0 L 372,226 C 330,228 312,248 310,290 L 306,380 L 206,380 L 202,290 C 200,248 182,228 140,226 Z"/>
+    </clipPath>
+  </defs>
+
+  <ellipse cx="256" cy="464" rx="154" ry="24" fill="url(#floorShadow)"/>
+
+  <g id="layer_1_box_back">
+    <polygon points="256,134 80,216 80,382 256,300" fill="url(#backLeftWall)"/>
+    <polygon points="256,134 432,216 432,382 256,300" fill="url(#backRightWall)"/>
+    <line x1="256" y1="134" x2="256" y2="300" stroke="#64748b" stroke-width="5" stroke-opacity="0.45" stroke-linecap="round"/>
+    <polyline points="80,216 256,134 432,216" fill="none" stroke="#475569" stroke-width="12.5" stroke-linejoin="round" stroke-linecap="round" stroke-opacity="0.45"/>
+    <polyline points="80,216 256,134 432,216" fill="none" stroke="url(#frameStrokeGrad)" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+
+  <g clip-path="url(#clipCubeInterior)">
+    <path d="M 76,282 C 134,258 198,266 256,272 C 318,278 378,258 436,282 L 436,470 L 76,470 Z"
+          fill="url(#sandTopGrad)"/>
+    <ellipse cx="256" cy="296" rx="96" ry="24" fill="#d97706" opacity="0.28"/>
+  </g>
+
+  <g clip-path="url(#clipTuxAboveBottom)">
+    <g id="tux_original">
+      <g transform="translate(-26, -54) scale(1.14)">
+      <path d="M247.532 150.123 L257.361 150.123 C259.08 151.303 261.814 151.082 263.796 151.594 C270.435 153.308 275.779 157.331 280.209 162.815 C289.469 174.276 289.986 194.46 290.039 208.84 C290.073 218.087 289.604 227.047 293.186 235.704 C298.299 248.059 307.525 257.484 314.745 268.359 C326.018 285.341 334.977 304.795 333.206 326.191 C332.888 330.03 331.762 333.625 331.084 337.382 C339.672 340.895 338.952 350.424 341.81 358.167 C344.449 365.315 352.123 371.011 350.861 379.43 C349.689 387.251 339.561 390.771 333.848 393.829 C329.268 396.281 324.932 398.958 321.144 402.698 C317.387 406.406 314.343 410.447 310.133 413.697 C307.59 415.661 304.698 417.078 301.733 418.14 C300.394 418.619 298.844 418.663 297.658 419.516 L290.778 419.516 C289.497 418.594 287.803 418.592 286.39 417.922 C280.951 415.345 275.959 410.366 275.058 403.784 C271.308 403.509 267.562 403.577 263.821 403.125 C259.206 402.567 254.575 401.459 249.919 401.391 C242.741 401.286 232.148 403.32 225.187 405.345 C223.324 405.887 222.61 407.928 221.386 409.336 C217.089 414.279 211.698 416.345 205.447 416.589 C194.463 417.017 185.976 409.911 175.774 407.293 C166.627 404.947 153.253 406.825 146.345 398.752 C141.694 393.315 145.279 386.3 145.968 380.226 C146.869 372.275 142.986 362.062 147.542 355.01 C151.128 349.458 157.99 349.166 162.821 345.562 C165.027 343.916 166.56 340.971 168.143 338.689 C169.124 337.276 170.671 335.796 171.312 334.181 C172.431 331.362 171.692 322.364 172.186 318.557 C173.374 309.411 176.423 300.432 180.214 292.172 C184.487 282.863 189.879 273.995 195.615 265.646 C201.658 256.85 208.395 249.081 211.59 238.445 C219.288 212.814 204.964 180.081 225.468 159.295 C229.708 154.997 235.747 152.425 241.429 151.31 C243.331 150.937 245.874 151.245 247.532 150.123 Z"
+            fill="url(#tuxBodyGrad)" stroke="#475569" stroke-width="3.2" stroke-linejoin="round"/>
+      <path d="M 222,234
+                 C 218,250 211,266 203,282
+                 C 193,302 188,323 191,343
+                 C 194,365 209,380 231,388
+                 C 250,395 271,390 286,378
+                 C 300,367 304,350 303,332
+                 C 302,311 295,291 286,273
+                 C 278,257 273,243 271,231
+                 C 263,238 255,244 246,246
+                 C 237,248 228,242 222,234 Z"
+            fill="url(#tuxBellyGrad)"/>
+      <path d="M147.607 390.578 C147.505 400.712 160.622 399.843 167.228 400.639 C171.039 401.098 174.901 401.607 178.559 402.884 C183.6 404.644 188.101 407.719 193.142 409.399 C204.296 413.116 222.061 413.408 222.663 396.511 C223.034 386.098 211.086 374.46 205.793 366.402 C200.792 358.787 198.023 349.595 192.993 342.028 C189.895 337.367 185.638 333.329 180.004 333.506 C173.363 333.715 170.536 342.522 166.336 346.735 C161.995 351.089 154.902 350.974 150.979 355.909 C146.316 361.774 150.526 371.755 149.917 378.668 C149.558 382.74 147.649 386.39 147.607 390.578 Z"
+            fill="#fbbf24"/>
+      <path d="M294.213 333.161 C284.759 336.646 285.331 354.745 284.71 363.531 C283.711 377.643 272.761 395.834 281.599 408.672 C285.395 414.186 291.385 414.926 297.311 414.465 C305.127 413.857 311.329 407.829 316.539 402.192 C317.646 400.995 318.497 399.507 319.7 398.424 C324.077 394.487 328.769 391.549 333.865 388.821 C337.638 386.801 346.209 383.262 347.672 378.825 C349.752 372.516 342.828 366.956 340.086 362.33 C336.116 355.634 338.099 342.416 329.02 340.085 C326.706 339.491 324.099 339.803 321.739 339.803 C311.282 350.998 295.786 352.729 294.213 333.161 Z"
+            fill="#fbbf24"/>
+      <path d="M267.041 216.319 C269.251 213.689 270.147 210.78 270.611 207.319 C272.915 190.131 253.538 180.216 247.331 197.501 C246.149 200.793 246.303 204.184 246.303 207.649 L252.445 209.6 C252.692 204.309 253.294 201.043 256.869 197.214 C264.877 197.409 264.809 208.327 261.102 213.558 Z"
+            fill="#ffffff"/>
+      <path d="M236.966 207.106 C236.966 201.168 236.223 190.167 228.809 189.386 C227.42 189.24 225.806 189.231 224.566 190.002 C218.539 193.746 218.255 204.718 220.263 210.894 C220.974 213.082 222.401 214.982 223.517 216.944 L226.154 214.69 C223.407 209.948 223.314 203.909 226.271 199.318 L228.857 199.318 C231.393 202.005 232.569 205.81 232.3 209.623 Z"
+            fill="#ffffff"/>
+      <path d="M271.115 222.278 C269.166 221.102 267.707 219.201 265.682 218.061 C261.229 215.555 256.594 214.143 252.274 211.224 C246.194 207.114 237.747 207.242 231.891 211.64 C229.882 213.149 228.413 215.319 226.454 216.898 C222.893 219.767 217.293 222.328 219.425 228.147 C220.877 232.111 224.69 234.33 227.733 236.697 C230.275 238.673 232.617 241.278 235.461 242.758 C237.119 243.621 238.927 243.516 240.722 243.516 C248.44 243.516 252.206 240.134 258.596 236.221 C264.669 232.502 270.434 230.936 271.115 222.278 Z"
+            fill="url(#tuxBeakGrad)"/>
+      <path d="M233.772 214.84 C234.562 211.825 240.315 213.081 236.838 214.554 C235.709 215.033 234.969 215.144 233.772 214.84 Z" fill="#1e293b"/>
+      <path d="M248.956 214.853 C247.695 215.168 246.959 214.962 245.776 214.487 C242.553 213.193 248.401 211.696 248.956 214.853 Z" fill="#1e293b"/>
+      <path d="M263.124 223.019 L264.761 222.727 C263.361 226.276 260.412 228.095 257.52 230.16 C247.687 237.181 235.402 240.574 225.745 231.256 C223.397 228.991 221.874 228.02 221.447 224.427 C225.6 227.843 228.67 232.156 233.627 234.436 C242.43 238.486 258.146 231.372 263.124 223.019 Z" fill="#1e293b"/>
+      </g>
+    </g>
+
+    <g>
+      <path d="M 216,268 C 226,244 246,241 256,250 C 266,241 286,244 296,268 C 282,282 230,282 216,268 Z"
+            fill="url(#sandHandfulGrad)" stroke="#d97706" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M 230,253 C 241,246 251,248 256,253 C 262,248 272,246 282,253"
+            fill="none" stroke="#fef9c3" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
+      <path d="M 211,218
+               C 192,232 182,254 190,270
+               C 198,283 224,284 242,276
+               C 250,273 250,263 242,260
+               C 228,255 212,250 210,236 Z"
+            fill="url(#tuxBodyGrad)" stroke="#475569" stroke-width="2.6" stroke-linejoin="round"/>
+      <path d="M 303,218
+               C 322,232 332,254 324,270
+               C 316,283 290,284 272,276
+               C 264,273 264,263 272,260
+               C 286,255 302,250 304,236 Z"
+            fill="url(#tuxBodyGrad)" stroke="#475569" stroke-width="2.6" stroke-linejoin="round"/>
+      <circle cx="256" cy="278" r="2.9" fill="#fde047"/>
+      <circle cx="251" cy="285" r="2.4" fill="#fbbf24"/>
+      <circle cx="261" cy="287" r="2.2" fill="#f59e0b"/>
+      <circle cx="256" cy="293" r="2.5" fill="#fde047"/>
+      <circle cx="247" cy="275" r="1.9" fill="#fef08a"/>
+      <circle cx="265" cy="275" r="1.9" fill="#fef08a"/>
+    </g>
+  </g>
+
+  <g>
+    <g clip-path="url(#clipCubeInterior)">
+      <path d="M 78,284
+               C 122,268 164,292 212,304
+               C 240,311 272,311 300,304
+               C 348,292 390,268 434,284
+               L 434,394 L 256,468 L 78,394 Z"
+            fill="url(#sandTopGrad)"/>
+    </g>
+
+    <g clip-path="url(#clipFrontLeft)">
+      <path d="M 76,284
+               C 128,266 186,298 260,322
+               L 260,470 L 76,390 Z"
+            fill="url(#sandLeftGrad)"/>
+      <path d="M 80,285 C 130,268 186,300 256,322"
+            fill="none" stroke="#fef9c3" stroke-width="5.5" stroke-linecap="round" opacity="0.92"/>
+      <ellipse cx="132" cy="346" rx="5.5" ry="3.8" fill="#d97706" opacity="0.45"/>
+      <ellipse cx="152" cy="362" rx="3.4" ry="2.5" fill="#b45309" opacity="0.40"/>
+      <ellipse cx="196" cy="384" rx="4.8" ry="3.3" fill="#d97706" opacity="0.45"/>
+      <ellipse cx="222" cy="404" rx="3.5" ry="2.5" fill="#b45309" opacity="0.38"/>
+      <circle cx="168" cy="328" r="2.6" fill="#ffffff" opacity="0.82"/>
+      <circle cx="118" cy="316" r="2.2" fill="#fef9c3" opacity="0.80"/>
+      <circle cx="212" cy="350" r="2.1" fill="#ffffff" opacity="0.72"/>
+      <circle cx="144" cy="388" r="1.9" fill="#fef9c3" opacity="0.65"/>
+    </g>
+
+    <g clip-path="url(#clipFrontRight)">
+      <path d="M 252,322
+               C 326,298 384,266 436,284
+               L 436,390 L 252,470 Z"
+            fill="url(#sandRightGrad)"/>
+      <path d="M 256,322 C 326,300 382,268 432,285"
+            fill="none" stroke="#fef08a" stroke-width="5" stroke-linecap="round" opacity="0.82"/>
+      <ellipse cx="322" cy="380" rx="5.5" ry="3.8" fill="#b45309" opacity="0.42"/>
+      <ellipse cx="348" cy="366" rx="3.6" ry="2.6" fill="#92400e" opacity="0.38"/>
+      <ellipse cx="384" cy="342" rx="4.5" ry="3.2" fill="#b45309" opacity="0.40"/>
+      <ellipse cx="292" cy="406" rx="3.8" ry="2.7" fill="#92400e" opacity="0.34"/>
+      <circle cx="364" cy="322" r="2.2" fill="#fef9c3" opacity="0.75"/>
+      <circle cx="310" cy="344" r="1.9" fill="#fef08a" opacity="0.65"/>
+    </g>
+
+    <g clip-path="url(#clipCubeInterior)">
+      <circle cx="136" cy="288" r="15" fill="url(#sparkleGlow)"/>
+      <path d="M 136,277 Q 137.8,286.2 147,288 Q 137.8,289.8 136,299 Q 134.2,289.8 125,288 Q 134.2,286.2 136,277 Z"
+            fill="#ffffff" opacity="0.96"/>
+      <circle cx="192" cy="324" r="12" fill="url(#sparkleGlow)"/>
+      <path d="M 192,315.5 Q 193.4,322.6 200.5,324 Q 193.4,325.4 192,332.5 Q 190.6,325.4 183.5,324 Q 190.6,322.6 192,315.5 Z"
+            fill="#ffffff" opacity="0.92"/>
+      <circle cx="256" cy="256" r="8" fill="url(#sparkleGlow)"/>
+      <path d="M 256,250.5 Q 256.9,255.1 261.5,256 Q 256.9,256.9 256,261.5 Q 255.1,256.9 250.5,256 Q 255.1,255.1 256,250.5 Z"
+            fill="#ffffff" opacity="0.92"/>
+      <circle cx="378" cy="286" r="13" fill="url(#sparkleGlow)"/>
+      <path d="M 378,276.5 Q 379.5,284.5 387.5,286 Q 379.5,287.5 378,295.5 Q 376.5,287.5 368.5,286 Q 376.5,284.5 378,276.5 Z"
+            fill="#ffffff" opacity="0.90"/>
+      <circle cx="318" cy="316" r="9" fill="url(#sparkleGlow)"/>
+      <path d="M 318,310 Q 319,315 324,316 Q 319,317 318,322 Q 317,317 312,316 Q 317,315 318,310 Z"
+            fill="#fef9c3" opacity="0.88"/>
+      <circle cx="108" cy="286" r="2.2" fill="#ffffff" opacity="0.90"/>
+      <circle cx="164" cy="296" r="1.9" fill="#ffffff" opacity="0.85"/>
+      <circle cx="232" cy="316" r="2.0" fill="#ffffff" opacity="0.85"/>
+      <circle cx="348" cy="294" r="2.0" fill="#ffffff" opacity="0.82"/>
+      <circle cx="404" cy="284" r="1.8" fill="#fef9c3" opacity="0.80"/>
+    </g>
+  </g>
+
+  <g>
+    <polygon points="80,216 256,298 256,464 80,382" fill="url(#frontGlassLeft)"/>
+    <polygon points="256,298 432,216 432,382 256,464" fill="url(#frontGlassRight)"/>
+
+    <g clip-path="url(#clipFrontLeft)" opacity="0.30">
+      <polygon points="104,224 134,238 96,396 66,382" fill="#ffffff"/>
+      <polygon points="148,244 160,250 122,408 110,402" fill="#ffffff"/>
+    </g>
+
+    <g clip-path="url(#clipFrontRight)" opacity="0.18">
+      <polygon points="356,246 382,234 346,418 320,430" fill="#ffffff"/>
+    </g>
+
+    <polyline points="86,219 256,299 426,219" fill="none" stroke="#ffffff" stroke-width="3" stroke-opacity="0.65" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="80,216 80,382 256,464 432,382 432,216"
+              fill="none" stroke="#475569" stroke-width="12.5" stroke-linejoin="round" stroke-linecap="round" stroke-opacity="0.45"/>
+
+    <g fill="none" stroke="url(#frameStrokeGrad)" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+      <polygon points="80,216 256,298 256,464 80,382"/>
+      <polygon points="256,298 432,216 432,382 256,464"/>
+    </g>
+  </g>
+</svg>
