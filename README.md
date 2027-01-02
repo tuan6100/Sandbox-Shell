@@ -1,19 +1,27 @@
-# SandboxShell
-Simple Sandbox Environment Creator Directly Within the Terminal
+<div align="center">
 
-<p align="center">
-  <img src="assets/icon.svg" alt="SandboxShell Icon" width="128" height="128" />
-</p>
+<img src="assets/icon.svg" alt="SandboxShell Icon" width="128" height="128" />
+
+# SandboxShell
+
+**Simple Sandbox Environment Creator Directly Within the Terminal**
 
 [![Version](https://img.shields.io/badge/version-0.0.1-blue.svg)](https://github.com/tuan6100/Sandbox-Shell/releases)
 [![Build](https://github.com/tuan6100/Sandbox-Shell/actions/workflows/ci-and-sync-web.yml/badge.svg)](https://github.com/tuan6100/Sandbox-Shell/actions/workflows/ci-and-sync-web.yml)
 [![OS](https://img.shields.io/badge/OS-Linux)](#inspection-status)
+[![Explore Now](https://img.shields.io/badge/Explore_Now-Try_in_Browser-2ea44f?logo=linux&logoColor=white)](https://unkernel-sandboxshell.vercel.app/)
+
+[Explore now in your browser →](https://unkernel-sandboxshell.vercel.app/)
+
+</div>
 
 > **Special Thanks:** This project was inspired by a project of [Secona](https://github.com/secona/kerang), and powered in the browser by [unkernel](https://github.com/pithings/unkernel). Many thanks to both projects and their authors!
 
 SandboxShell is a Linux command-line tool for safely testing software installations, package upgrades, scripts, or configuration changes by isolating the filesystem and tracking modifications per file — including graphical (GUI) applications. It reuses the tools and libraries already installed on your host and lets you selectively commit changes you want to keep or discard everything cleanly.
 
-![SandboxShell Demo](assets/demo.gif)
+<p align="center">
+  <img src="assets/demo.gif" alt="SandboxShell Demo" />
+</p>
 
 > [!CAUTION]
 > This application is currently under active development. The author is not responsible for any data loss on your filesystem. Exercise caution before executing commands with unknown effects, and always review staged changes carefully before committing them to your real system.
@@ -52,6 +60,14 @@ curl -fsSL https://raw.githubusercontent.com/tuan6100/Sandbox-Shell/main/scripts
 ```
 
 Alternatively, you can download a pre-built package from [GitHub Releases](https://github.com/tuan6100/Sandbox-Shell/releases).
+
+### Packaging Status
+
+<p align="center">
+  <a href="https://repology.org/project/sandboxshell/versions">
+    <img src="https://repology.org/badge/vertical-allrepos/sandboxshell.svg" alt="Packaging status" />
+  </a>
+</p>
 
 ### First Session Walkthrough
 
