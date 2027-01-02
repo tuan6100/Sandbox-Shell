@@ -75,10 +75,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch sync event to tuan6100/unkernel-sandboxshell
-        if: ${{ secrets.WEB_SYNC_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.WEB_SYNC_TOKEN }}
         run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "WEB_SYNC_TOKEN is not set; skipping web demo sync."
+            exit 0
+          fi
           REBUILD_IMAGE="false"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             REBUILD_IMAGE="true"
