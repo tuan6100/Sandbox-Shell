@@ -1,0 +1,43 @@
+name: Package — APT (.deb)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: APT (.deb) — ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Debian/Ubuntu build & packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 cmake ninja-build pkg-config libcrypt-dev libgtest-dev dpkg-dev
+
+      - name: Allow unprivileged userns on Ubuntu 24.04 runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build, test & package .deb
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          VERIFY_INSTALL: "1"
+          REQUIRE_ALL_TESTS: "1"
+        run: bash scripts/packaging/build-apt.sh
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-apt-${{ matrix.arch }}
+          path: dist/*.deb*
