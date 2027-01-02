@@ -451,6 +451,11 @@ typedef struct {
 static bool preload_resolve_child_bind_source(const char *raw_mountinfo, const char *child_majmin,
                                               const char *child_root, const char *child_mp,
                                               const char *parent_mp, char *src_out, size_t src_sz) {
+    /* Only resolve sub-path bind mounts (e.g. /tmp/sandbox_XXXXXX/.sandbox_bin/sudo),
+     * never standalone whole-filesystem mounts whose root is "/". */
+    if (!child_root || child_root[0] != '/' || strcmp(child_root, "/") == 0) {
+        return false;
+    }
     struct stat mst;
     if (lstat(child_mp, &mst) != 0) {
         return false;
@@ -723,15 +728,18 @@ static bool find_overlay_mount_for_path(const char *abs_path, PreloadOverlayInfo
                     if (strlen(mp) > best_len && is_path_under_dir(mp, out->mountpoint)) {
                         char fstype[64] = {0};
                         (void)sscanf(post, "%63s", fstype);
-                        bool virtual_fs = strcmp(fstype, "overlay") == 0 ||
-                                          strcmp(fstype, "tmpfs") == 0 ||
-                                          strcmp(fstype, "proc") == 0 ||
-                                          strcmp(fstype, "sysfs") == 0 ||
-                                          strcmp(fstype, "devtmpfs") == 0;
+                        /* Allow tmpfs/overlay sub-path shim bind mounts (e.g. /tmp on tmpfs);
+                         * standalone nested mounts have croot == "/" and are rejected above. */
+                        bool kernel_pseudo_fs = strcmp(fstype, "proc") == 0 ||
+                                                strcmp(fstype, "sysfs") == 0 ||
+                                                strcmp(fstype, "devtmpfs") == 0 ||
+                                                strcmp(fstype, "devpts") == 0 ||
+                                                strcmp(fstype, "cgroup") == 0 ||
+                                                strcmp(fstype, "cgroup2") == 0;
                         char croot[4096];
                         unescape_mountinfo(toks[3], croot, sizeof(croot));
                         char resolved_src[4096];
-                        if (!virtual_fs &&
+                        if (!kernel_pseudo_fs &&
                             out->saved_bind_count < MAX_PRELOAD_SAVED_BINDS &&
                             preload_resolve_child_bind_source(raw, toks[2], croot, mp,
                                                               out->mountpoint, resolved_src, sizeof(resolved_src))) {
