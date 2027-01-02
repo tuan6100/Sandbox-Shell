@@ -1,0 +1,32 @@
+name: Package — Zypper (.rpm)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Zypper (.rpm) — openSUSE Tumbleweed x86_64
+    runs-on: ubuntu-24.04
+    container:
+      image: opensuse/tumbleweed
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install openSUSE build & packaging tools
+        run: |
+          zypper --non-interactive refresh
+          zypper --non-interactive install --no-recommends \
+            gcc gcc-c++ cmake ninja pkgconf-pkg-config \
+            libxcrypt-devel gtest rpm-build tar gzip findutils grep
+
+      - name: Build, test & package openSUSE .rpm
+        env:
+          VERIFY_INSTALL: "1"
+        run: bash scripts/packaging/build-zypper.sh
+
+      - name: Upload openSUSE .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-zypper-x86_64
+          path: dist/*.rpm*
