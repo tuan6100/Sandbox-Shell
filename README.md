@@ -204,14 +204,14 @@ python3 scripts/docs/build_single_html.py
 | :---: | :--- | :--- | :--- |
 | 1 | **Fedora 45** | WSL2 on Windows (x86_64) | Passed|
 | 2 | **Ubuntu 26.04.1 LTS** (Linux 7.0) | VPS (x86_64) | Passed|
-| 3 | **Ubuntu 24.04 LTS** | AWS EC2 (`t3.small` / `t3.medium`, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_ubuntu2604_lts.log) |
-| 4 | **Amazon Linux 2023** | AWS EC2 (`t3.small` / `t3.medium`, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_amazonlinux2023.log) |
-| 5 | **Fedora 44** | AWS EC2 (`t3.small` / `t3.medium`, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_fedora44_eln_selinux.log) |
-| 6 | **openSUSE** | AWS EC2 (`t3.small` / `t3.medium`, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_sles161_opensuse.log) |
-| 7 | **NixOS** | AWS EC2 (`t3.small` / `t3.medium`, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_nixos2605.log) |
+| 3 | **Ubuntu 24.04 LTS** | AWS EC2 (t3.medium, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_ubuntu2604_lts.log) |
+| 4 | **Amazon Linux 2023** | AWS EC2 (t3.medium, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_amazonlinux2023.log) |
+| 5 | **Fedora 44** | AWS EC2 (t3.medium, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_fedora44_eln_selinux.log) |
+| 6 | **openSUSE** | AWS EC2 (t3.medium, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_sles161_opensuse.log) |
+| 7 | **NixOS** | AWS EC2 (t3.medium, x86_64) | [View log](https://t-s3-sandboxshell.s3.us-east-1.amazonaws.com/ec2/log/ec2_nixos2605.log) |
 | 8 | **Debian 13 (trixie)** | [unkernel.dev](https://unkernel.dev) (aarch64) | Passed |
 | 9 | **Alpine Linux** | [unkernel.dev](https://unkernel.dev) (aarch64) | Passed |
-|  10 | **Arch Linux** | [unkernel.swarooppatil.com](https://unkernel.swarooppatil.com) | Passed |
+|  10 | **Arch Linux** | [unkernel.swarooppatil.com](https://unkernel.swarooppatil.com) (aarch64)  | Passed |
 
 ---
 
