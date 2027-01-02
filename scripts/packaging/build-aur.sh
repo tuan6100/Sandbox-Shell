@@ -17,8 +17,10 @@ ARCH="$(uname -m)"
 
 echo " SandboxShell Arch / CachyOS (AUR) Packaging — v${VERSION}-${PKGREL} (${ARCH})"
 
-# 1. Strict Unit Tests
-sb_run_unit_tests "${ROOT}" "${WORK_DIR}/build-test"
+# 1. Strict Unit Tests (can be skipped only in post-release AUR publish after upstream CI passed)
+if [ "${AUR_SKIP_UNIT_TESTS:-0}" != "1" ]; then
+    sb_run_unit_tests "${ROOT}" "${WORK_DIR}/build-test"
+fi
 
 # 2. Prepare AUR PKGBUILD workspace
 PKG_DIR="${WORK_DIR}/aurpkg"
